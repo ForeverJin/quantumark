@@ -83,7 +83,8 @@ impl Cd2Error {
             | Code::Aborted => Cd2Error::Transient(detail),
             // tonic 的 GrpcTimeout 到期时返回 Code::Cancelled("Timeout expired")。
             // 按临时错误处理：它是可重试的网络/时限问题，不是内容错误。
-            Code::Cancelled if detail.to_lowercase().contains("timeout") => {
+            // 只认这个固定文案：其它原因的 Cancelled（如调用方主动取消）不应被当成可重试。
+            Code::Cancelled if detail.starts_with("Timeout expired") => {
                 Cd2Error::Transient(detail)
             }
             Code::Internal | Code::Unknown => {
@@ -202,9 +203,9 @@ impl Gate {
         // 只对「启动时刻」限频，不等整个请求完成，长调用（流式写入）不会挡住别人
         {
             let mut last = self.last_start.lock().await;
+            let now = Instant::now();
             if let Some(at) = *last {
                 let next = at + self.gap;
-        let now = Instant::now();
                 if next > now {
                     tokio::time::sleep(next - now).await;
                 }
@@ -258,7 +259,7 @@ impl Cd2Client {
     pub fn new(address: &str, secret: DestSecret, policy: &Policy) -> Result<Cd2Client, Cd2Error> {
         let uri = normalize_address(address);
         // 写流可能持续很久（大文件按 115 的上行速度传几小时），单独给它一个超时。
-        let upload_timeout = Duration::from_secs(policy.upload_timeout_minutes.clamp(1, 1440) * 60);
+        let upload_timeout = policy.upload_timeout();
         // 通道级超时是兜底：tonic 取 min(endpoint 超时, 请求头 grpc-timeout)。
         // 控制面各调用都用请求头设了 30/60/120/180 秒，所以这里只需要保证
         // 不低于其中最长的一个，免得反而把它们压短（以前 120 秒就把列目录的 180 秒压掉了）。
@@ -657,19 +658,19 @@ impl Cd2Client {
         let mut out: Vec<pb::UploadFileInfo> = Vec::new();
         let mut page: u32 = 0;
         loop {
-        let req = pb::GetUploadFileListRequest {
-            get_all: false,
+            let req = pb::GetUploadFileListRequest {
+                get_all: false,
                 items_per_page: per_page,
                 page_number: page,
                 filter: filter.to_string(),
-            status_filter: None,
-            operator_type_filter: None,
-        };
-        let res = self
-            .call(req, Duration::from_secs(30), |mut stub, req| {
-                Box::pin(async move { stub.get_upload_file_list(req).await })
-            })
-            .await?;
+                status_filter: None,
+                operator_type_filter: None,
+            };
+            let res = self
+                .call(req, Duration::from_secs(30), |mut stub, req| {
+                    Box::pin(async move { stub.get_upload_file_list(req).await })
+                })
+                .await?;
             let n = res.upload_files.len() as u32;
             out.extend(res.upload_files);
             // 两页都没拿满，或者已经拿到全部，就停
@@ -806,7 +807,7 @@ impl Cd2Client {
                 let mut err = Cd2Error::from_status(status);
                 // 让超时错误自带处理指引，而不是只报 "Timeout expired"
                 if let Cd2Error::Transient(m) = &err {
-                    if m.to_lowercase().contains("timeout") {
+                    if m.starts_with("Timeout expired") {
                         err = Cd2Error::Transient(format!(
                             "写入超时（单个文件超过 {} 分钟，可在「设置 → 单个文件上传超时」调大）: {m}",
                             self.upload_timeout.as_secs() / 60
@@ -1007,7 +1008,7 @@ mod tests {
         .unwrap();
         assert_eq!(client.upload_timeout, Duration::from_secs(45 * 60));
 
-        // 越界值按 1~1440 分钟夹住，避免配置写坏后变成「永远不超时」
+        // 0 视为「没配置」：回落到默认 6 小时。夹到 1 分钟会把大文件传不完的老问题带回来。
         let policy = Policy {
             upload_timeout_minutes: 0,
             ..Policy::default()
@@ -1018,7 +1019,7 @@ mod tests {
             &policy,
         )
         .unwrap();
-        assert_eq!(client.upload_timeout, Duration::from_secs(60));
+        assert_eq!(client.upload_timeout, Duration::from_secs(360 * 60));
     }
 
     #[test]
@@ -1029,6 +1030,9 @@ mod tests {
         // 其它原因的取消仍按其它错误处理，不当成可重试
         let e = Cd2Error::from_status(Status::cancelled("request cancelled by caller"));
         assert!(matches!(e, Cd2Error::Other(_)), "{e:?}");
+        // 风控优先级最高：即使码是 Cancelled，文案命中风控也要整轮中止
+        let e = Cd2Error::from_status(Status::cancelled("115 接口返回 770004"));
+        assert!(matches!(e, Cd2Error::RiskControl(_)), "{e:?}");
     }
 
     #[test]

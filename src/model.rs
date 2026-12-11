@@ -421,6 +421,18 @@ impl Policy {
     pub fn from_json_or_default(raw: Option<&str>) -> Policy {
         raw.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
     }
+
+    /// 单个文件写流的超时。
+    ///
+    /// 0 或越界一律按默认值处理：老库/外部工具写进 0 时，「夹到 1 分钟」会把
+    /// 大文件传不完的老问题原样带回来，安全的回落方向是 360 分钟。
+    pub fn upload_timeout(&self) -> std::time::Duration {
+        let minutes = match self.upload_timeout_minutes {
+            0 => d360(),
+            m => m.clamp(1, 1440),
+        };
+        std::time::Duration::from_secs(minutes * 60)
+    }
 }
 
 #[cfg(test)]
@@ -451,6 +463,22 @@ mod tests {
         assert!(p.upload_immediately);
         // 老库里没有这个字段，必须回落到 6 小时（以前写死 120 秒，大文件传不完）
         assert_eq!(p.upload_timeout_minutes, 360);
+    }
+
+    #[test]
+    fn 上传超时越界回落默认值() {
+        use std::time::Duration;
+        let mut p = Policy::default();
+        assert_eq!(p.upload_timeout(), Duration::from_secs(360 * 60));
+        // 0 是「没配」，不是「1 分钟」；夹到 1 分钟会把大文件传不完的老问题带回来
+        p.upload_timeout_minutes = 0;
+        assert_eq!(p.upload_timeout(), Duration::from_secs(360 * 60));
+        p.upload_timeout_minutes = 1;
+        assert_eq!(p.upload_timeout(), Duration::from_secs(60));
+        p.upload_timeout_minutes = 1440;
+        assert_eq!(p.upload_timeout(), Duration::from_secs(1440 * 60));
+        p.upload_timeout_minutes = 99999;
+        assert_eq!(p.upload_timeout(), Duration::from_secs(1440 * 60));
     }
 
     #[test]

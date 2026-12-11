@@ -18,7 +18,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 cargo build --release --locked
-cargo test --locked                                   # 单元测试，不联网（当前 57 个）
+cargo test --locked                                   # 单元测试，不联网（当前 62 个）
 cargo test --locked mirror                            # 按名字过滤，只跑镜像相关
 cargo test --locked 删除标记                           # 测试名是中文，直接按子串过滤
 cargo fmt --check                                     # 格式检查（见下方说明）
@@ -71,6 +71,11 @@ web (axum)  ──enqueue──>  Runner（单工作协程，全局串行）
 - 上传分两段：`stage_upload` 只把数据写进 `.bmpart`，`commit_uploads` 才等 CD2
   传到 115、核对大小、批量改名。镜像任务按 `policy.upload_batch` 一批批走，
   先传完的先发布。**不要**改回「一个写完等完再写下一个」——小文件会慢 3 倍以上。
+- 两个互不相干的超时别混：写流（`write_to_file_stream`）的 deadline 是
+  `Policy::upload_timeout_minutes`（默认 360 分钟）；写完之后的 CD2→115 传输由
+  `commit_batch` 另按 `600s + 大小/128KiB/s`（上限 24h）等待。调大前者不会延长后者。
+  通道级超时取 `max(上传超时, 180s)`——**新增超过 180s 的控制面调用时要把这个下限一起抬**，
+  否则它会被通道超时悄悄压短（旧版本 120s 就这样压掉过列目录的 180s）。
 - `scheduler.rs` 每 30 秒 tick 一次：对外收标准 5 段 cron（星期 0/7=周日），内部换算成
   `cron` crate 的 Quartz 编号并补秒位；启动/改表达式时按 `misfire_window_s` 补跑一次。
 
