@@ -29,7 +29,7 @@ const SYSTEM_DBS: [&str; 4] = ["information_schema", "performance_schema", "mysq
 
 pub async fn run(
     ctx: &RunCtx,
-    dest: &dyn Destination,
+    dest: &std::sync::Arc<dyn Destination>,
     store: &Store,
     job_id: i64,
     remote_dir: &str,
@@ -38,7 +38,19 @@ pub async fn run(
     keep: Option<i64>,
 ) -> Result<(), RunAbort> {
     match opts.mode.trim().to_lowercase().as_str() {
-        "" | "dump" => run_dump(ctx, dest, store, job_id, remote_dir, opts, secret, keep).await,
+        "" | "dump" => {
+            run_dump(
+                ctx,
+                dest.as_ref(),
+                store,
+                job_id,
+                remote_dir,
+                opts,
+                secret,
+                keep,
+            )
+            .await
+        }
         "archive" => run_files(ctx, dest, store, job_id, remote_dir, opts, keep, true).await,
         "mirror" => run_files(ctx, dest, store, job_id, remote_dir, opts, keep, false).await,
         other => Err(RunAbort::Error(format!(
@@ -75,7 +87,9 @@ async fn run_dump(
         return Err(RunAbort::Error("容器里找不到 zstd".to_string()));
     }
     if recipient.is_some() && !program_available("age").await {
-        return Err(RunAbort::Error("选择了加密，但容器里找不到 age".to_string()));
+        return Err(RunAbort::Error(
+            "选择了加密，但容器里找不到 age".to_string(),
+        ));
     }
 
     // 要备份哪些库
@@ -165,6 +179,7 @@ async fn run_dump(
                 expect_existing: false,
                 progress,
                 cancel: ctx.cancel_flag(),
+                immediate: ctx.policy().upload_immediately,
             })
             .await;
         ticker.abort();
@@ -271,7 +286,7 @@ async fn discover_databases(
 
 async fn run_files(
     ctx: &RunCtx,
-    dest: &dyn Destination,
+    dest: &std::sync::Arc<dyn Destination>,
     store: &Store,
     job_id: i64,
     remote_dir: &str,
@@ -312,7 +327,16 @@ async fn run_files(
             zstd_level: opts.zstd_level,
             age_recipient: opts.age_recipient.clone(),
         };
-        archive::run(ctx, dest, store, job_id, remote_dir, &archive_opts, keep).await
+        archive::run(
+            ctx,
+            dest.as_ref(),
+            store,
+            job_id,
+            remote_dir,
+            &archive_opts,
+            keep,
+        )
+        .await
     } else {
         let mirror_opts = MirrorOptions {
             source,
@@ -359,7 +383,13 @@ fn merged_excludes(user: &[String]) -> Vec<String> {
 }
 
 fn looks_like_datadir(path: &Path) -> bool {
-    ["ibdata1", "mysql", "ib_logfile0", "aria_log_control", "#innodb_redo"]
+    [
+        "ibdata1",
+        "mysql",
+        "ib_logfile0",
+        "aria_log_control",
+        "#innodb_redo",
+    ]
         .iter()
         .any(|name| path.join(name).exists())
 }
@@ -504,7 +534,8 @@ mod tests {
     #[tokio::test]
     async fn dump_方式缺地址要报错() {
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let fake = std::sync::Arc::new(FakeDest::new());
+        let dest: std::sync::Arc<dyn Destination> = fake.clone();
         let (ctx, _log) = test_ctx(fast_policy());
         let mut opts = files_options(std::path::Path::new("/tmp"), "dump");
         opts.user = "admin".to_string();
@@ -519,14 +550,18 @@ mod tests {
             None,
         )
         .await;
-        assert!(matches!(result, Err(RunAbort::Error(_))), "实际: {result:?}");
+        assert!(
+            matches!(result, Err(RunAbort::Error(_))),
+            "实际: {result:?}"
+        );
     }
 
     #[tokio::test]
     async fn 文件方式镜像会排除临时文件() {
         let dir = sample_datadir();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let fake = std::sync::Arc::new(FakeDest::new());
+        let dest: std::sync::Arc<dyn Destination> = fake.clone();
         let (ctx, _log) = test_ctx(fast_policy());
         run(
             &ctx,
@@ -540,10 +575,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(dest.exists("/115open/backup/mysql/ibdata1"));
-        assert!(dest.exists("/115open/backup/mysql/shop/orders.ibd"));
-        assert!(!dest.exists("/115open/backup/mysql/ibtmp1"));
-        assert!(!dest.exists("/115open/backup/mysql/mysqld.pid"));
+        assert!(fake.exists("/115open/backup/mysql/ibdata1"));
+        assert!(fake.exists("/115open/backup/mysql/shop/orders.ibd"));
+        assert!(!fake.exists("/115open/backup/mysql/ibtmp1"));
+        assert!(!fake.exists("/115open/backup/mysql/mysqld.pid"));
     }
 
     #[tokio::test]
@@ -553,7 +588,8 @@ mod tests {
         }
         let dir = sample_datadir();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let fake = std::sync::Arc::new(FakeDest::new());
+        let dest: std::sync::Arc<dyn Destination> = fake.clone();
         let opts = files_options(dir.path(), "archive");
 
         let (ctx1, _l1) = test_ctx(fast_policy());
@@ -583,15 +619,16 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(dest.upload_count(), 2);
+        assert_eq!(fake.upload_count(), 2);
         assert_eq!(store.list_archives(1).unwrap().len(), 1);
-        assert!(dest.delete_count() >= 1);
+        assert!(fake.delete_count() >= 1);
     }
 
     #[tokio::test]
     async fn 未知方式要报错() {
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let fake = std::sync::Arc::new(FakeDest::new());
+        let dest: std::sync::Arc<dyn Destination> = fake.clone();
         let (ctx, _log) = test_ctx(fast_policy());
         let opts = files_options(std::path::Path::new("/tmp"), "whatever");
         let result = run(

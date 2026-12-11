@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, Request, StatusCode, header};
+use axum::http::{HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -44,12 +44,44 @@ impl AppState {
     }
 }
 
+/// 所有响应共用的安全头。
+///
+/// 前端没有内联脚本；样式仍有少量内联属性，因此 style-src 需要允许内联。
+async fn security_headers(req: Request<Body>, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
+        ),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(
+        "permissions-policy",
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     let protected = Router::new()
         .route("/api/overview", get(api::overview))
         .route("/api/password", post(api::change_password))
         // 目的地
-        .route("/api/destinations", get(api::list_destinations).post(api::create_destination))
+        .route(
+            "/api/destinations",
+            get(api::list_destinations).post(api::create_destination),
+        )
         .route(
             "/api/destinations/probe",
             post(api::probe_unsaved_destination),
@@ -59,9 +91,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             put(api::update_destination).delete(api::delete_destination),
         )
         .route("/api/destinations/{id}/probe", post(api::probe_destination))
-        .route("/api/destinations/{id}/selftest", post(api::selftest_destination))
-        .route("/api/destinations/{id}/list", get(api::list_remote_dir))
-        .route("/api/destinations/{id}/delete-path", post(api::delete_remote_path))
+        .route(
+            "/api/destinations/{id}/selftest",
+            post(api::selftest_destination),
+        )
         .route("/api/token/create", post(api::create_cd2_token))
         // 任务
         .route("/api/jobs", get(api::list_jobs).post(api::create_job))
@@ -93,6 +126,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/me", get(api::me))
         .route("/api/setup", post(api::setup))
         .merge(protected)
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
 
@@ -105,7 +139,10 @@ async fn index() -> impl IntoResponse {
 
 async fn app_js() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
         include_str!("ui/app.js"),
     )
 }
@@ -158,7 +195,11 @@ async fn require_auth(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         if csrf.is_empty() || csrf != csrf_token {
-            return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"error": "CSRF 校验失败，请刷新页面"}))).into_response();
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({"error": "CSRF 校验失败，请刷新页面"})),
+            )
+                .into_response();
         }
     }
 

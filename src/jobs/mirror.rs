@@ -14,18 +14,18 @@ use std::time::Duration;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
 use super::{
-    LocalFile, RemoteDirCache, RunAbort, RunCtx, cleanup_pending, ensure_dir_cached,
-    index_row, register_failure, remote_path_of, scan_local,
+    LocalFile, RemoteDirCache, RunAbort, RunCtx, cleanup_pending, ensure_dir_cached, index_row,
+    register_failure, remote_path_of, scan_local,
 };
 use crate::destination::{
-    DestError, Destination, RemoteEntry, UploadRequest, join_path, split_path,
+    DestError, Destination, RemoteEntry, StagedUpload, UploadRequest, join_path, split_path,
 };
 use crate::model::{FileRow, MirrorOptions};
 use crate::store::Store;
 
 pub async fn run(
     ctx: &RunCtx,
-    dest: &dyn Destination,
+    dest: &Arc<dyn Destination>,
     store: &Store,
     job_id: i64,
     remote_dir: &str,
@@ -34,7 +34,8 @@ pub async fn run(
     let policy = ctx.policy().clone();
     if opts.delete_local && opts.sync_delete {
         return Err(RunAbort::Error(
-            "「上传后删除本地」和「同步删除云端」不能同时开启（一个删本地、一个删云端）".to_string(),
+            "「上传后删除本地」和「同步删除云端」不能同时开启（一个删本地、一个删云端）"
+                .to_string(),
         ));
     }
     let include = compile(&opts.include).map_err(RunAbort::Error)?;
@@ -61,7 +62,15 @@ pub async fn run(
     if scan.files.is_empty() {
         ctx.warn("源目录里没有可备份的文件，本轮结束");
         // 共享里可能只剩下删除标记；删除是独立动作，不受“空目录不删除”的保护影响
-        process_tombstones(ctx, dest, store, job_id, remote_dir, &scan.tombstones).await?;
+        process_tombstones(
+            ctx,
+            dest.as_ref(),
+            store,
+            job_id,
+            remote_dir,
+            &scan.tombstones,
+        )
+        .await?;
         return Ok(());
     }
     ctx.with_stats(|s| s.scanned = scan.files.len() as u64);
@@ -81,7 +90,11 @@ pub async fn run(
     for f in &scan.files {
         let expected = remote_path_of(remote_dir, &f.rel);
         match index.get(&f.rel) {
-            Some(row) if row.size == f.size && row.mtime_ns == f.mtime_ns && row.remote_path == expected => {
+            Some(row)
+                if row.size == f.size
+                    && row.mtime_ns == f.mtime_ns
+                    && row.remote_path == expected =>
+            {
                 skipped += 1;
                 if opts.delete_local {
                     already_in_cloud.push(f.clone());
@@ -101,14 +114,16 @@ pub async fn run(
     ));
 
     // 3. 清理上次中断留下的临时文件
-    cleanup_pending(ctx, dest, store, job_id).await?;
+    cleanup_pending(ctx, dest.as_ref(), store, job_id).await?;
 
     // 4. 首次认领（索引为空且远端已有内容时）
     let first_run = index.is_empty() && !opts.skip_adopt;
     let mut replaced: HashSet<String> = HashSet::new();
     if first_run && !candidates.is_empty() {
-        ctx.info("索引为空：先读一次云端备份目录，按大小认领文件（只做这一次，之后不再读远端目录）");
-        match adopt(ctx, dest, remote_dir).await {
+        ctx.info(
+            "索引为空：先读一次云端备份目录，按大小认领文件（只做这一次，之后不再读远端目录）",
+        );
+        match adopt(ctx, dest.as_ref(), remote_dir).await {
             Ok(remote) => {
                 let mut remain = Vec::new();
                 for f in candidates.into_iter() {
@@ -118,11 +133,7 @@ pub async fn run(
                             // 不计算本地 SHA1，按大小认领；同大小但内容不同的文件也会被认领
                             store
                                 .upsert_file(&index_row(
-                                    job_id,
-                                    &f.rel,
-                                    f.size,
-                                    f.mtime_ns,
-                                    &target,
+                                    job_id, &f.rel, f.size, f.mtime_ns, &target,
                                 ))
                                 .map_err(RunAbort::Error)?;
                             ctx.with_stats(|s| s.adopted += 1);
@@ -149,11 +160,16 @@ pub async fn run(
         }
     }
 
-    // 5. 串行上传
+    // 5. 分批上传：先把一批文件写进各自的临时名（CD2 侧并行排队传输），
+    //    再一次性等它们传完并批量改名。115 侧每个文件的固定往返是主要成本，
+    //    串行一个等一个的话耗时直接与文件数成正比（实测每文件约 2 秒）。
     let mut dirs = RemoteDirCache::load(store, job_id).map_err(RunAbort::Error)?;
-    ensure_dir_cached(ctx, dest, store, &mut dirs, remote_dir).await?;
+    ensure_dir_cached(ctx, dest.as_ref(), store, &mut dirs, remote_dir).await?;
 
     let mut streak = 0u32;
+    let batch = (policy.upload_batch as usize).clamp(1, 512);
+    let mut chunk: Vec<PendingUpload> = Vec::with_capacity(batch);
+
     for f in &candidates {
         ctx.checkpoint()?;
         let dst = remote_path_of(remote_dir, &f.rel);
@@ -172,35 +188,23 @@ pub async fn run(
         let temp = join_path(&dir, &format!("{name}.bmpart"));
         let pending_id = store.add_pending(job_id, &temp).map_err(RunAbort::Error)?;
         let expect_existing = index.contains_key(&f.rel) || replaced.contains(&f.rel);
+        chunk.push(PendingUpload {
+            file: f.clone(),
+            dst,
+            pending_id,
+            expect_existing,
+        });
 
-        match upload_one(ctx, dest, f, &dst, expect_existing).await {
-            Ok(out) => {
-                store.remove_pending(pending_id).ok();
-                store
-                    .upsert_file(&index_row(
-                        job_id,
-                        &f.rel,
-                        out.size,
-                        f.mtime_ns,
-                        &dst,
-                    ))
-                    .map_err(RunAbort::Error)?;
-                ctx.with_stats(|s| {
-                    s.uploaded += 1;
-                    s.uploaded_bytes += out.size.max(0) as u64;
-                });
-                ctx.info(format!("已上传 {}（{}）", f.rel, human(out.size.max(0) as u64)));
-                if opts.delete_local {
-                    remove_local(ctx, opts, Path::new(&opts.source), f);
-                }
-                streak = 0;
-            }
-            Err(e) => {
-                streak = register_failure(ctx, &f.rel, &e, streak)?;
+        if chunk.len() >= batch {
+            commit_chunk(ctx, dest, store, job_id, opts, &mut chunk, &mut streak).await?;
+            // 批次之间留出配置的最小间隔（原来是对每个文件留）
+            if policy.file_gap_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(policy.file_gap_ms)).await;
             }
         }
-
-        tokio::time::sleep(Duration::from_millis(policy.file_gap_ms)).await;
+    }
+    if !chunk.is_empty() {
+        commit_chunk(ctx, dest, store, job_id, opts, &mut chunk, &mut streak).await?;
     }
 
     // 6. 删本地：本次跳过但云端已确认过的文件
@@ -235,7 +239,9 @@ pub async fn run(
                 ctx.checkpoint()?;
                 match dest.delete(&row.remote_path).await {
                     Ok(()) | Err(DestError::NotFound(_)) => {
-                        store.delete_file_row(job_id, &row.rel).map_err(RunAbort::Error)?;
+                        store
+                            .delete_file_row(job_id, &row.rel)
+                            .map_err(RunAbort::Error)?;
                         ctx.with_stats(|s| s.deleted += 1);
                         ctx.info(format!("已从云端删除 {}", row.remote_path));
                     }
@@ -250,11 +256,18 @@ pub async fn run(
     }
 
     // 8. 处理客户端写的删除标记（本地删除 → 云端删除）
-    process_tombstones(ctx, dest, store, job_id, remote_dir, &scan.tombstones).await?;
+    process_tombstones(
+        ctx,
+        dest.as_ref(),
+        store,
+        job_id,
+        remote_dir,
+        &scan.tombstones,
+    )
+    .await?;
 
     Ok(())
 }
-
 
 /// 预览：只扫本地并与索引比对，不碰远端、不写任何东西。
 #[derive(serde::Serialize)]
@@ -482,10 +495,7 @@ async fn process_tombstones(
         } else {
             match std::fs::remove_file(path) {
                 Ok(()) => ctx.info(format!("已处理删除标记 {}", path.display())),
-                Err(e) => ctx.warn(format!(
-                    "删除标记 {} 处理完但删不掉：{e}",
-                    path.display()
-                )),
+                Err(e) => ctx.warn(format!("删除标记 {} 处理完但删不掉：{e}", path.display())),
             }
         }
     }
@@ -591,19 +601,32 @@ async fn adopt(
     Ok(out)
 }
 
-async fn upload_one(
+/// 已写入临时名、等待结算的一次上传。
+struct PendingUpload {
+    file: LocalFile,
+    dst: String,
+    pending_id: i64,
+    expect_existing: bool,
+}
+
+/// 阶段一：打开本地文件写进临时名，不等 CD2 传到 115。
+async fn stage_one(
     ctx: &RunCtx,
     dest: &dyn Destination,
     f: &LocalFile,
     dst: &str,
     expect_existing: bool,
-) -> Result<crate::destination::UploadOutcome, DestError> {
+) -> Result<StagedUpload, DestError> {
     let total = f.size.max(0) as u64;
     ctx.info(format!(
         "开始上传 {}（{}，{}）",
         f.rel,
         human(total),
-        if expect_existing { "覆盖旧版本" } else { "新增" }
+        if expect_existing {
+            "覆盖旧版本"
+        } else {
+            "新增"
+        }
     ));
     let file = tokio::fs::File::open(&f.abs)
         .await
@@ -628,17 +651,119 @@ async fn upload_one(
     };
 
     let result = dest
-        .upload(UploadRequest {
+        .stage_upload(UploadRequest {
             dst_path: dst,
             reader: Box::new(file),
             expected_len: Some(total),
             expect_existing,
             progress,
             cancel,
+            // 批量路径下不要求 CD2 立刻上传，交给 CD2 自己的并发上限限流
+            immediate: false,
         })
         .await;
     ticker.abort();
     result
+}
+
+/// 阶段一 + 阶段二：一批文件并发写入临时名，再一次性结算（等传完、核对大小、批量改名）。
+///
+/// 并发写入是关键：CD2 的建文件/写入/改名都是几毫秒级的调用，真正的耗时在
+/// 115 侧排队（CD2 的 `maxProcessTasks`）。串行写只会让 CD2 的并发槽空转。
+async fn commit_chunk(
+    ctx: &RunCtx,
+    dest: &Arc<dyn Destination>,
+    store: &Store,
+    job_id: i64,
+    opts: &MirrorOptions,
+    chunk: &mut Vec<PendingUpload>,
+    streak: &mut u32,
+) -> Result<(), RunAbort> {
+    let items = std::mem::take(chunk);
+    if items.is_empty() {
+        return Ok(());
+    }
+
+    // ---- 阶段一：并发写进各自的临时名 ----
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, item) in items.iter().enumerate() {
+        let dest = dest.clone();
+        let ctx = ctx.clone();
+        let file = item.file.clone();
+        let dst = item.dst.clone();
+        let expect_existing = item.expect_existing;
+        set.spawn(async move {
+            let res = stage_one(&ctx, dest.as_ref(), &file, &dst, expect_existing).await;
+            (idx, res)
+        });
+    }
+
+    let mut results: Vec<Option<Result<StagedUpload, DestError>>> = vec![None; items.len()];
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((idx, res)) => results[idx] = Some(res),
+            Err(e) => return Err(RunAbort::Error(format!("上传任务异常退出: {e}"))),
+        }
+    }
+
+    // ---- 阶段二：结算这一批 ----
+    let mut ready: Vec<(usize, StagedUpload)> = Vec::new();
+    for (idx, res) in results.into_iter().enumerate() {
+        match res {
+            Some(Ok(s)) => ready.push((idx, s)),
+            Some(Err(e)) => {
+                let item = &items[idx];
+                store.remove_pending(item.pending_id).ok();
+                *streak = register_failure(ctx, &item.file.rel, &e, *streak)?;
+            }
+            None => return Err(RunAbort::Error("上传结果缺失".to_string())),
+        }
+    }
+    if ready.is_empty() {
+        return Ok(());
+    }
+
+    let staged: Vec<StagedUpload> = ready.iter().map(|(_, s)| s.clone()).collect();
+    let outcomes = dest
+        .commit_uploads(staged, &ctx.cancel_flag())
+        .await
+        .map_err(|e| RunAbort::RiskControl(e.message().to_string()))?;
+
+    for ((idx, _), outcome) in ready.into_iter().zip(outcomes) {
+        let item = &items[idx];
+        match outcome {
+            Ok(out) => {
+                store.remove_pending(item.pending_id).ok();
+                store
+                    .upsert_file(&index_row(
+                        job_id,
+                        &item.file.rel,
+                        out.size,
+                        item.file.mtime_ns,
+                        &item.dst,
+                    ))
+                    .map_err(RunAbort::Error)?;
+                ctx.with_stats(|s| {
+                    s.uploaded += 1;
+                    s.uploaded_bytes += out.size.max(0) as u64;
+                });
+                ctx.info(format!(
+                    "已上传 {}（{}）",
+                    item.file.rel,
+                    human(out.size.max(0) as u64)
+                ));
+                if opts.delete_local {
+                    remove_local(ctx, opts, Path::new(&opts.source), &item.file);
+                }
+                *streak = 0;
+            }
+            Err(e) => {
+                store.remove_pending(item.pending_id).ok();
+                *streak = register_failure(ctx, &item.file.rel, &e, *streak)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn human(bytes: u64) -> String {
@@ -686,6 +811,11 @@ mod tests {
         }
     }
 
+    /// 把 Arc<FakeDest> 当成 Arc<dyn Destination> 传给 run()。
+    fn as_dyn(d: &std::sync::Arc<FakeDest>) -> std::sync::Arc<dyn Destination> {
+        d.clone()
+    }
+
     async fn test_store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("t.db")).unwrap();
@@ -696,11 +826,13 @@ mod tests {
     async fn 首次全部上传_二次不再重传也不读远端() {
         let src = sample_source();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let dest = std::sync::Arc::new(FakeDest::new());
         let o = opts(src.path().to_str().unwrap());
 
         let (ctx, _log) = test_ctx(fast_policy());
-        run(&ctx, &dest, &store, 1, "/115open/backup", &o).await.unwrap();
+        run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
+            .await
+            .unwrap();
         assert_eq!(dest.upload_count(), 2, "两个文件（@eaDir 被排除）");
         assert!(dest.exists("/115open/backup/a.txt"));
         assert!(dest.exists("/115open/backup/sub/b.txt"));
@@ -708,7 +840,9 @@ mod tests {
         let lists = dest.list_count();
 
         let (ctx2, _log2) = test_ctx(fast_policy());
-        run(&ctx2, &dest, &store, 1, "/115open/backup", &o).await.unwrap();
+        run(&ctx2, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
+            .await
+            .unwrap();
         assert_eq!(dest.upload_count(), 2, "未变化不应重传");
         assert_eq!(dest.list_count(), lists, "二次运行不应再列远端目录");
         assert_eq!(ctx2.stats_snapshot().skipped, 2);
@@ -718,12 +852,14 @@ mod tests {
     async fn 首次运行认领内容一致的远端文件() {
         let src = sample_source();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let dest = std::sync::Arc::new(FakeDest::new());
         dest.put("/115open/backup/a.txt", b"aaa");
         let o = opts(src.path().to_str().unwrap());
 
         let (ctx, _log) = test_ctx(fast_policy());
-        run(&ctx, &dest, &store, 1, "/115open/backup", &o).await.unwrap();
+        run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
+            .await
+            .unwrap();
         let stats = ctx.stats_snapshot();
         assert_eq!(stats.adopted, 1);
         assert_eq!(dest.upload_count(), 1, "只传没认领的那个");
@@ -733,37 +869,115 @@ mod tests {
     async fn 文件改过会重新上传() {
         let src = sample_source();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let dest = std::sync::Arc::new(FakeDest::new());
         let o = opts(src.path().to_str().unwrap());
 
         let (ctx, _log) = test_ctx(fast_policy());
-        run(&ctx, &dest, &store, 1, "/115open/backup", &o).await.unwrap();
+        run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
+            .await
+            .unwrap();
         assert_eq!(dest.upload_count(), 2);
 
         std::thread::sleep(std::time::Duration::from_millis(5));
         std::fs::write(src.path().join("a.txt"), b"aaa-changed").unwrap();
         let (ctx2, _log2) = test_ctx(fast_policy());
-        run(&ctx2, &dest, &store, 1, "/115open/backup", &o).await.unwrap();
+        run(&ctx2, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
+            .await
+            .unwrap();
         assert_eq!(dest.upload_count(), 3);
-        assert_eq!(dest.content("/115open/backup/a.txt"), Some(b"aaa-changed".to_vec()));
+        assert_eq!(
+            dest.content("/115open/backup/a.txt"),
+            Some(b"aaa-changed".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn 批量上传一轮写完再结算_旧版本在新版本就位后才换掉() {
+        // 批次大小取 1 时等价于原来的串行路径，取大值时走批量路径。
+        // 两种取消/失败语义都要保持一致：正式名只在结算成功后才出现。
+        let src = sample_source();
+        let (_sd, store) = test_store().await;
+        let dest = std::sync::Arc::new(FakeDest::new());
+        let o = opts(src.path().to_str().unwrap());
+
+        let mut policy = fast_policy();
+        policy.upload_batch = 64;
+        let (ctx, _log) = test_ctx(policy.clone());
+        run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
+            .await
+            .unwrap();
+        assert_eq!(dest.upload_count(), 2);
+        assert!(dest.exists("/115open/backup/a.txt"));
+        assert!(
+            !dest.exists("/115open/backup/a.txt.bmpart"),
+            "结算后不应留下临时文件"
+        );
+
+        // 改内容重传：新版本校验通过后才换成正式名，旧版本不会先消失
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::fs::write(src.path().join("a.txt"), b"version-2-longer").unwrap();
+        let (ctx2, _log2) = test_ctx(policy);
+        run(&ctx2, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
+            .await
+            .unwrap();
+        assert_eq!(
+            dest.content("/115open/backup/a.txt"),
+            Some(b"version-2-longer".to_vec())
+        );
+        assert_eq!(
+            store.list_pending(1).unwrap().len(),
+            0,
+            "成功后没有待清理记录"
+        );
+    }
+
+    #[tokio::test]
+    async fn 批次里个别失败不影响其它文件() {
+        let src = sample_source();
+        let (_sd, store) = test_store().await;
+        let dest = std::sync::Arc::new(FakeDest::new());
+        let o = opts(src.path().to_str().unwrap());
+
+        // 让第一次上传失败一个文件；批量路径下应继续处理其余文件
+        *dest.fail_uploads.lock().unwrap() = 1;
+        let mut policy = fast_policy();
+        policy.upload_batch = 64;
+        policy.max_failures = 5;
+        let (ctx, _log) = test_ctx(policy);
+        run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
+            .await
+            .unwrap();
+        assert_eq!(dest.upload_count(), 1, "失败一个，另一个照常上传");
+        assert_eq!(
+            store.list_pending(1).unwrap().len(),
+            0,
+            "失败的临时文件也要清掉记录"
+        );
     }
 
     #[tokio::test]
     async fn 同步删除只删索引里的文件() {
         let src = sample_source();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let dest = std::sync::Arc::new(FakeDest::new());
         let mut o = opts(src.path().to_str().unwrap());
         o.sync_delete = true;
 
         let (ctx, _log) = test_ctx(fast_policy());
-        run(&ctx, &dest, &store, 1, "/115open/backup", &o).await.unwrap();
+        run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
+            .await
+            .unwrap();
         assert!(dest.exists("/115open/backup/sub/b.txt"));
 
         std::fs::remove_file(src.path().join("sub/b.txt")).unwrap();
         let (ctx2, _log2) = test_ctx(fast_policy());
-        run(&ctx2, &dest, &store, 1, "/115open/backup", &o).await.unwrap();
-        assert!(!dest.exists("/115open/backup/sub/b.txt"), "源端已删，云端也应删");
+        run(&ctx2, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
+            .await
+            .unwrap();
+        assert!(
+            !dest.exists("/115open/backup/sub/b.txt"),
+            "源端已删，云端也应删"
+        );
         assert!(dest.exists("/115open/backup/a.txt"), "其它文件不能动");
     }
 
@@ -771,7 +985,7 @@ mod tests {
     async fn 源目录为空时不执行同步删除() {
         let src = tempfile::tempdir().unwrap();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let dest = std::sync::Arc::new(FakeDest::new());
         dest.put("/115open/backup/keep.txt", b"keep");
         let mut o = opts(src.path().to_str().unwrap());
         o.sync_delete = true;
@@ -781,21 +995,29 @@ mod tests {
             .unwrap();
 
         let (ctx, _log) = test_ctx(fast_policy());
-        run(&ctx, &dest, &store, 1, "/115open/backup", &o).await.unwrap();
-        assert!(dest.exists("/115open/backup/keep.txt"), "空源目录不得清空云端");
+        run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
+            .await
+            .unwrap();
+        assert!(
+            dest.exists("/115open/backup/keep.txt"),
+            "空源目录不得清空云端"
+        );
     }
 
     #[tokio::test]
     async fn 连续失败达到阈值就中止() {
         let src = sample_source();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let dest = std::sync::Arc::new(FakeDest::new());
         *dest.fail_uploads.lock().unwrap() = 10;
         let o = opts(src.path().to_str().unwrap());
 
         let (ctx, _log) = test_ctx(fast_policy()); // max_failures = 2
-        let result = run(&ctx, &dest, &store, 1, "/115open/backup", &o).await;
-        assert!(matches!(result, Err(RunAbort::TooManyFailures(2))), "实际: {result:?}");
+        let result = run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o).await;
+        assert!(
+            matches!(result, Err(RunAbort::TooManyFailures(2))),
+            "实际: {result:?}"
+        );
         assert_eq!(ctx.stats_snapshot().failed, 2);
     }
 
@@ -803,26 +1025,33 @@ mod tests {
     async fn 风控错误立刻中止整轮() {
         let src = sample_source();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let dest = std::sync::Arc::new(FakeDest::new());
         *dest.risk_on.lock().unwrap() = Some("a.txt".to_string());
         let o = opts(src.path().to_str().unwrap());
 
         let (ctx, _log) = test_ctx(fast_policy());
-        let result = run(&ctx, &dest, &store, 1, "/115open/backup", &o).await;
-        assert!(matches!(result, Err(RunAbort::RiskControl(_))), "实际: {result:?}");
+        let result = run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o).await;
+        assert!(
+            matches!(result, Err(RunAbort::RiskControl(_))),
+            "实际: {result:?}"
+        );
     }
 
     #[tokio::test]
     async fn 中断留下的临时文件会被清理() {
         let src = sample_source();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let dest = std::sync::Arc::new(FakeDest::new());
         dest.put("/115open/backup/stale.bin.bmpart", b"partial");
-        store.add_pending(1, "/115open/backup/stale.bin.bmpart").unwrap();
+        store
+            .add_pending(1, "/115open/backup/stale.bin.bmpart")
+            .unwrap();
         let o = opts(src.path().to_str().unwrap());
 
         let (ctx, _log) = test_ctx(fast_policy());
-        run(&ctx, &dest, &store, 1, "/115open/backup", &o).await.unwrap();
+        run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
+            .await
+            .unwrap();
         assert!(!dest.exists("/115open/backup/stale.bin.bmpart"));
         assert!(store.list_pending(1).unwrap().is_empty());
     }
@@ -831,12 +1060,14 @@ mod tests {
     async fn 上传校验通过后删除本地文件() {
         let src = sample_source();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let dest = std::sync::Arc::new(FakeDest::new());
         let mut o = opts(src.path().to_str().unwrap());
         o.delete_local = true;
 
         let (ctx, _log) = test_ctx(fast_policy());
-        run(&ctx, &dest, &store, 1, "/115open/backup", &o).await.unwrap();
+        run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
+            .await
+            .unwrap();
 
         assert_eq!(dest.upload_count(), 2);
         assert_eq!(ctx.stats_snapshot().local_deleted, 2);
@@ -853,13 +1084,13 @@ mod tests {
     async fn 上传失败时不动本地文件() {
         let src = sample_source();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let dest = std::sync::Arc::new(FakeDest::new());
         *dest.fail_uploads.lock().unwrap() = 10;
         let mut o = opts(src.path().to_str().unwrap());
         o.delete_local = true;
 
         let (ctx, _log) = test_ctx(fast_policy());
-        let _ = run(&ctx, &dest, &store, 1, "/115open/backup", &o).await;
+        let _ = run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o).await;
         assert!(src.path().join("a.txt").exists(), "上传失败不能删本地");
         assert!(src.path().join("sub/b.txt").exists());
         assert_eq!(ctx.stats_snapshot().local_deleted, 0);
@@ -870,13 +1101,15 @@ mod tests {
         let src = sample_source();
         let trash = tempfile::tempdir().unwrap();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let dest = std::sync::Arc::new(FakeDest::new());
         let mut o = opts(src.path().to_str().unwrap());
         o.delete_local = true;
         o.local_trash = Some(trash.path().to_string_lossy().to_string());
 
         let (ctx, _log) = test_ctx(fast_policy());
-        run(&ctx, &dest, &store, 1, "/115open/backup", &o).await.unwrap();
+        run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
+            .await
+            .unwrap();
         assert!(!src.path().join("a.txt").exists());
         assert!(trash.path().join("a.txt").exists(), "应移到回收目录");
         assert!(trash.path().join("sub/b.txt").exists());
@@ -886,13 +1119,16 @@ mod tests {
     async fn 与同步删除互斥() {
         let src = sample_source();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let dest = std::sync::Arc::new(FakeDest::new());
         let mut o = opts(src.path().to_str().unwrap());
         o.delete_local = true;
         o.sync_delete = true;
         let (ctx, _log) = test_ctx(fast_policy());
-        let result = run(&ctx, &dest, &store, 1, "/115open/backup", &o).await;
-        assert!(matches!(result, Err(RunAbort::Error(_))), "实际: {result:?}");
+        let result = run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o).await;
+        assert!(
+            matches!(result, Err(RunAbort::Error(_))),
+            "实际: {result:?}"
+        );
         assert!(src.path().join("a.txt").exists(), "校验失败不能删本地");
     }
 
@@ -900,18 +1136,22 @@ mod tests {
     async fn 已确认在云端的旧文件也会被清理() {
         let src = sample_source();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let dest = std::sync::Arc::new(FakeDest::new());
         // 第一次不带删本地，建立索引
         let o1 = opts(src.path().to_str().unwrap());
         let (ctx1, _l1) = test_ctx(fast_policy());
-        run(&ctx1, &dest, &store, 1, "/115open/backup", &o1).await.unwrap();
+        run(&ctx1, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o1)
+            .await
+            .unwrap();
         assert!(src.path().join("a.txt").exists());
 
         // 第二次打开删本地：文件未变化，但索引里有记录 → 直接清本地
         let mut o2 = opts(src.path().to_str().unwrap());
         o2.delete_local = true;
         let (ctx2, _l2) = test_ctx(fast_policy());
-        run(&ctx2, &dest, &store, 1, "/115open/backup", &o2).await.unwrap();
+        run(&ctx2, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o2)
+            .await
+            .unwrap();
         assert_eq!(dest.upload_count(), 2, "未变化不应重传");
         assert!(!src.path().join("a.txt").exists());
         assert_eq!(ctx2.stats_snapshot().local_deleted, 2);
@@ -936,10 +1176,10 @@ mod tests {
     async fn 删除标记会删掉云端对应文件() {
         let src = sample_source();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let dest = std::sync::Arc::new(FakeDest::new());
         let o = opts(src.path().to_str().unwrap());
         let (ctx, _log) = test_ctx(fast_policy());
-        run(&ctx, &dest, &store, 1, "/115open/backup", &o)
+        run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
             .await
             .unwrap();
         assert!(dest.exists("/115open/backup/a.txt"));
@@ -949,7 +1189,7 @@ mod tests {
         std::fs::write(src.path().join(".qm-delete"), r#"["a.txt"]"#).unwrap();
 
         let (ctx2, _log2) = test_ctx(fast_policy());
-        run(&ctx2, &dest, &store, 1, "/115open/backup", &o)
+        run(&ctx2, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
             .await
             .unwrap();
 
@@ -971,10 +1211,10 @@ mod tests {
     async fn 只有删除标记时也会执行删除() {
         let src = sample_source();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let dest = std::sync::Arc::new(FakeDest::new());
         let o = opts(src.path().to_str().unwrap());
         let (ctx, _log) = test_ctx(fast_policy());
-        run(&ctx, &dest, &store, 1, "/115open/backup", &o)
+        run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
             .await
             .unwrap();
 
@@ -983,7 +1223,7 @@ mod tests {
         std::fs::write(src.path().join(".qm-delete"), r#"["a.txt", "sub/b.txt"]"#).unwrap();
 
         let (ctx2, _log2) = test_ctx(fast_policy());
-        run(&ctx2, &dest, &store, 1, "/115open/backup", &o)
+        run(&ctx2, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
             .await
             .unwrap();
 
@@ -997,10 +1237,10 @@ mod tests {
     async fn 子目录的删除标记与越界路径() {
         let src = sample_source();
         let (_sd, store) = test_store().await;
-        let dest = FakeDest::new();
+        let dest = std::sync::Arc::new(FakeDest::new());
         let o = opts(src.path().to_str().unwrap());
         let (ctx, _log) = test_ctx(fast_policy());
-        run(&ctx, &dest, &store, 1, "/115open/backup", &o)
+        run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
             .await
             .unwrap();
 
@@ -1013,11 +1253,14 @@ mod tests {
         .unwrap();
 
         let (ctx2, _log2) = test_ctx(fast_policy());
-        run(&ctx2, &dest, &store, 1, "/115open/backup", &o)
+        run(&ctx2, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
             .await
             .unwrap();
 
-        assert!(!dest.exists("/115open/backup/sub/b.txt"), "子目录标记应生效");
+        assert!(
+            !dest.exists("/115open/backup/sub/b.txt"),
+            "子目录标记应生效"
+        );
         assert!(dest.exists("/115open/backup/a.txt"), "越界路径不能删");
         assert!(!src.path().join("sub/.qm-delete").exists());
     }

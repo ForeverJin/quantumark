@@ -4,16 +4,16 @@
 // 不涉及任何网络。真实的 CD2 接口由「测试连接 / 自检」在实机上验证。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::io::AsyncReadExt;
 
 use crate::destination::{
-    DestError, Destination, PermissionSummary, ProbeReport, RemoteEntry, UploadOutcome,
-    UploadRequest, split_path,
+    DestError, Destination, PermissionSummary, ProbeReport, RemoteEntry, StagedUpload,
+    UploadOutcome, UploadRequest, split_path,
 };
 
 #[derive(Default)]
@@ -164,7 +164,16 @@ impl Destination for FakeDest {
         Ok(())
     }
 
-    async fn upload(&self, mut req: UploadRequest<'_>) -> Result<UploadOutcome, DestError> {
+    async fn upload(&self, req: UploadRequest<'_>) -> Result<UploadOutcome, DestError> {
+        let staged = self.stage_upload(req).await?;
+        let mut out = self
+            .commit_uploads(vec![staged], &Arc::new(AtomicBool::new(false)))
+            .await?;
+        out.pop()
+            .unwrap_or_else(|| Err(DestError::Other("没有结果".to_string())))
+    }
+
+    async fn stage_upload(&self, mut req: UploadRequest<'_>) -> Result<StagedUpload, DestError> {
         if let Some(pattern) = self.risk_on.lock().unwrap().clone() {
             if req.dst_path.contains(&pattern) {
                 return Err(DestError::RiskControl("770004".to_string()));
@@ -187,16 +196,66 @@ impl Destination for FakeDest {
                 return Err(DestError::Other("长度不一致".to_string()));
             }
         }
-        let (dir, _) = split_path(req.dst_path);
+        let (dir, name) = split_path(req.dst_path);
         self.ensure_parents(&dir);
+        // 阶段一只写临时名，正式名留到结算时才出现（和 CD2 的行为一致）
+        let temp_path = crate::destination::join_path(&dir, &format!("{name}.bmpart"));
         self.files
             .lock()
             .unwrap()
-            .insert(req.dst_path.to_string(), content.clone());
-        self.uploads.lock().unwrap().push(req.dst_path.to_string());
-        Ok(UploadOutcome {
-            size: content.len() as i64,
+            .insert(temp_path.clone(), content.clone());
+        Ok(StagedUpload {
+            dst_path: req.dst_path.to_string(),
+            temp_path,
+            size: content.len() as u64,
+            expect_existing: req.expect_existing,
         })
+    }
+
+    async fn commit_uploads(
+        &self,
+        staged: Vec<StagedUpload>,
+        _cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<Result<UploadOutcome, DestError>>, DestError> {
+        let mut out = Vec::with_capacity(staged.len());
+        for s in staged {
+            // 模拟「CD2 传到 115」这一步失败
+            if let Some(pattern) = self.risk_on.lock().unwrap().clone() {
+                if s.dst_path.contains(&pattern) {
+                    return Err(DestError::RiskControl("770004".to_string()));
+                }
+            }
+            let content = match self.files.lock().unwrap().remove(&s.temp_path) {
+                Some(c) => c,
+                None => {
+                    out.push(Err(DestError::Transient("临时文件不见了".to_string())));
+                    continue;
+                }
+            };
+            {
+                let mut fail = self.fail_uploads.lock().unwrap();
+                if *fail > 0 {
+                    *fail -= 1;
+                    out.push(Err(DestError::Transient("模拟上传失败".to_string())));
+                    continue;
+                }
+            }
+            // 改名：目标已存在且不要求覆盖时模拟成一个独立的失败
+            let exists = self.files.lock().unwrap().contains_key(&s.dst_path);
+            if exists && !s.expect_existing {
+                out.push(Err(DestError::Transient("目标已存在".to_string())));
+                continue;
+            }
+            self.files
+                .lock()
+                .unwrap()
+                .insert(s.dst_path.clone(), content.clone());
+            self.uploads.lock().unwrap().push(s.dst_path.clone());
+            out.push(Ok(UploadOutcome {
+                size: content.len() as i64,
+            }));
+        }
+        Ok(out)
     }
 
     async fn delete(&self, path: &str) -> Result<(), DestError> {

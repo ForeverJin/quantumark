@@ -333,7 +333,7 @@ pub struct Policy {
     #[serde(default = "d1000")]
     pub delete_gap_ms: u64,
     /// 任意两次 CD2 调用之间的最小间隔（毫秒）
-    #[serde(default = "d200")]
+    #[serde(default = "d50")]
     pub rpc_gap_ms: u64,
     /// 上传状态轮询间隔（毫秒）
     #[serde(default = "d10000")]
@@ -350,10 +350,20 @@ pub struct Policy {
     /// 停机错过的定时任务，多久以内补跑（秒）
     #[serde(default = "d86400")]
     pub misfire_window_s: u64,
+    /// 一批同时写入（写到临时名、还在 CD2 队列里等着传）的文件数
+    #[serde(default = "d128")]
+    pub upload_batch: u64,
+    /// 同时在途的 CD2 调用数（1 = 完全串行，命中风控时用它退回）
+    #[serde(default = "d4")]
+    pub rpc_concurrency: u64,
+    /// 单个文件写入 CD2 的超时（分钟）。大文件按 115 的实际上行速度可能要传很久，
+    /// 太短会在写到一半时被掐断（旧值固定 120 秒）。
+    #[serde(default = "d360")]
+    pub upload_timeout_minutes: u64,
 }
 
-fn d200() -> u64 {
-    200
+fn d50() -> u64 {
+    50
 }
 fn d300() -> u64 {
     300
@@ -376,6 +386,16 @@ fn d86400() -> u64 {
 fn dtrue() -> bool {
     true
 }
+fn d128() -> u64 {
+    128
+}
+fn d4() -> u64 {
+    4
+}
+/// 单个文件写入的超时（分钟），默认 6 小时。
+fn d360() -> u64 {
+    360
+}
 
 impl Default for Policy {
     fn default() -> Self {
@@ -383,12 +403,15 @@ impl Default for Policy {
             file_gap_ms: d300(),
             list_gap_ms: d1000(),
             delete_gap_ms: d1000(),
-            rpc_gap_ms: d200(),
+            rpc_gap_ms: d50(),
             poll_ms: d10000(),
             max_failures: d3(),
             cooldown_minutes: d60(),
             upload_immediately: dtrue(),
             misfire_window_s: d86400(),
+            upload_batch: d128(),
+            rpc_concurrency: d4(),
+            upload_timeout_minutes: d360(),
         }
     }
 }
@@ -406,7 +429,9 @@ mod tests {
 
     #[test]
     fn 打码只留末尾四位() {
-        let s = DestSecret::Token { token: "abcdefgh1234".into() };
+        let s = DestSecret::Token {
+            token: "abcdefgh1234".into(),
+        };
         let m = s.masked();
         assert!(m.contains("1234"));
         assert!(!m.contains("abcdefgh"));
@@ -424,6 +449,8 @@ mod tests {
         assert_eq!(p.poll_ms, 5000);
         assert_eq!(p.file_gap_ms, 300);
         assert!(p.upload_immediately);
+        // 老库里没有这个字段，必须回落到 6 小时（以前写死 120 秒，大文件传不完）
+        assert_eq!(p.upload_timeout_minutes, 360);
     }
 
     #[test]

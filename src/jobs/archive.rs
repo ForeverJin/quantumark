@@ -61,7 +61,9 @@ pub async fn run(
         return Err(RunAbort::Error("容器里找不到 zstd".to_string()));
     }
     if recipient.is_some() && !program_available("age").await {
-        return Err(RunAbort::Error("选择了加密，但容器里找不到 age".to_string()));
+        return Err(RunAbort::Error(
+            "选择了加密，但容器里找不到 age".to_string(),
+        ));
     }
 
     cleanup_pending(ctx, dest, store, job_id).await?;
@@ -139,6 +141,7 @@ pub async fn run(
             expect_existing: false,
             progress,
             cancel: ctx.cancel_flag(),
+            immediate: ctx.policy().upload_immediately,
         })
         .await;
     ticker.abort();

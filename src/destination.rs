@@ -150,12 +150,35 @@ pub struct UploadRequest<'a> {
     pub progress: Arc<std::sync::atomic::AtomicU64>,
     /// 取消标志
     pub cancel: Arc<AtomicBool>,
+    /// 要求 CD2 立刻上传（绕过它的上传槽位上限）。
+    ///
+    /// 批量写入时会同时有多个文件在 CD2 队列里，这个开关若为 true 就会让
+    /// CD2 把整批一次性打到 115，绕过它自己的并发上限；所以批量路径传 false，
+    /// 让 CD2 的 `maxProcessTasks` 来限流。
+    pub immediate: bool,
 }
 
 /// 上传结果。
 #[derive(Debug, Clone)]
 pub struct UploadOutcome {
     pub size: i64,
+}
+
+/// 阶段一（写入临时名）完成后的凭证，交给 [`Destination::commit_uploads`] 结算。
+///
+/// 分成两阶段是为了让多个文件在 CD2 侧排队并行上传：115 每个文件的上传固定
+/// 要花掉建文件 → 传输 → 改名这几次往返，串行做的话耗时与文件数成正比，
+/// 而与字节数无关（实测 306 字节的文件也要 2 秒）。
+#[derive(Debug, Clone)]
+pub struct StagedUpload {
+    /// 正式名（结算成功后即这个路径）
+    pub dst_path: String,
+    /// 临时名（`.bmpart`）
+    pub temp_path: String,
+    /// 已经写入的字节数
+    pub size: u64,
+    /// 目的地原本是否已有同名文件（决定改名时要不要先删旧版本）
+    pub expect_existing: bool,
 }
 
 /// 目的地。
@@ -175,6 +198,43 @@ pub trait Destination: Send + Sync {
 
     /// 上传一个文件：写临时名 → 等真正传完 → 校验 → 改名为正式名。
     async fn upload(&self, req: UploadRequest<'_>) -> Result<UploadOutcome, DestError>;
+
+    /// 阶段一：把数据写进临时名，**不等** CD2 传到 115。
+    ///
+    /// 返回的 [`StagedUpload`] 必须交给 [`commit_uploads`](Self::commit_uploads)
+    /// 结算（等传完 → 校验 → 改名），否则云端只会留下临时文件。
+    /// 默认实现退回「一次性 `upload` 但先不发布」的语义，目的地可以覆盖它。
+    async fn stage_upload(&self, req: UploadRequest<'_>) -> Result<StagedUpload, DestError> {
+        let dst_path = req.dst_path.to_string();
+        let expect_existing = req.expect_existing;
+        let out = self.upload(req).await?;
+        Ok(StagedUpload {
+            dst_path,
+            temp_path: String::new(),
+            size: out.size.max(0) as u64,
+            expect_existing,
+        })
+    }
+
+    /// 阶段二：结算一批阶段一的结果（等传输完成、核对大小、批量改名）。
+    ///
+    /// 返回与入参一一对应的结果；单个文件失败只影响它自己。
+    /// 风控错误直接返回，调用方会整轮中止。
+    async fn commit_uploads(
+        &self,
+        staged: Vec<StagedUpload>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<Result<UploadOutcome, DestError>>, DestError> {
+        let _ = cancel;
+        Ok(staged
+            .into_iter()
+            .map(|s| {
+                Ok(UploadOutcome {
+                    size: s.size as i64,
+                })
+            })
+            .collect())
+    }
 
     /// 删除路径（目录或文件）。
     async fn delete(&self, path: &str) -> Result<(), DestError>;
@@ -206,9 +266,15 @@ mod tests {
     fn 路径拼接与拆分() {
         assert_eq!(join_path("/115open", "备份"), "/115open/备份");
         assert_eq!(join_path("/115open/a/", "b/c.mkv"), "/115open/a/b/c.mkv");
-        assert_eq!(split_path("/115open/a/b.mkv"), ("/115open/a".into(), "b.mkv".into()));
+        assert_eq!(
+            split_path("/115open/a/b.mkv"),
+            ("/115open/a".into(), "b.mkv".into())
+        );
         assert_eq!(split_path("/b.mkv"), ("/".into(), "b.mkv".into()));
-        assert_eq!(split_path("/115open/dir/"), ("/115open".into(), "dir".into()));
+        assert_eq!(
+            split_path("/115open/dir/"),
+            ("/115open".into(), "dir".into())
+        );
     }
 
     #[test]

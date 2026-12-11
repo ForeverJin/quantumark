@@ -16,13 +16,21 @@ const S = {
   createdToken: null,
   ageKey: null,
   runFilter: '',
+  runsCache: [],
+  runsTimer: null,
   log: { runId: null, offset: 0, timer: null, text: '' },
-  remotePick: null,
+  preview: null,
   localPick: null,
   error: null,
+  online: true,
+  busy: Object.create(null),
+  // 只留在内存里，绝不写入 sessionStorage / 日志。
+  jobDraftSecrets: Object.create(null),
+  destDraftSecrets: Object.create(null),
 };
 
 const app = document.getElementById('app');
+const UI_STATE_KEY = 'quantumark_ui_state_v1';
 
 function brandMark() {
   return `<span class="brand__mark" aria-hidden="true">
@@ -68,6 +76,18 @@ function fmtTime(ts) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+function truncateText(value, max) {
+  const text = String(value == null ? '' : value);
+  const chars = [...text];
+  return chars.length > max ? chars.slice(0, max).join('') + '…' : text;
+}
+
+function serviceBadge() {
+  return S.online
+    ? '<span class="badge ok">服务在线</span>'
+    : '<span class="badge bad">服务离线</span>';
+}
+
 function statusBadge(status, running) {
   if (running) return '<span class="badge run">运行中</span>';
   const map = {
@@ -84,12 +104,21 @@ function statusBadge(status, running) {
 async function api(path, method = 'GET', body = null) {
   const headers = { 'Content-Type': 'application/json' };
   if (S.csrf) headers['X-QM-CSRF'] = S.csrf;
-  const res = await fetch('/api' + path, {
-    method,
-    headers,
-    body: body == null ? undefined : JSON.stringify(body),
-  });
+  let res;
+  try {
+    res = await fetch('/api' + path, {
+      method,
+      headers,
+      body: body == null ? undefined : JSON.stringify(body),
+    });
+    S.online = true;
+  } catch (e) {
+    S.online = false;
+    throw new Error('无法连接服务，请检查容器是否在线');
+  }
   if (res.status === 401) {
+    stopPolling();
+    clearWorkspaceState();
     S.csrf = null;
     S.error = '会话已过期，请重新登录';
     renderAuth();
@@ -103,18 +132,119 @@ async function api(path, method = 'GET', body = null) {
 
 // ---------- 启动与登录 ----------
 
+function readHashView() {
+  const id = (location.hash || '').replace(/^#\/?/, '');
+  return TABS.some(([view]) => view === id) ? id : null;
+}
+
+function syncHash() {
+  const next = '#' + S.view;
+  if (location.hash !== next) history.replaceState(null, '', next);
+}
+
+function clearStoredUiState() {
+  try { sessionStorage.removeItem(UI_STATE_KEY); } catch (e) { /* 忽略 */ }
+}
+
+// 表单公开字段可以恢复；令牌、密码只在内存里保留。
+const SECRET_FORM_KEYS = new Set(['token', 'password', 'mysql_password']);
+
+function stripFormSecrets(value) {
+  if (Array.isArray(value)) return value.map(stripFormSecrets);
+  if (!value || typeof value !== 'object') return value;
+  const out = {};
+  Object.entries(value).forEach(([key, item]) => {
+    if (!SECRET_FORM_KEYS.has(key)) out[key] = stripFormSecrets(item);
+  });
+  return out;
+}
+
+function jobFormPublic(form) {
+  return form ? stripFormSecrets(form) : null;
+}
+
+function destFormPublic(form) {
+  return form ? stripFormSecrets(form) : null;
+}
+
+function saveStoredUiState() {
+  try {
+    if (!S.jobForm && !S.destForm) {
+      sessionStorage.removeItem(UI_STATE_KEY);
+      return;
+    }
+    const data = {
+      jobForm: jobFormPublic(S.jobForm),
+      destForm: destFormPublic(S.destForm),
+    };
+    sessionStorage.setItem(UI_STATE_KEY, JSON.stringify(data));
+  } catch (e) { /* 无痕模式或配额不足时不影响使用 */ }
+}
+
+function restoreStoredUiState() {
+  try {
+    const raw = sessionStorage.getItem(UI_STATE_KEY);
+    if (!raw) return;
+    const data = JSON.parse(raw);
+    if (data.jobForm) S.jobForm = jobFormPublic(data.jobForm);
+    if (data.destForm) S.destForm = destFormPublic(data.destForm);
+  } catch (e) { clearStoredUiState(); }
+}
+
+function stopPolling() {
+  clearInterval(S.log.timer);
+  clearInterval(S.runsTimer);
+  S.log = { runId: null, offset: 0, timer: null, text: '' };
+  S.runsTimer = null;
+}
+
+function clearWorkspaceState() {
+  S.view = 'dashboard';
+  S.jobForm = null;
+  S.destForm = null;
+  S.jobs = [];
+  S.dests = [];
+  S.overview = null;
+  S.policy = null;
+  S.runsCache = [];
+  S.runFilter = '';
+  S.preview = null;
+  S.localPick = null;
+  S.probe = null;
+  S.selftest = null;
+  S.createdToken = null;
+  S.ageKey = null;
+  S.error = null;
+  S.busy = Object.create(null);
+  clearJobDraftSecret();
+  clearDestDraftSecret();
+  clearStoredUiState();
+}
+
+function syncUrl(view) {
+  S.view = view;
+  history.replaceState(null, '', '#' + view);
+}
+
 async function boot() {
   try {
     const me = await (await fetch('/api/me')).json();
     if (me.logged_in) {
       S.csrf = me.csrf;
       await loadAll();
+      restoreStoredUiState();
+      S.view = readHashView() || 'dashboard';
+      syncHash();
+      if (S.view === 'runs') await loadRuns();
       render();
+      startRunsPolling();
     } else {
       S.setupRequired = !!me.needs_setup;
       renderAuth();
     }
   } catch (e) {
+    // api() 在 401 时已经切回登录页，不要再用“加载失败”覆盖它。
+    if (e.message === '未登录') return;
     app.className = '';
     app.innerHTML = `<div class="panel"><div class="errbox">加载失败：${esc(e.message)}</div></div>`;
   }
@@ -174,8 +304,11 @@ async function doLogin() {
     if (!res.ok) throw new Error(res.data.error || '登录失败');
     S.csrf = res.data.csrf;
     await loadAll();
-    S.view = 'dashboard';
+    S.view = readHashView() || 'dashboard';
+    syncHash();
+    if (S.view === 'runs') await loadRuns();
     render();
+    startRunsPolling();
   } catch (e) {
     S.error = e.message;
     renderAuth();
@@ -195,7 +328,11 @@ async function doSetup() {
     S.csrf = res.data.csrf;
     S.setupRequired = false;
     await loadAll();
+    S.view = readHashView() || 'dashboard';
+    syncHash();
+    if (S.view === 'runs') await loadRuns();
     render();
+    startRunsPolling();
   } catch (e) {
     S.error = e.message;
     renderAuth();
@@ -220,10 +357,111 @@ const NAV_ICONS = {
   settings: '<path d="M4 21v-7"/><path d="M4 10V3"/><path d="M12 21v-9"/><path d="M12 8V3"/><path d="M20 21v-5"/><path d="M20 12V3"/><path d="M1 14h6"/><path d="M9 8h6"/><path d="M17 16h6"/>',
 };
 
+// 把当前 DOM 的未提交输入写回状态；render() 会重建整个页面，必须先快照。
+function snapshotJobForm() {
+  if (!S.jobForm) return;
+  const val = (id) => {
+    const el = document.getElementById(id);
+    return el ? el.value : null;
+  };
+  const checked = (id) => {
+    const el = document.getElementById(id);
+    return el ? el.checked : null;
+  };
+  const name = val('f-name');
+  if (name != null) S.jobForm.name = name;
+  const kind = val('f-kind');
+  if (kind) S.jobForm.kind = kind;
+  const destination = val('f-dest');
+  if (destination != null) S.jobForm.destination_id = Number(destination);
+  const remote = val('f-remote');
+  if (remote != null) S.jobForm.remote_dir = remote;
+  const keep = val('f-keep');
+  if (keep != null) S.jobForm.keep = keep === '' ? null : Number(keep);
+  const enabled = checked('f-enabled');
+  if (enabled != null) S.jobForm.enabled = enabled;
+  if (document.getElementById('s-kind')) {
+    const cron = readSchedule();
+    S.jobForm.cron = cron;
+    const mode = val('f-mode');
+    const src = val('f-source');
+    const include = val('f-include');
+    const exclude = val('f-exclude');
+    const host = val('f-host');
+    const port = val('f-port');
+    const user = val('f-user');
+    const dbs = val('f-dbs');
+    const extra = val('f-extra');
+    const zstd = val('f-zstd');
+    const age = val('f-age');
+    const opts = Object.assign({}, S.jobForm.options || {});
+    if (src != null) opts.source = src;
+    if (include != null) opts.include = include.split(',').map((x) => x.trim()).filter(Boolean);
+    if (exclude != null) opts.exclude = exclude.split(',').map((x) => x.trim()).filter(Boolean);
+    if (mode != null) opts.mode = mode;
+    if (host != null) opts.host = host;
+    if (port != null) opts.port = Number(port || 3306);
+    if (user != null) opts.user = user;
+    if (dbs != null) opts.databases = dbs.split(',').map((x) => x.trim()).filter(Boolean);
+    if (extra != null) opts.extra_args = extra.split(/\s+/).filter(Boolean);
+    if (zstd != null) opts.zstd_level = Number(zstd || 3);
+    if (age != null) opts.age_recipient = age.trim() || null;
+    const syncDelete = checked('f-sync-del');
+    if (syncDelete != null) opts.sync_delete = syncDelete;
+    const deleteLocal = checked('f-del-local');
+    if (deleteLocal != null) opts.delete_local = deleteLocal;
+    const trash = val('f-trash');
+    if (trash != null) opts.local_trash = trash.trim() || null;
+    S.jobForm.options = opts;
+  }
+  const pw = val('f-dbpass');
+  if (pw) S.jobDraftSecrets.mysql_password = pw;
+  saveStoredUiState();
+}
+
+function snapshotDestForm() {
+  if (!S.destForm) return;
+  const val = (id) => {
+    const el = document.getElementById(id);
+    return el ? el.value : null;
+  };
+  const name = val('d-name');
+  if (name != null) S.destForm.name = name;
+  const address = val('d-address');
+  if (address != null) S.destForm.address = address;
+  const root = val('d-root');
+  if (root != null) S.destForm.root = root;
+  const user = val('d-user');
+  if (user != null) S.destForm.user = user;
+  const token = val('d-token');
+  if (token) S.destDraftSecrets.token = token;
+  const password = val('d-pass');
+  if (password) S.destDraftSecrets.password = password;
+  saveStoredUiState();
+}
+
+function snapshotForms() {
+  snapshotJobForm();
+  snapshotDestForm();
+}
+
+function clearJobDraftSecret() {
+  S.jobDraftSecrets = Object.create(null);
+}
+
+function clearDestDraftSecret() {
+  S.destDraftSecrets = Object.create(null);
+}
+
 function render() {
+  if (!S.csrf) {
+    renderAuth();
+    return;
+  }
+  saveStoredUiState();
   app.className = '';
   const current = TABS.find(([id]) => id === S.view) || TABS[0];
-  const [viewId, label, title, description] = current;
+  const [, , title, description] = current;
   const tabs = TABS.map(([id, navLabel]) =>
     `<button class="${S.view === id ? 'active' : ''}" data-act="tab" data-view="${id}" aria-current="${S.view === id ? 'page' : 'false'}">
       ${navIcon(id)}<span>${navLabel}</span>
@@ -231,6 +469,7 @@ function render() {
   ).join('');
   const cooldown = S.overview && S.overview.cooldown_until;
   const jobCount = S.overview && S.overview.jobs ? S.overview.jobs.length : S.jobs.length;
+  syncHash();
   let inner = '';
   if (S.view === 'dashboard') inner = viewDashboard();
   else if (S.view === 'jobs') inner = viewJobs();
@@ -253,14 +492,14 @@ function render() {
           ${tabs}
         </nav>
         <div class="sidebar-footer">
-          <div class="sidebar-footer__row"><span><span class="status-dot"></span>服务在线</span><span class="sidebar-footer__value">v${esc(S.overview ? S.overview.version : '')}</span></div>
+          <div class="sidebar-footer__row"><span>${serviceBadge()}</span><span class="sidebar-footer__value">v${esc(S.overview ? S.overview.version : '')}</span></div>
           <div class="sidebar-footer__row"><span>传输通道</span><span class="sidebar-footer__value">CD2 → 115</span></div>
         </div>
       </aside>
       <div class="main-shell">
         <header class="main-header">
           <div class="header-meta">
-            <span class="badge run">服务在线</span>
+            ${serviceBadge()}
             <span class="version">v${esc(S.overview ? S.overview.version : '')}</span>
             ${cooldown ? `<span class="badge bad">风控冷却至 ${esc(cooldown)}</span>` : ''}
           </div>
@@ -332,11 +571,11 @@ function viewDashboard() {
       <td>${statusBadge(last && last.status, j.running)}</td>
       <td>${last ? esc(last.started_at_text) : '—'}</td>
       <td>${last && last.stats ? `${esc(last.stats.uploaded || 0)} 个 / ${fmtBytes(last.stats.uploaded_bytes)}` : '—'}</td>
-      <td>${esc(j.next_run || (j.cron ? j.cron : '仅手动'))}</td>
+      <td>${esc(!j.enabled ? '已停用' : (j.next_run || (j.cron ? j.cron : '仅手动')))}</td>
       <td><div class="row-actions">
         ${j.running
-          ? `<button class="small danger" data-act="stop-job" data-id="${j.id}">停止</button>`
-          : `<button class="small primary" data-act="run-job" data-id="${j.id}">立即运行</button>`}
+          ? `<button class="small danger" data-act="stop-job" data-id="${j.id}" ${S.busy['stop-' + j.id] ? 'disabled' : ''}>停止</button>`
+          : `<button class="small primary" data-act="run-job" data-id="${j.id}" ${S.busy['run-' + j.id] ? 'disabled' : ''}>立即运行</button>`}
         ${last ? `<button class="small" data-act="open-log" data-run="${last.id}">日志</button>` : ''}
       </div></td>
     </tr>`;
@@ -346,8 +585,8 @@ function viewDashboard() {
       <div><h2 style="margin:0">最近任务</h2><div class="hint">最近一次运行状态与下次调度</div></div>
       <span class="badge">${jobs.length} 个</span>
     </div>
-    <table><thead><tr><th>任务</th><th>状态</th><th>上次运行</th><th>上次上传</th><th>下次</th><th></th></tr></thead>
-    <tbody>${rows}</tbody></table></div>`;
+    <div class="table-wrap"><table><thead><tr><th>任务</th><th>状态</th><th>上次运行</th><th>上次上传</th><th>下次</th><th></th></tr></thead>
+    <tbody>${rows}</tbody></table></div></div>`;
 }
 
 // ---------- 任务 ----------
@@ -387,11 +626,12 @@ function viewJobs() {
       <td>${statusBadge(j.last_run && j.last_run.status, j.running)}</td>
       <td><div class="row-actions">
         ${j.running
-          ? `<button class="small danger" data-act="stop-job" data-id="${j.id}">停止</button>`
-          : `<button class="small primary" data-act="run-job" data-id="${j.id}">运行</button>`}
-        ${j.kind === 'mirror' ? `<button class="small" data-act="dry-run" data-id="${j.id}">预览</button>` : ''}
+          ? `<button class="small danger" data-act="stop-job" data-id="${j.id}" ${S.busy['stop-' + j.id] ? 'disabled' : ''}>停止</button>`
+          : `<button class="small primary" data-act="run-job" data-id="${j.id}" ${S.busy['run-' + j.id] ? 'disabled' : ''}>运行</button>`}
+        ${j.kind === 'mirror' ? `<button class="small" data-act="dry-run" data-id="${j.id}" ${S.busy['dry-' + j.id] ? 'disabled' : ''}>预览</button>` : ''}
+        <button class="small" data-act="reset-index" data-id="${j.id}" ${S.busy['reset-' + j.id] ? 'disabled' : ''}>重置索引</button>
         <button class="small" data-act="edit-job" data-id="${j.id}">编辑</button>
-        <button class="small danger" data-act="del-job" data-id="${j.id}">删除</button>
+        <button class="small danger" data-act="del-job" data-id="${j.id}" ${S.busy['del-' + j.id] ? 'disabled' : ''}>删除</button>
       </div></td>
     </tr>`).join('');
 
@@ -399,12 +639,14 @@ function viewJobs() {
     <div class="panel">
       <div class="inline" style="justify-content:space-between">
         <h2 style="margin:0">备份任务</h2>
-        <button class="primary" data-act="new-job">新建任务</button>
+        <button class="primary" data-act="new-job" ${S.dests.length ? '' : 'disabled title="先创建目的地"'}>新建任务</button>
       </div>
-      ${S.jobs.length ? `<table><thead><tr><th>任务</th><th>目的地</th><th>定时</th><th>状态</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
+      ${!S.dests.length ? '<div class="warnbox">还没有目的地。<button class="small" data-act="tab" data-view="dests">去配置目的地</button></div>' : ''}
+      ${S.jobs.length ? `<div class="table-wrap"><table><thead><tr><th>任务</th><th>目的地</th><th>定时</th><th>状态</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
         : '<p class="hint">还没有任务。</p>'}
     </div>
     ${S.jobForm ? viewJobForm() : ''}
+    ${S.preview ? viewPreview() : ''}
     ${S.localPick ? viewLocalPicker() : ''}`;
 }
 
@@ -536,7 +778,7 @@ function updateSchedulePreview() {
 }
 
 function field(label, id, value, placeholder, type) {
-  return `<div><label>${label}</label><input id="${id}" type="${type || 'text'}" value="${esc(value ?? '')}" placeholder="${esc(placeholder || '')}"></div>`;
+  return `<div><label for="${id}">${label}</label><input id="${id}" type="${type || 'text'}" value="${esc(value ?? '')}" placeholder="${esc(placeholder || '')}"></div>`;
 }
 
 function viewJobForm() {
@@ -550,30 +792,33 @@ function viewJobForm() {
   if (f.kind === 'mirror') {
     kindFields = `
       <div class="grid2">
-        <div><label>源目录（容器内路径）</label>
-          <div class="inline"><input id="f-source" value="${esc(f.options.source)}" placeholder="点浏览，从 /host 下选">
-          <button class="small" data-act="pick-local">浏览</button></div></div>
-        <div><label>包含规则（glob，逗号分隔，留空=全部）</label>
+        <div><label for="f-source">源目录（容器内路径）</label>
+          <div class="inline"><input id="f-source" value="${esc(f.options.source)}" placeholder="点浏览，从 /host 下选；SMB 投递目录可直接填 /upload">
+          <button class="small" data-act="pick-local" aria-label="浏览源目录">浏览</button>
+          <button class="small" data-act="use-upload" title="SMB 投递目录">用 /upload</button></div></div>
+        <div><label for="f-include">包含规则（glob，逗号分隔，留空=全部）</label>
           <input id="f-include" value="${esc((f.options.include || []).join(','))}" placeholder="*.mkv,*.jpg"></div>
       </div>
-      <label>排除规则（glob，逗号分隔）</label>
+      <label for="f-exclude">排除规则（glob，逗号分隔）</label>
       <input id="f-exclude" value="${esc((f.options.exclude || []).join(','))}">
       <label class="check"><input type="checkbox" id="f-sync-del" ${f.options.sync_delete ? 'checked' : ''}>
         源端删除后，云端也删除（进 115 回收站）</label>
       <label class="check"><input type="checkbox" id="f-del-local" ${f.options.delete_local ? 'checked' : ''}>
         上传校验通过后删除本地文件（本地不留存；源目录必须以可写方式挂载，例如 /upload）</label>
-      <label>删本地时先移到（可选，留空=直接删除；必须在源目录之外）</label>
+      ${f.options.delete_local ? `<div class="warnbox">投递队列模式：共享目录只作为待传队列，成功上传后会被清空。请关闭「同步删除」，并确认源目录才是权威副本。</div>` : ''}
+      <label for="f-trash">删本地时先移到（可选，留空=直接删除；必须在源目录之外）</label>
       <input id="f-trash" value="${esc(f.options.local_trash || '')}" placeholder="/upload/.trash">`;
   } else if (f.kind === 'archive') {
     kindFields = `
       <div class="grid2">
-        <div><label>源目录（容器内路径）</label>
-          <div class="inline"><input id="f-source" value="${esc(f.options.source)}" placeholder="点浏览，从 /host 下选">
-          <button class="small" data-act="pick-local">浏览</button></div></div>
+        <div><label for="f-source">源目录（容器内路径）</label>
+          <div class="inline"><input id="f-source" value="${esc(f.options.source)}" placeholder="点浏览，从 /host 下选；SMB 投递目录可直接填 /upload">
+          <button class="small" data-act="pick-local" aria-label="浏览源目录">浏览</button>
+          <button class="small" data-act="use-upload" title="SMB 投递目录">用 /upload</button></div></div>
         <div><label>zstd 压缩级别（1-19）</label>
           <input id="f-zstd" type="number" min="1" max="19" value="${esc(f.options.zstd_level || 3)}"></div>
       </div>
-      <label>排除规则（glob，逗号分隔）</label>
+      <label for="f-exclude">排除规则（glob，逗号分隔）</label>
       <input id="f-exclude" value="${esc((f.options.exclude || []).join(','))}">
       ${ageFields(f.options)}`;
   } else {
@@ -583,8 +828,8 @@ function viewJobForm() {
         ${field('数据库地址', 'f-host', f.options.host, '192.168.8.139')}
         ${field('端口', 'f-port', f.options.port || 3306, '3306', 'number')}
         ${field('用户名', 'f-user', f.options.user, 'admin')}
-        <div><label>密码（留空=不修改）</label>
-          <input id="f-dbpass" type="password" placeholder="${f.has_secret ? '已设置，留空不改' : '数据库密码'}"></div>
+        <div><label for="f-dbpass">密码（留空=不修改）</label>
+          <input id="f-dbpass" type="password" value="${esc(S.jobDraftSecrets.mysql_password || '')}" autocomplete="new-password" placeholder="${f.has_secret ? '已设置，留空不改' : '数据库密码'}"></div>
       </div>
       <label>库名（逗号分隔，留空=所有非系统库）</label>
       <input id="f-dbs" value="${esc((f.options.databases || []).join(','))}" placeholder="inventory_db,ominscope">
@@ -598,7 +843,7 @@ function viewJobForm() {
       <p class="hint">用 mariadb-dump 导出（兼容 MySQL 8.x），带 --single-transaction：不锁表、不用停库。</p>`;
     const filesFields = `
       <div class="grid2">
-        <div><label>数据目录（容器内路径）</label>
+        <div><label for="f-source">数据目录（容器内路径）</label>
           <div class="inline"><input id="f-source" value="${esc(f.options.source)}" placeholder="点浏览，从 /host 下选 datadir">
           <button class="small" data-act="pick-local">浏览</button></div></div>
         <div></div>
@@ -644,10 +889,33 @@ function viewJobForm() {
     ${kindFields}
     <label class="check"><input type="checkbox" id="f-enabled" ${f.enabled ? 'checked' : ''}> 启用（定时任务只跑启用的）</label>
     <div style="margin-top:16px" class="row-actions">
-      <button class="primary" data-act="save-job">保存</button>
-      <button data-act="cancel-job">取消</button>
+      <button class="primary" data-act="save-job" ${!S.dests.length || S.busy.saveJob ? 'disabled' : ''}>${S.busy.saveJob ? '保存中…' : '保存'}</button>
+      <button data-act="cancel-job" ${S.busy.saveJob ? 'disabled' : ''}>取消</button>
     </div>
     <p class="hint">定时时区跟随容器的 TZ；需要更复杂的规则时选"自定义 cron"直接写 5 段表达式。远端目录必须在目的地根路径之下。</p>
+  </div>`;
+}
+
+function viewPreview() {
+  const p = S.preview;
+  const sample = (p.sample || []).map((r) => `<div class="mono">${esc(r)}</div>`).join('');
+  return `<div class="panel">
+    <div class="inline" style="justify-content:space-between">
+      <div>
+        <h2 style="margin:0">预览结果</h2>
+        <div class="hint">${esc(p.jobName || '')}</div>
+      </div>
+      <button class="small" data-act="close-preview">关闭</button>
+    </div>
+    <div class="kv">
+      <div>扫描文件</div><div>${esc(p.scanned)}</div>
+      <div>需要上传</div><div>${esc(p.candidates)}</div>
+      <div>未变化</div><div>${esc(p.unchanged)}</div>
+      <div>按规则排除</div><div>${esc(p.excluded)}</div>
+      <div>跳过符号链接</div><div>${esc(p.symlinks)}</div>
+      <div>首次运行</div><div>${p.first_run ? '是（运行时会先读一次云端目录做认领）' : '否'}</div>
+    </div>
+    ${sample ? `<h3>样例</h3><div class="preview-list">${sample}</div>` : ''}
   </div>`;
 }
 
@@ -731,39 +999,58 @@ function readJobForm() {
   };
   if (kind === 'mysql') {
     const pw = document.getElementById('f-dbpass');
-    if (pw && pw.value) body.mysql_password = pw.value;
+    const value = pw && pw.value ? pw.value : S.jobDraftSecrets.mysql_password;
+    if (value) body.mysql_password = value;
   }
   return body;
 }
 
 // ---------- 运行记录 ----------
 
-function viewRuns() {
-  const rows = S.runsCache || [];
-  const jobOptions = ['<option value="">全部任务</option>']
-    .concat(S.jobs.map((j) => `<option value="${j.id}" ${String(S.runFilter) === String(j.id) ? 'selected' : ''}>${esc(j.name)}</option>`))
-    .join('');
-  const body = rows.map((r) => `<tr>
+function runsRowsHtml(rows) {
+  return rows.map((r) => `<tr>
       <td class="mono">#${r.id}</td>
       <td>${esc(r.job_name || ('任务 ' + r.job_id))}</td>
       <td>${statusBadge(r.status, r.status === 'running')}</td>
       <td>${esc(r.started_at_text)}</td>
       <td>${r.stats ? `${esc(r.stats.uploaded || 0)} 个 / ${fmtBytes(r.stats.uploaded_bytes)}` : '—'}</td>
       <td>${esc(r.trigger === 'manual' ? '手动' : '定时')}</td>
-      <td>${esc(r.error || '')}</td>
+      <td class="error-cell" title="${esc(r.error || '')}">${esc(truncateText(r.error || '', 80))}</td>
       <td><button class="small" data-act="open-log" data-run="${r.id}">日志</button></td>
     </tr>`).join('');
+}
+
+function runsContentHtml(rows) {
+  const runningHint = rows.some((r) => r.status === 'running')
+    ? '<p class="hint">存在运行中的任务，记录会自动刷新。</p>'
+    : '';
+  if (!rows.length) return runningHint + '<p class="hint">还没有运行记录。</p>';
+  return runningHint + `<div class="table-wrap" data-runs-table><table><thead><tr><th>#</th><th>任务</th><th>状态</th><th>开始</th><th>上传</th><th>触发</th><th>说明</th><th></th></tr></thead><tbody>${runsRowsHtml(rows)}</tbody></table></div>`;
+}
+
+function updateRunsContent() {
+  const content = document.querySelector('[data-runs-content]');
+  if (!content) return false;
+  content.innerHTML = runsContentHtml(S.runsCache || []);
+  return true;
+}
+
+function viewRuns() {
+  const rows = S.runsCache || [];
+  const jobOptions = ['<option value="">全部任务</option>']
+    .concat(S.jobs.map((j) => `<option value="${j.id}" ${String(S.runFilter) === String(j.id) ? 'selected' : ''}>${esc(j.name)}</option>`))
+    .join('');
   return `
-    <div class="panel">
+    <div class="panel" data-runs-panel>
       <div class="inline" style="justify-content:space-between">
         <h2 style="margin:0">运行记录</h2>
         <div class="inline">
+          <label class="visually-hidden" for="run-filter">按任务筛选运行记录</label>
           <select id="run-filter" style="width:200px">${jobOptions}</select>
-          <button class="small" data-act="reload-runs">刷新</button>
+          <button class="small" data-act="reload-runs" ${S.busy.reloadRuns ? 'disabled' : ''}>${S.busy.reloadRuns ? '刷新中…' : '刷新'}</button>
         </div>
       </div>
-      ${rows.length ? `<table><thead><tr><th>#</th><th>任务</th><th>状态</th><th>开始</th><th>上传</th><th>触发</th><th>说明</th><th></th></tr></thead><tbody>${body}</tbody></table>`
-        : '<p class="hint">还没有运行记录。</p>'}
+      <div data-runs-content>${runsContentHtml(rows)}</div>
     </div>
     ${S.log.runId ? viewLogPanel() : ''}`;
 }
@@ -773,7 +1060,7 @@ function viewLogPanel() {
     <div class="inline" style="justify-content:space-between">
       <h2 style="margin:0">运行 #${S.log.runId} 日志</h2>
       <div class="row-actions">
-        <button class="small" data-act="reload-log">刷新</button>
+        <button class="small" data-act="reload-log" ${S.busy.reloadLog ? 'disabled' : ''}>${S.busy.reloadLog ? '刷新中…' : '刷新'}</button>
         <button class="small" data-act="close-log">关闭</button>
       </div>
     </div>
@@ -782,33 +1069,60 @@ function viewLogPanel() {
 }
 
 async function openLog(runId) {
+  snapshotForms();
+  clearInterval(S.log.timer);
   S.log = { runId, offset: 0, timer: null, text: '' };
   S.view = 'runs';
-  await loadRuns();
-  await pollLog();
+  syncUrl('runs');
+  try {
+    await loadRuns();
+    await pollLog();
+  } catch (e) {
+    if (S.csrf) toast(e.message, true);
+  }
   render();
-  clearInterval(S.log.timer);
-  S.log.timer = setInterval(pollLog, 3000);
+  // 同一个全局 timer 只轮询当前打开的日志，切换日志时先清掉旧的。
+  if (S.log.runId && S.csrf) S.log.timer = setInterval(pollLog, 3000);
 }
 
 async function pollLog() {
   if (!S.log.runId) return;
   try {
     const res = await api(`/runs/${S.log.runId}/log?offset=${S.log.offset}`);
+    if (!S.log.runId) return;
     S.log.offset = res.offset;
     if (res.text) S.log.text += res.text;
     const box = document.getElementById('log-box');
     if (box) {
+      const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 32;
       box.textContent = S.log.text;
-      box.scrollTop = box.scrollHeight;
+      if (atBottom) box.scrollTop = box.scrollHeight;
     }
-  } catch (e) { /* 忽略轮询错误 */ }
+  } catch (e) {
+    S.online = false;
+  }
 }
 
 async function loadRuns() {
   const q = S.runFilter ? `?job_id=${S.runFilter}&limit=100` : '?limit=100';
   const res = await api('/runs' + q);
   S.runsCache = res.items || [];
+}
+
+async function refreshRunsIfActive() {
+  if (S.view !== 'runs' || S.busy.loadRuns) return;
+  S.busy.loadRuns = true;
+  try {
+    await loadRuns();
+    // 只替换记录区域，保留筛选框焦点和页面位置。
+    if (S.view === 'runs' && !updateRunsContent()) render();
+  } catch (e) { /* 自动刷新失败时保留旧数据，避免打断操作 */ }
+  finally { S.busy.loadRuns = false; }
+}
+
+function startRunsPolling() {
+  if (S.runsTimer) return;
+  S.runsTimer = setInterval(refreshRunsIfActive, 5000);
 }
 
 // ---------- 目的地 ----------
@@ -820,10 +1134,10 @@ function viewDests() {
       <td class="mono">${esc(d.root)}</td>
       <td>${esc(d.secret_masked)}</td>
       <td><div class="row-actions">
-        <button class="small" data-act="probe" data-id="${d.id}">测试连接</button>
-        <button class="small" data-act="selftest" data-id="${d.id}">自检</button>
+        <button class="small" data-act="probe" data-id="${d.id}" ${S.busy['probe-' + d.id] ? 'disabled' : ''}>${S.busy['probe-' + d.id] ? '测试中…' : '测试连接'}</button>
+        <button class="small" data-act="selftest" data-id="${d.id}" ${S.busy['selftest-' + d.id] ? 'disabled' : ''}>${S.busy['selftest-' + d.id] ? '自检中…' : '自检'}</button>
         <button class="small" data-act="edit-dest" data-id="${d.id}">编辑</button>
-        <button class="small danger" data-act="del-dest" data-id="${d.id}">删除</button>
+        <button class="small danger" data-act="del-dest" data-id="${d.id}" ${S.busy['del-dest-' + d.id] ? 'disabled' : ''}>删除</button>
       </div></td>
     </tr>`).join('');
 
@@ -833,7 +1147,7 @@ function viewDests() {
         <h2 style="margin:0">目的地</h2>
         <button class="primary" data-act="new-dest">新增目的地</button>
       </div>
-      ${S.dests.length ? `<table><thead><tr><th>名称</th><th>CD2 地址</th><th>根路径</th><th>凭据</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
+      ${S.dests.length ? `<div class="table-wrap"><table><thead><tr><th>名称</th><th>CD2 地址</th><th>根路径</th><th>凭据</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
         : '<p class="hint">还没有目的地。首版只支持 CD2，填好地址和 API Token 即可。</p>'}
       <p class="hint">说明：备份管理器只认识 CD2 的地址和令牌，115 的读写都由 CD2 完成。</p>
     </div>
@@ -854,22 +1168,22 @@ function viewDestForm() {
       ${field('根路径', 'd-root', f.root, '/115open')}
     </div>
     <div class="sep"></div>
-    <label>API Token（推荐）</label>
-    <input id="d-token" type="password" placeholder="${f.id && f.has_secret ? '已设置，留空不修改' : '在 CD2 网页 → 令牌管理里创建'}">
+    <label for="d-token">API Token（推荐）</label>
+    <input id="d-token" type="password" value="${esc(S.destDraftSecrets.token || '')}" autocomplete="new-password" placeholder="${f.id && f.has_secret ? '已设置，留空不修改' : '在 CD2 网页 → 令牌管理里创建'}">
     <p class="hint">需要的权限：列目录、建文件夹、建文件、写入、改名、删除、查看传输任务（空间信息可选）；建议把令牌根目录限制到 <span class="mono">/115open</span>。</p>
     <div class="sep"></div>
     <h3>或者用 CD2 账号密码（可选）</h3>
     <div class="grid2">
       ${field('CD2 账号', 'd-user', f.user, '登录 CD2 网页的账号')}
-      <div><label>CD2 密码</label><input id="d-pass" type="password" placeholder="仅在没填 Token 时使用"></div>
+      <div><label for="d-pass">CD2 密码</label><input id="d-pass" type="password" value="${esc(S.destDraftSecrets.password || '')}" autocomplete="new-password" placeholder="仅在没填 Token 时使用"></div>
     </div>
     <div class="row-actions" style="margin-top:10px">
-      <button class="small" data-act="make-token">用账号密码生成最小权限 Token</button>
+      <button class="small" data-act="make-token" ${S.busy.makeToken ? 'disabled' : ''}>${S.busy.makeToken ? '生成中…' : '用账号密码生成最小权限 Token'}</button>
     </div>
     <div style="margin-top:16px" class="row-actions">
-      <button class="primary" data-act="save-dest">保存</button>
-      <button data-act="probe-form">测试连接</button>
-      <button data-act="cancel-dest">取消</button>
+      <button class="primary" data-act="save-dest" ${S.busy.saveDest ? 'disabled' : ''}>${S.busy.saveDest ? '保存中…' : '保存'}</button>
+      <button data-act="probe-form" ${S.busy.probeForm ? 'disabled' : ''}>${S.busy.probeForm ? '测试中…' : '测试连接'}</button>
+      <button data-act="cancel-dest" ${S.busy.saveDest ? 'disabled' : ''}>取消</button>
     </div>
   </div>`;
 }
@@ -882,9 +1196,9 @@ function readDestForm() {
     name: val('d-name'),
     address: val('d-address'),
     root: val('d-root'),
-    token: val('d-token') || undefined,
+    token: val('d-token') || S.destDraftSecrets.token || undefined,
     user: val('d-user') || undefined,
-    password: val('d-pass') || undefined,
+    password: val('d-pass') || S.destDraftSecrets.password || undefined,
   };
 }
 
@@ -918,7 +1232,7 @@ function viewProbe() {
 
 function viewSelftest() {
   const r = S.selftest;
-  if (r.error) return `<div class="panel"><h2>自检</h2><div class="errbox">${esc(r.error)}</div></div>`;
+  if (r.error) return `<div class="panel"><div class="inline" style="justify-content:space-between"><h2 style="margin:0">自检</h2><button class="small" data-act="close-selftest">关闭</button></div><div class="errbox">${esc(r.error)}</div></div>`;
   const rows = (r.steps || []).map((st) => `<div class="kv" style="margin:6px 0">
       <div>${st.ok ? '✅' : '❌'} ${esc(st.name)}</div>
       <div class="mono">${esc(st.detail)}</div>
@@ -957,15 +1271,18 @@ function viewSettings() {
         ${field('文件之间最小间隔（毫秒）', 'p-file-gap', p.file_gap_ms, '300', 'number')}
         ${field('列目录最小间隔（毫秒）', 'p-list-gap', p.list_gap_ms, '1000', 'number')}
         ${field('删除最小间隔（毫秒）', 'p-del-gap', p.delete_gap_ms, '1000', 'number')}
-        ${field('任意 CD2 调用最小间隔（毫秒）', 'p-rpc-gap', p.rpc_gap_ms, '200', 'number')}
+        ${field('任意 CD2 调用最小间隔（毫秒）', 'p-rpc-gap', p.rpc_gap_ms, '50', 'number')}
+        ${field('同时在途的 CD2 调用数', 'p-rpc-conc', p.rpc_concurrency, '4', 'number')}
         ${field('上传状态轮询（毫秒）', 'p-poll', p.poll_ms, '10000', 'number')}
+        ${field('每批同时上传的文件数', 'p-batch', p.upload_batch, '128', 'number')}
         ${field('连续失败几次中止', 'p-maxfail', p.max_failures, '3', 'number')}
         ${field('风控冷却（分钟）', 'p-cooldown', p.cooldown_minutes, '60', 'number')}
         ${field('停机补跑窗口（秒）', 'p-misfire', p.misfire_window_s, '86400', 'number')}
+        ${field('单个文件上传超时（分钟）', 'p-upload-timeout', p.upload_timeout_minutes, '360', 'number')}
       </div>
       <label class="check"><input type="checkbox" id="p-imm" ${p.upload_immediately ? 'checked' : ''}>
         上传时要求 CD2 立刻上传（不排队等待）</label>
-      <div style="margin-top:14px"><button class="primary" data-act="save-policy">保存</button></div>
+      <div style="margin-top:14px"><button class="primary" data-act="save-policy" ${S.busy.savePolicy ? 'disabled' : ''}>${S.busy.savePolicy ? '保存中…' : '保存'}</button></div>
     </div>
 
     <div class="panel">
@@ -974,7 +1291,7 @@ function viewSettings() {
         <div><label>原密码</label><input id="pw-old" type="password"></div>
         <div><label>新密码（至少 8 位）</label><input id="pw-new" type="password"></div>
       </div>
-      <div style="margin-top:14px"><button data-act="save-password">修改密码</button></div>
+      <div style="margin-top:14px"><button data-act="save-password" ${S.busy.savePassword ? 'disabled' : ''}>${S.busy.savePassword ? '修改中…' : '修改密码'}</button></div>
     </div>
 
     <div class="panel">
@@ -991,7 +1308,9 @@ function viewSettings() {
 
 const actions = {
   async tab(elm) {
+    snapshotForms();
     S.view = elm.dataset.view;
+    syncUrl(S.view);
     S.error = null;
     if (S.view === 'runs') await loadRuns();
     if (S.view !== 'runs' && S.log.timer) {
@@ -1003,69 +1322,86 @@ const actions = {
   },
 
   async refresh() {
+    if (S.busy.refresh) return;
+    S.busy.refresh = true;
+    snapshotForms();
     try {
       await loadAll();
       if (S.view === 'runs') await loadRuns();
       render();
       toast('数据已刷新');
     } catch (e) { toast(e.message, true); }
+    finally { S.busy.refresh = false; render(); }
   },
 
   async logout() {
-    await fetch('/api/logout', { method: 'POST' });
+    stopPolling();
     S.csrf = null;
-    S.error = null;
+    clearWorkspaceState();
     renderAuth();
+    try { await fetch('/api/logout', { method: 'POST' }); } catch (e) { /* 本地已退出 */ }
   },
 
   async 'run-job'(elm) {
+    const id = elm.dataset.id;
+    const key = 'run-' + id;
+    if (S.busy[key]) return;
+    S.busy[key] = true;
+    snapshotForms();
     try {
-      await api(`/jobs/${elm.dataset.id}/run`, 'POST');
+      await api(`/jobs/${id}/run`, 'POST');
       toast('已加入队列');
       await loadAll();
-      render();
     } catch (e) { toast(e.message, true); }
+    finally { S.busy[key] = false; render(); }
   },
 
   async 'stop-job'(elm) {
+    const id = elm.dataset.id;
+    const key = 'stop-' + id;
+    if (S.busy[key]) return;
+    S.busy[key] = true;
+    snapshotForms();
     try {
-      await api(`/jobs/${elm.dataset.id}/stop`, 'POST');
+      await api(`/jobs/${id}/stop`, 'POST');
       toast('已请求停止');
       await loadAll();
-      render();
     } catch (e) { toast(e.message, true); }
+    finally { S.busy[key] = false; render(); }
   },
 
   async 'dry-run'(elm) {
+    const id = elm.dataset.id;
+    const key = 'dry-' + id;
+    if (S.busy[key]) return;
+    S.busy[key] = true;
+    snapshotForms();
     try {
-      const res = await api(`/jobs/${elm.dataset.id}/dry-run`, 'POST');
-      const sample = (res.sample || []).map((r) => `<div class="mono">${esc(r)}</div>`).join('');
+      const res = await api(`/jobs/${id}/dry-run`, 'POST');
+      const job = S.jobs.find((j) => String(j.id) === String(id));
+      S.preview = Object.assign({ jobName: job ? job.name : ('任务 ' + id) }, res);
       S.probe = null;
-      render();
-      const panel = document.createElement('div');
-      panel.className = 'panel';
-      panel.innerHTML = `<h2>预览结果</h2>
-        <div class="kv">
-          <div>扫描文件</div><div>${res.scanned}</div>
-          <div>需要上传</div><div>${res.candidates}</div>
-          <div>未变化</div><div>${res.unchanged}</div>
-          <div>按规则排除</div><div>${res.excluded}</div>
-          <div>跳过符号链接</div><div>${res.symlinks}</div>
-          <div>首次运行</div><div>${res.first_run ? '是（运行时会先读一次云端目录做认领）' : '否'}</div>
-        </div>
-        ${sample ? `<h3>样例</h3>${sample}` : ''}`;
-      document.querySelector('.wrap').appendChild(panel);
     } catch (e) { toast(e.message, true); }
+    finally { S.busy[key] = false; render(); }
   },
 
+  'close-preview'() { snapshotForms(); S.preview = null; render(); },
+
   'new-job'() {
+    if (!S.dests.length) { toast('请先配置目的地', true); return; }
+    snapshotForms();
     S.jobForm = {
       id: null, name: '', kind: 'mirror', enabled: true,
-      destination_id: S.dests.length ? S.dests[0].id : '',
-      remote_dir: S.dests.length ? S.dests[0].root + '/backup' : '',
+      destination_id: S.dests[0].id,
+      remote_dir: S.dests[0].root + '/backup',
       cron: '', keep: null, has_secret: false,
-      options: { source: '', include: [], exclude: ['@eaDir', '#recycle', '.DS_Store', 'Thumbs.db', '._*', '*.tmp', '*.part', '*.bmpart', 'qm_push.py', 'qm_push.ps1', '.stfolder', '.Trash*'], sync_delete: false, delete_local: false, local_trash: null },
+      options: {
+        source: '', include: [],
+        exclude: ['@eaDir', '#recycle', '.DS_Store', 'Thumbs.db', '._*', '*.tmp', '*.part', '*.bmpart', 'qm_push.py', 'qm_push.ps1', 'qm_push.command', 'qm_push.cmd', '.qm-delete', '.stfolder', '.Trash*'],
+        sync_delete: false, delete_local: false, local_trash: null,
+      },
     };
+    clearJobDraftSecret();
     S.error = null;
     S.ageKey = null;
     render();
@@ -1073,6 +1409,7 @@ const actions = {
   },
 
   'edit-job'(elm) {
+    snapshotForms();
     const job = S.jobs.find((j) => String(j.id) === elm.dataset.id);
     if (!job) return;
     S.jobForm = {
@@ -1081,43 +1418,84 @@ const actions = {
       cron: job.cron || '', keep: job.keep, has_secret: job.has_secret,
       options: Object.assign({}, job.options),
     };
+    clearJobDraftSecret();
     S.error = null;
     S.ageKey = null;
     render();
   },
 
-  'cancel-job'() { S.jobForm = null; S.error = null; S.ageKey = null; render(); },
+  'cancel-job'() {
+    S.jobForm = null; S.error = null; S.ageKey = null;
+    clearJobDraftSecret();
+    render();
+  },
 
   async 'save-job'() {
+    if (S.busy.saveJob) return;
+    if (!S.dests.length) { S.error = '请先配置目的地'; render(); return; }
+    snapshotForms();
+    const body = readJobForm();
+    if (!body.destination_id) { S.error = '请选择目的地'; render(); return; }
+    S.busy.saveJob = true;
+    S.error = null;
+    render();
     try {
-      const body = readJobForm();
       if (S.jobForm.id) await api(`/jobs/${S.jobForm.id}`, 'PUT', body);
       else await api('/jobs', 'POST', body);
       S.jobForm = null;
-      S.error = null;
+      clearJobDraftSecret();
       await loadAll();
-      render();
       toast('已保存');
-    } catch (e) { S.error = e.message; render(); }
+    } catch (e) {
+      S.error = e.message;
+    } finally {
+      S.busy.saveJob = false;
+      render();
+    }
   },
 
   async 'del-job'(elm) {
     if (!confirm('删除任务？索引和运行记录会一起删掉（115 上的文件不动）')) return;
+    const id = elm.dataset.id;
+    const key = 'del-' + id;
+    if (S.busy[key]) return;
+    S.busy[key] = true;
+    snapshotForms();
     try {
-      await api(`/jobs/${elm.dataset.id}`, 'DELETE');
+      await api(`/jobs/${id}`, 'DELETE');
       await loadAll();
-      render();
       toast('已删除');
     } catch (e) { toast(e.message, true); }
+    finally { S.busy[key] = false; render(); }
+  },
+
+  'reset-index'(elm) {
+    const job = S.jobs.find((j) => String(j.id) === elm.dataset.id);
+    if (!job) return;
+    if (!confirm(`重置「${job.name}」的索引？\n\n下次运行会重新读取一次远端目录做认领。列目录会计入 115 配额，只在索引异常时使用。`)) return;
+    resetIndex(String(job.id));
   },
 
   'pick-local'() {
+    snapshotForms();
     S.localPick = { path: '/host', dirs: [] };
     loadLocalPicker('/host');
   },
 
+  'use-upload'() {
+    snapshotForms();
+    if (!S.jobForm) return;
+    S.jobForm.options.source = '/upload';
+    const input = document.getElementById('f-source');
+    if (input) input.value = '/upload';
+    render();
+    toast('已填入 /upload；这是 SMB 投递目录，请按需开启“上传校验后删除本地文件”');
+  },
+
   async 'new-dest'() {
+    snapshotForms();
     S.destForm = { id: null, name: '', address: 'http://', root: '/115open', has_secret: false };
+    clearDestDraftSecret();
     S.probe = null;
     S.createdToken = null;
     S.error = null;
@@ -1125,129 +1503,224 @@ const actions = {
   },
 
   'edit-dest'(elm) {
+    snapshotForms();
     const d = S.dests.find((x) => String(x.id) === elm.dataset.id);
     if (!d) return;
     S.destForm = { id: d.id, name: d.name, address: d.address, root: d.root, has_secret: d.has_secret };
+    clearDestDraftSecret();
     S.probe = null;
     S.createdToken = null;
     S.error = null;
     render();
   },
 
-  'cancel-dest'() { S.destForm = null; S.probe = null; S.createdToken = null; S.error = null; render(); },
+  'cancel-dest'() {
+    S.destForm = null; S.probe = null; S.createdToken = null; S.error = null;
+    clearDestDraftSecret();
+    render();
+  },
 
   async 'save-dest'() {
+    if (S.busy.saveDest) return;
+    snapshotForms();
+    const body = readDestForm();
+    S.busy.saveDest = true;
+    S.error = null;
+    render();
     try {
-      const body = readDestForm();
       if (S.destForm.id) await api(`/destinations/${S.destForm.id}`, 'PUT', body);
       else await api('/destinations', 'POST', body);
       S.destForm = null;
-      S.error = null;
+      clearDestDraftSecret();
       await loadAll();
-      render();
       toast('已保存');
-    } catch (e) { S.error = e.message; render(); }
+    } catch (e) {
+      S.error = e.message;
+    } finally {
+      S.busy.saveDest = false;
+      render();
+    }
   },
 
   async 'del-dest'(elm) {
     if (!confirm('删除这个目的地？')) return;
+    const key = 'del-dest-' + elm.dataset.id;
+    if (S.busy[key]) return;
+    S.busy[key] = true;
+    snapshotForms();
+    render();
     try {
       await api(`/destinations/${elm.dataset.id}`, 'DELETE');
       await loadAll();
-      render();
       toast('已删除');
     } catch (e) { toast(e.message, true); }
+    finally { S.busy[key] = false; render(); }
   },
 
   async probe(elm) {
-    await runProbe({ id: Number(elm.dataset.id) });
+    const key = 'probe-' + elm.dataset.id;
+    if (S.busy[key]) return;
+    S.busy[key] = true;
+    snapshotForms();
+    render();
+    try { await runProbe({ id: Number(elm.dataset.id) }); }
+    finally { S.busy[key] = false; render(); }
   },
 
   async 'probe-form'() {
-    await runProbe(readDestForm());
+    if (S.busy.probeForm) return;
+    snapshotForms();
+    const input = readDestForm();
+    S.busy.probeForm = true;
+    render();
+    try {
+      // runProbe 自己会重渲染；这里不要提前读取已被替换的 DOM。
+      await runProbe(input);
+    } finally {
+      S.busy.probeForm = false;
+      render();
+    }
   },
 
+  async selftest(elm) {
+    const id = elm.dataset.id;
+    const key = 'selftest-' + id;
+    if (S.busy[key]) return;
+    S.busy[key] = true;
+    snapshotForms();
+    S.selftest = null;
+    render();
+    try {
+      const res = await api(`/destinations/${id}/selftest`, 'POST');
+      S.selftest = res;
+    } catch (e) {
+      S.selftest = { error: e.message };
+    } finally {
+      S.busy[key] = false;
+      S.view = 'dests';
+      render();
+    }
+  },
+
+  'close-selftest'() { snapshotForms(); S.selftest = null; render(); },
+
   'make-token'() {
+    if (S.busy.makeToken) return;
+    snapshotForms();
     const f = readDestForm();
     if (!f.user || !f.password) { toast('先填 CD2 账号和密码', true); return; }
-    makeToken({ address: f.address, root: f.root, user: f.user, password: f.password });
+    S.busy.makeToken = true;
+    render();
+    makeToken({ address: f.address, root: f.root, user: f.user, password: f.password })
+      .finally(() => { S.busy.makeToken = false; render(); });
   },
 
   async 'save-policy'() {
+    if (S.busy.savePolicy) return;
     const num = (id) => Number((document.getElementById(id) || {}).value || 0);
     const body = {
       file_gap_ms: num('p-file-gap'), list_gap_ms: num('p-list-gap'), delete_gap_ms: num('p-del-gap'),
       rpc_gap_ms: num('p-rpc-gap'), poll_ms: num('p-poll'), max_failures: num('p-maxfail'),
+      upload_batch: num('p-batch'), rpc_concurrency: num('p-rpc-conc'),
       cooldown_minutes: num('p-cooldown'), misfire_window_s: num('p-misfire'),
+      upload_timeout_minutes: num('p-upload-timeout'),
       upload_immediately: !!(document.getElementById('p-imm') || {}).checked,
     };
+    S.busy.savePolicy = true;
+    render();
     try {
       await api('/policy', 'PUT', body);
       S.policy = await api('/policy');
       toast('已保存');
-      render();
     } catch (e) { toast(e.message, true); }
+    finally { S.busy.savePolicy = false; render(); }
   },
 
   async 'save-password'() {
+    if (S.busy.savePassword) return;
     const oldPw = (document.getElementById('pw-old') || {}).value || '';
     const newPw = (document.getElementById('pw-new') || {}).value || '';
+    S.busy.savePassword = true;
+    render();
     try {
       await api('/password', 'POST', { old: oldPw, new: newPw });
       toast('密码已修改');
-      render();
     } catch (e) { toast(e.message, true); }
+    finally { S.busy.savePassword = false; render(); }
   },
 
   async keygen() {
+    if (S.busy.keygen) return;
+    snapshotForms();
+    S.busy.keygen = true;
+    render();
     try {
-      // 先把当前表单内容收进状态，重渲染时才不会丢
-      if (S.jobForm) {
-        const current = readJobForm();
-        S.jobForm.options = current.options;
-        S.jobForm.keep = current.keep;
-        S.jobForm.name = current.name;
-        S.jobForm.remote_dir = current.remote_dir;
-        S.jobForm.cron = current.cron || '';
-        S.jobForm.enabled = current.enabled;
-        S.jobForm.destination_id = current.destination_id;
-      }
       S.ageKey = await api('/age/keygen', 'POST');
       if (S.jobForm && S.ageKey.recipient) S.jobForm.options.age_recipient = S.ageKey.recipient;
-      render();
     } catch (e) { toast(e.message, true); }
+    finally { S.busy.keygen = false; render(); }
   },
 
-  'open-log'(elm) { openLog(Number(elm.dataset.run)); },
+  'open-log'(elm) { return openLog(Number(elm.dataset.run)); },
   'close-log'() {
+    snapshotForms();
     clearInterval(S.log.timer);
     S.log = { runId: null, offset: 0, timer: null, text: '' };
     render();
   },
-  'reload-log'() { pollLog(); },
-  async 'reload-runs'() { await loadRuns(); render(); },
-  async 'filter-runs'() { S.runFilter = (document.getElementById('run-filter') || {}).value || ''; await loadRuns(); render(); },
+  async 'reload-log'() {
+    if (S.busy.reloadLog) return;
+    S.busy.reloadLog = true;
+    render();
+    try {
+      await pollLog();
+    } finally { S.busy.reloadLog = false; render(); }
+  },
+  async 'reload-runs'() {
+    if (S.busy.reloadRuns) return;
+    S.busy.reloadRuns = true;
+    render();
+    try {
+      await loadRuns();
+    } catch (e) { toast(e.message, true); }
+    finally { S.busy.reloadRuns = false; render(); }
+  },
 
   'use-new-token'() {
+    if (!S.createdToken) return;
+    S.destDraftSecrets.token = S.createdToken;
     const input = document.getElementById('d-token');
-    if (input && S.createdToken) input.value = S.createdToken;
-    document.querySelectorAll('[data-act="new-dest"],[data-act="edit-dest"]').forEach(() => {});
+    if (input) input.value = S.createdToken;
     toast('已填入，别忘了保存');
   },
 
-  copy(elm) {
+  async 'copy'(elm) {
     const input = document.getElementById(elm.dataset.target);
     if (!input) return;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(input.value);
+        toast('已复制');
+        return;
+      } catch (e) { /* 非安全上下文或权限被拒时改用选中复制 */ }
+    }
+    input.focus();
     input.select();
-    navigator.clipboard.writeText(input.value).then(() => toast('已复制'), () => toast('复制失败，请手动选择', true));
+    try {
+      if (document.execCommand('copy')) {
+        toast('已复制');
+        return;
+      }
+    } catch (e) { /* 旧浏览器不支持时提示手动复制 */ }
+    toast('复制失败，请手动选择复制', true);
   },
 
-  async setup() { await doSetup(); },
-  async login() { await doLogin(); },
+  async 'setup'() { await doSetup(); },
+  async 'login'() { await doLogin(); },
 };
 
 async function runProbe(input) {
-  if (S.destForm) S.destForm = Object.assign({}, S.destForm, input);
+  if (S.destForm) S.destForm = Object.assign({}, S.destForm, destFormPublic(input));
   try {
     const res = await api('/destinations/probe', 'POST', input);
     S.probe = { report: res.report, missing_permissions: res.missing_permissions };
@@ -1261,7 +1734,7 @@ async function runProbe(input) {
 }
 
 async function makeToken(input) {
-  if (S.destForm) S.destForm = Object.assign({}, S.destForm, input);
+  if (S.destForm) S.destForm = Object.assign({}, S.destForm, destFormPublic(input));
   try {
     const res = await api('/token/create', 'POST', input);
     S.createdToken = res.token;
@@ -1270,7 +1743,22 @@ async function makeToken(input) {
   } catch (e) { toast(e.message, true); }
 }
 
+async function resetIndex(id) {
+  const key = 'reset-' + id;
+  if (S.busy[key]) return;
+  S.busy[key] = true;
+  snapshotForms();
+  render();
+  try {
+    await api(`/jobs/${id}/reset-index`, 'POST');
+    toast('索引已重置，下次运行会重新认领');
+    await loadAll();
+  } catch (e) { toast(e.message, true); }
+  finally { S.busy[key] = false; render(); }
+}
+
 async function loadLocalPicker(path) {
+  snapshotForms();
   try {
     const res = await api('/browse?path=' + encodeURIComponent(path));
     S.localPick = { path: res.path, parent: res.parent, dirs: res.dirs || [] };
@@ -1291,6 +1779,7 @@ function viewLocalPicker() {
     <p class="hint mono">${esc(p.path)}</p>
     <div class="row-actions" style="margin-bottom:8px">
       ${p.parent ? `<button class="small" data-act="local-enter" data-path="${esc(p.parent)}">上一级</button>` : ''}
+      <button class="small" data-act="local-enter" data-path="/upload">投递目录 /upload</button>
       <button class="small primary" data-act="local-use" data-path="${esc(p.path)}">用这个目录</button>
     </div>
     ${dirs}
@@ -1304,11 +1793,13 @@ document.addEventListener('click', async (ev) => {
   const act = elm.dataset.act;
   if (act === 'local-enter') {
     ev.preventDefault();
+    snapshotForms();
     await loadLocalPicker(elm.dataset.path);
     return;
   }
   if (act === 'local-use') {
     ev.preventDefault();
+    snapshotForms();
     if (S.jobForm) S.jobForm.options.source = elm.dataset.path;
     const input = document.getElementById('f-source');
     if (input) input.value = elm.dataset.path;
@@ -1317,6 +1808,7 @@ document.addEventListener('click', async (ev) => {
     return;
   }
   if (act === 'local-close') {
+    snapshotForms();
     S.localPick = null;
     render();
     return;
@@ -1333,6 +1825,7 @@ document.addEventListener('click', async (ev) => {
 document.addEventListener('change', async (ev) => {
   // 切换"什么时候运行"：保留其它字段，按旧时间给新方式一个合理默认值
   if (ev.target && ev.target.id === 's-kind' && S.jobForm) {
+    snapshotForms();
     const body = readJobForm();
     const prev = parseCronToState(body.cron);
     const hour = prev.hour ?? 3;
@@ -1352,6 +1845,11 @@ document.addEventListener('change', async (ev) => {
     return;
   }
   if (ev.target && ev.target.id === 'f-mode' && S.jobForm) {
+    // 切方式等价于换一组选项，先保存公共字段，再按当前类型重新解析。
+    snapshotForms();
+    // 输入框消失前读取数据库密码，避免切换方式后丢失。
+    const pw = (document.getElementById('f-dbpass') || {}).value;
+    if (pw) S.jobDraftSecrets.mysql_password = pw;
     const current = readJobForm();
     S.jobForm.options = current.options;
     S.jobForm.name = current.name;
@@ -1364,35 +1862,75 @@ document.addEventListener('change', async (ev) => {
     return;
   }
   if (ev.target && ev.target.id === 'f-kind' && S.jobForm) {
-    S.jobForm.kind = ev.target.value;
-    // 切换类型时保留基本信息
-    const keep = {
-      id: S.jobForm.id, name: (document.getElementById('f-name') || {}).value || '',
-      destination_id: (document.getElementById('f-dest') || {}).value || S.jobForm.destination_id,
-      remote_dir: (document.getElementById('f-remote') || {}).value || S.jobForm.remote_dir,
-      cron: readSchedule(),
-      keep: (document.getElementById('f-keep') || {}).value || null,
-      enabled: !!(document.getElementById('f-enabled') || {}).checked,
-      has_secret: S.jobForm.has_secret,
-    };
-    S.jobForm = Object.assign({}, S.jobForm, keep, { kind: ev.target.value, options: ev.target.value === 'mysql'
-      ? { mode: 'dump', host: '', port: 3306, user: '', databases: [], extra_args: [], source: '', exclude: [], zstd_level: 3, age_recipient: null }
-      : { source: S.jobForm.options.source || '', include: [], exclude: ['@eaDir', '*.tmp'], sync_delete: false, delete_local: false, local_trash: null, zstd_level: 3, age_recipient: null } });
+    snapshotForms();
+    const body = readJobForm();
+    // 切换类型时保留基本信息和已有源目录；MySQL 的连库参数与普通目录参数互相独立。
+    const defaultExclude = ['@eaDir', '#recycle', '.DS_Store', 'Thumbs.db', '._*', '*.tmp', '*.part', '*.bmpart', 'qm_push.py', 'qm_push.ps1', 'qm_push.command', 'qm_push.cmd', '.qm-delete', '.stfolder', '.Trash*'];
+    S.jobForm = Object.assign({}, S.jobForm, {
+      name: body.name,
+      destination_id: body.destination_id,
+      remote_dir: body.remote_dir,
+      cron: body.cron || '',
+      keep: body.keep,
+      enabled: body.enabled,
+      kind: ev.target.value,
+      options: ev.target.value === 'mysql'
+        ? { mode: 'dump', host: '', port: 3306, user: '', databases: [], extra_args: [], source: body.options.source || '', exclude: [], zstd_level: 3, age_recipient: null }
+        : { source: body.options.source || '', include: [], exclude: defaultExclude, sync_delete: false, delete_local: false, local_trash: null, zstd_level: 3, age_recipient: null },
+    });
+    // 数据库密码只在当前编辑会话中保留。
+    if (ev.target.value !== 'mysql') clearJobDraftSecret();
     render();
   }
   if (ev.target && ev.target.dataset && ev.target.dataset.dow) {
     updateSchedulePreview();
   }
   if (ev.target && ev.target.id === 'run-filter') {
+    const previous = S.runFilter;
     S.runFilter = ev.target.value;
-    await loadRuns();
+    try {
+      await loadRuns();
+      if (!updateRunsContent()) render();
+    } catch (e) {
+      S.runFilter = previous;
+      ev.target.value = previous;
+      toast(e.message, true);
+    }
+  }
+  if (ev.target && ev.target.id === 'f-del-local' && S.jobForm) {
+    snapshotForms();
     render();
   }
+});
+
+window.addEventListener('hashchange', async () => {
+  const view = readHashView();
+  if (!view || view === S.view) return;
+  snapshotForms();
+  S.view = view;
+  if (view === 'runs') await loadRuns();
+  if (view !== 'runs' && S.log.timer) {
+    clearInterval(S.log.timer);
+    S.log = { runId: null, offset: 0, timer: null, text: '' };
+  }
+  render();
 });
 
 document.addEventListener('input', (ev) => {
   if (ev.target && ['s-time', 's-min', 's-dom', 's-cron'].includes(ev.target.id)) {
     updateSchedulePreview();
+  }
+  if (ev.target && ev.target.id === 'f-dbpass') {
+    if (ev.target.value) S.jobDraftSecrets.mysql_password = ev.target.value;
+    else delete S.jobDraftSecrets.mysql_password;
+  }
+  if (ev.target && ev.target.id === 'd-token') {
+    if (ev.target.value) S.destDraftSecrets.token = ev.target.value;
+    else delete S.destDraftSecrets.token;
+  }
+  if (ev.target && ev.target.id === 'd-pass') {
+    if (ev.target.value) S.destDraftSecrets.password = ev.target.value;
+    else delete S.destDraftSecrets.password;
   }
 });
 

@@ -6,17 +6,19 @@
 //   3. 校验通过后才改成正式名（旧版本在此之前一直保留）。
 //   这样既不依赖 CD2 对同名文件的处理策略，也不会出现「新版没传完、旧版已删除」。
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
 use super::client::{Cd2Client, Cd2Error, UploadState, is_risk_control, to_remote_entry};
 use crate::destination::{
-    DestError, Destination, PermissionSummary, ProbeReport, RemoteEntry, SpaceView, UploadOutcome,
-    UploadRequest, join_path, split_path,
+    DestError, Destination, PermissionSummary, ProbeReport, RemoteEntry, SpaceView, StagedUpload,
+    UploadOutcome, UploadRequest, join_path, split_path,
 };
 use crate::model::{DestSecret, Policy};
+use crate::pb;
 
 /// 阿里/Debian 上的进度判定的下限速度：按 128 KiB/s 估算等待上传完成的总时长。
 const MIN_SPEED_BYTES_PER_SEC: u64 = 128 * 1024;
@@ -38,42 +40,64 @@ impl Cd2Destination {
     ) -> Result<Cd2Destination, DestError> {
         let root = root.trim_end_matches('/').to_string();
         if root.is_empty() || !root.starts_with('/') {
-            return Err(DestError::Other(format!("根路径要以 / 开头，例如 /115open（当前: {root}）")));
+            return Err(DestError::Other(format!(
+                "根路径要以 / 开头，例如 /115open（当前: {root}）"
+            )));
         }
         let token = match &secret {
             DestSecret::Token { token } => Some(token.clone()),
             DestSecret::Password { .. } => None,
         };
         let client = Cd2Client::new(address, secret, policy).map_err(|e| e.into_dest())?;
-        Ok(Cd2Destination { client, root, policy: policy.clone(), token })
+        Ok(Cd2Destination {
+            client,
+            root,
+            policy: policy.clone(),
+            token,
+        })
     }
 
-    /// 等待 CD2 把这个临时文件真正传完。
-    async fn wait_upload_done(
+    /// 等一批临时文件名下的任务到终态，返回与入参同序的结果。
+    ///
+    /// 关键是**先到的先返回**：调用方按完成顺序立刻改名，原名位就腾出来给
+    /// 新文件。实测 CD2 对 64 个并发文件是匀速填充的（19 秒摊平），如果等
+    /// 「整批里最慢的那个」才结算，就会被最慢的拖住，白白空转。
+    ///
+    /// - 「还没传完」不返回；到 `deadline` 仍没到终态的按超时错误返回。
+    /// - 风控错误整批直接返回。
+    async fn wait_staged(
         &self,
-        temp_path: &str,
-        expected_len: u64,
+        staged: &[StagedUpload],
         cancel: &std::sync::atomic::AtomicBool,
-    ) -> Result<(UploadState, Option<u64>), DestError> {
-        let wait_budget = Duration::from_secs(600)
-            + Duration::from_secs(expected_len / MIN_SPEED_BYTES_PER_SEC);
-        let deadline = Instant::now() + wait_budget.min(Duration::from_secs(24 * 3600));
+        deadline: Instant,
+    ) -> Result<Vec<(usize, Result<(UploadState, Option<u64>), DestError>)>, DestError> {
+        use std::collections::HashMap;
+
         let poll_max = Duration::from_millis(self.policy.poll_ms.max(1000));
-        // 自适应轮询：刚传完时密集查几次（秒传可能立刻完成），没完成再逐步放慢。
-        // 查的是 CD2 本地的任务列表，不走 115，代价很小。
         let mut interval = Duration::from_millis(300);
-        let mut last_note = String::new();
         let started = Instant::now();
-        // 任务列表刚创建时可能还是空的；先给 CD2 一点时间建任务，
-        // 避免每个文件都立刻多发一次 FindFileByPath（列查询在 115 侧可能计配额）。
         let find_grace = Duration::from_secs(1);
+        let mut settled: Vec<Option<Result<(UploadState, Option<u64>), DestError>>> =
+            vec![None; staged.len()];
+        let mut notes: HashMap<usize, String> = HashMap::new();
+        let mut done: Vec<(usize, Result<(UploadState, Option<u64>), DestError>)> = Vec::new();
 
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(DestError::Other("已取消".to_string()));
             }
 
-            let tasks = match self.client.upload_tasks(temp_path).await {
+            let pending: Vec<usize> = (0..staged.len())
+                .filter(|i| settled[*i].is_none())
+                .collect();
+            if pending.is_empty() {
+                break;
+            }
+            let paths: Vec<String> = pending
+                .iter()
+                .map(|i| staged[*i].temp_path.clone())
+                .collect();
+            let tasks = match self.client.upload_tasks_batch(&paths).await {
                 Ok(t) => t,
                 Err(Cd2Error::PermissionDenied(m)) => {
                     return Err(DestError::Permission(format!(
@@ -83,149 +107,329 @@ impl Cd2Destination {
                 }
                 Err(e) => return Err(e.into_dest()),
             };
-            let mut terminal: Option<(UploadState, Option<u64>)> = None;
-            let mut last_error = String::new();
-            for task in &tasks {
-                match Cd2Client::task_state(task) {
-                    UploadState::Failed => {
-                        last_error = task.error_message.clone();
-                        if is_risk_control(&last_error) {
-                            return Err(DestError::RiskControl(last_error));
+
+            for &i in &pending {
+                let s = &staged[i];
+                let mut mine: Vec<&pb::UploadFileInfo> = tasks
+                    .iter()
+                    .filter(|t| t.dest_path == s.temp_path)
+                    .collect();
+                mine.sort_by_key(|t| std::cmp::Reverse(t.transfered_bytes));
+
+                let mut terminal = None;
+                let mut last_error = String::new();
+                let mut all_bad = !mine.is_empty();
+                for task in &mine {
+                    match Cd2Client::task_state(task) {
+                        UploadState::Failed => {
+                            last_error = task.error_message.clone();
+                            if is_risk_control(&last_error) {
+                                return Err(DestError::RiskControl(last_error));
+                            }
                         }
+                        UploadState::Stopped => {
+                            last_error = if task.error_message.is_empty() {
+                                "上传任务被取消或暂停".to_string()
+                            } else {
+                                task.error_message.clone()
+                            };
+                        }
+                        state @ (UploadState::Finished | UploadState::Skipped) => {
+                            terminal = Some((state, Some(task.size)));
+                        }
+                        UploadState::Running => all_bad = false,
                     }
-                    UploadState::Stopped => {
-                        last_error = if task.error_message.is_empty() {
-                            "上传任务被取消或暂停".to_string()
+                }
+
+                let outcome = if let Some(t) = terminal {
+                    Some(Ok(t))
+                } else if !last_error.is_empty() && all_bad {
+                    Some(Err(DestError::Transient(format!(
+                        "CD2 上传失败: {last_error}"
+                    ))))
+                } else if mine.is_empty() && started.elapsed() >= find_grace {
+                    // 已完成的任务会从 CD2 列表里消失，所以查不到时用定点查询确认。
+                    // 这里必须查：否则这些文件会被误判成「还没传完」而一直等到超时。
+                    match self.client.find(&s.temp_path).await {
+                        Ok(Some(e)) if e.size.max(0) as u64 == s.size => {
+                            Some(Ok((UploadState::Finished, Some(e.size.max(0) as u64))))
+                        }
+                        Ok(Some(_)) => None, // 大小还对不上，继续等
+                        Ok(None) => Some(Err(DestError::Transient(format!(
+                            "上传完成后找不到临时文件: {}",
+                            s.temp_path
+                        )))),
+                        Err(e) => return Err(e.into_dest()),
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(o) = outcome {
+                    settled[i] = Some(o.clone());
+                    done.push((i, o));
+                    continue;
+                }
+
+                let note = match mine.first() {
+                    Some(t) => {
+                        let pct = if t.size > 0 {
+                            t.transfered_bytes.saturating_mul(100) / t.size
                         } else {
-                            task.error_message.clone()
+                            0
                         };
+                        format!("{}({}%)", t.status, pct)
                     }
-                    state @ (UploadState::Finished | UploadState::Skipped) => {
-                        terminal = Some((state, Some(task.size)));
-                    }
-                    UploadState::Running => {}
-                }
-            }
-            if let Some(done) = terminal {
-                return Ok(done);
-            }
-            if !last_error.is_empty() && tasks.iter().all(|t| {
-                matches!(
-                    Cd2Client::task_state(t),
-                    UploadState::Failed | UploadState::Stopped
-                )
-            }) {
-                return Err(DestError::Transient(format!("CD2 上传失败: {last_error}")));
-            }
-
-            // 任务列表里查不到（秒传完成得很快，任务被清掉）时，用定点查询确认文件已完整
-            if tasks.is_empty() && started.elapsed() >= find_grace {
-                if let Some(entry) = self.client.find(temp_path).await.map_err(|e| e.into_dest())? {
-                    if entry.size.max(0) as u64 == expected_len {
-                        return Ok((UploadState::Finished, Some(entry.size.max(0) as u64)));
-                    }
+                    None => "等待 CD2 建立上传任务".to_string(),
+                };
+                if notes.get(&i) != Some(&note) {
+                    tracing::debug!(path = s.temp_path, state = %note, "CD2 上传状态");
+                    notes.insert(i, note);
                 }
             }
 
-            // 把观察到的最新状态记一行日志（状态或进度变化超过 10% 才记，避免刷屏）
-            let note = match tasks.iter().find(|t| t.dest_path == temp_path) {
-                Some(t) => {
-                    let pct = if t.size > 0 {
-                        t.transfered_bytes.saturating_mul(100) / t.size
-                    } else {
-                        0
-                    };
-                    format!("{}({}%)", t.status, pct)
-                }
-                None => "等待 CD2 建立上传任务".to_string(),
-            };
-            if note != last_note {
-                tracing::debug!(path = temp_path, state = %note, "CD2 上传状态");
-                last_note = note;
+            if settled.iter().all(|s| s.is_some()) {
+                break;
             }
-
             if Instant::now() > deadline {
-                return Err(DestError::Transient(format!(
-                    "等待 CD2 上传完成超时（已发送 {expected_len} 字节）"
-                )));
+                for (i, slot) in settled.iter_mut().enumerate() {
+                    if slot.is_none() {
+                        let e = Err(DestError::Transient(format!(
+                            "等待 CD2 上传完成超时（已发送 {} 字节）",
+                            staged[i].size
+                        )));
+                        *slot = Some(e.clone());
+                        done.push((i, e));
+                    }
+                }
+                break;
             }
             tokio::time::sleep(interval).await;
             interval = (interval * 2).min(poll_max);
         }
+
+        Ok(done)
     }
 
-    /// 等 CD2 传完 → 校验 → 改成正式名。
-    async fn finish_upload(
+    /// 结算一批：等传完 → 校验大小 → 批量改名（必要时先批量删旧版本）。
+    async fn commit_batch(
         &self,
-        temp_path: &str,
-        dst_path: &str,
-        expect_existing: bool,
-        sent: u64,
+        staged: Vec<StagedUpload>,
         cancel: &std::sync::atomic::AtomicBool,
-    ) -> Result<UploadOutcome, DestError> {
-        // 等 CD2 传到 115，同时拿到上传任务回报的最终大小
-        let (state, remote_size) = self.wait_upload_done(temp_path, sent, cancel).await?;
+    ) -> Result<Vec<Result<UploadOutcome, DestError>>, DestError> {
+        if staged.is_empty() {
+            return Ok(Vec::new());
+        }
+        let deadline = Instant::now()
+            + (Duration::from_secs(600)
+                + Duration::from_secs(
+                    staged.iter().map(|s| s.size).max().unwrap_or(0) / MIN_SPEED_BYTES_PER_SEC,
+                ))
+            .min(Duration::from_secs(24 * 3600));
 
-        // 任务没给出可靠的大小（0 与非空文件不匹配）或任务是 Skipped 时，才补一次定点查询。
-        let size_unknown = remote_size.map(|s| s == 0 && sent > 0).unwrap_or(true);
-        if size_unknown || matches!(state, UploadState::Skipped) {
-            let entry = self
-                .client
-                .find(temp_path)
-                .await
-                .map_err(|e| e.into_dest())?
-                .ok_or_else(|| {
-                    DestError::Transient(format!("上传完成后找不到临时文件: {temp_path}"))
-                })?;
-            if entry.size.max(0) as u64 != sent {
-                return Err(DestError::Transient(format!(
-                    "大小校验不通过：本地 {sent}，远端 {}",
-                    entry.size
-                )));
+        let mut results: Vec<Option<Result<UploadOutcome, DestError>>> = vec![None; staged.len()];
+
+        // 谁先传完谁先发布：腾出来的位子立刻给新文件，而不是等整批最慢的那个。
+        loop {
+            let waiting: Vec<usize> = (0..staged.len())
+                .filter(|i| results[*i].is_none())
+                .collect();
+            if waiting.is_empty() {
+                break;
             }
-        } else if let Some(size) = remote_size {
-            // 正常情况下只信上传任务回报的大小，不再发 FindFileByPath
-            if size != sent {
-                return Err(DestError::Transient(format!(
-                    "大小校验不通过：本地 {sent}，上传任务回报 {size}"
-                )));
+            let batch: Vec<StagedUpload> = waiting.iter().map(|i| staged[*i].clone()).collect();
+            let done = self.wait_staged(&batch, cancel, deadline).await?;
+            if done.is_empty() {
+                break;
+            }
+
+            // 校验大小，通过的收集起来一起批量发布
+            let mut ready: Vec<usize> = Vec::new();
+            let mut failed: Vec<(usize, DestError)> = Vec::new();
+            for (idx, outcome) in done {
+                let slot = waiting[idx];
+                let s = &staged[slot];
+                match outcome {
+                    Ok((state, remote_size)) => {
+                        let sent = s.size;
+                        let size_unknown = remote_size.map(|v| v == 0 && sent > 0).unwrap_or(true);
+                        let verified = if size_unknown || matches!(state, UploadState::Skipped) {
+                            match self.client.find(&s.temp_path).await {
+                                Ok(Some(e)) if e.size.max(0) as u64 == sent => Ok(()),
+                                Ok(Some(e)) => Err(DestError::Transient(format!(
+                                    "大小校验不通过：本地 {sent}，远端 {}",
+                                    e.size
+                                ))),
+                                Ok(None) => Err(DestError::Transient(format!(
+                                    "上传完成后找不到临时文件: {}",
+                                    s.temp_path
+                                ))),
+                                Err(e) => Err(e.into_dest()),
+                            }
+                        } else if let Some(size) = remote_size {
+                            if size != sent {
+                                Err(DestError::Transient(format!(
+                                    "大小校验不通过：本地 {sent}，上传任务回报 {size}"
+                                )))
+                            } else {
+                                Ok(())
+                            }
+                        } else {
+                            Ok(())
+                        };
+                        match verified {
+                            Ok(()) => ready.push(slot),
+                            Err(e) => failed.push((slot, e)),
+                        }
+                    }
+                    Err(e) => failed.push((slot, e)),
+                }
+            }
+            for (slot, e) in failed {
+                results[slot] = Some(Err(e));
+            }
+            if !ready.is_empty() {
+                let items: Vec<StagedUpload> = ready.iter().map(|i| staged[*i].clone()).collect();
+                let renamed = self.publish_batch(&items, cancel).await?;
+                for (slot, res) in ready.into_iter().zip(renamed) {
+                    results[slot] = Some(res);
+                }
             }
         }
 
-        // 发布正式名
-        self.publish(temp_path, dst_path, expect_existing, sent).await?;
+        // 没成功的临时文件要清掉（风控命中时不再发请求）
+        let leftovers: Vec<String> = results
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.as_ref().is_none_or(|v| v.is_err()))
+            .map(|(i, _)| staged[i].temp_path.clone())
+            .collect();
+        if !leftovers.is_empty() {
+            let _ = self.client.delete_many(&leftovers).await;
+        }
 
-        Ok(UploadOutcome { size: sent as i64 })
+        Ok(results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(DestError::Other("未完成".to_string()))))
+            .collect())
     }
 
-    /// 发布：把临时文件改成正式名。必要时先删旧版本。
-    async fn publish(
+    /// 批量发布：先批量删旧版本（需要时），再批量改名；批量改名失败就逐个退回。
+    async fn publish_batch(
+        &self,
+        staged: &[StagedUpload],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<Result<UploadOutcome, DestError>>, DestError> {
+        let mut results: Vec<Result<UploadOutcome, DestError>> =
+            vec![Err(DestError::Other("未发布".to_string())); staged.len()];
+
+        // 1. 旧版本：批量删一次，失败的再逐个处理
+        let olds: Vec<String> = staged
+            .iter()
+            .filter(|s| s.expect_existing)
+            .map(|s| s.dst_path.clone())
+            .collect();
+        if !olds.is_empty() {
+            if let Err(e) = self.client.delete_many(&olds).await {
+                if let Cd2Error::RiskControl(m) = e {
+                    return Err(DestError::RiskControl(m));
+                }
+                for p in &olds {
+                    match self.client.delete(p).await {
+                        Ok(()) | Err(Cd2Error::NotFound(_)) => {}
+                        Err(e) => return Err(e.into_dest()),
+                    }
+                }
+            }
+        }
+
+        // 2. 批量改名
+        //
+        // 实测语义：一批里只要有一项失败（比如目标已存在），整个 RPC 返回错误，
+        // **但已经处理过的项仍然生效**。所以失败后不能盲目逐个重试，否则会把
+        // 已改好的临时名再改一次（源路径已不存在）。这里先回查真实状态。
+        let items: Vec<(String, String)> = staged
+            .iter()
+            .map(|s| (s.temp_path.clone(), split_path(&s.dst_path).1))
+            .collect();
+        match self.client.rename_many(&items).await {
+            Ok(()) => {
+                return Ok(staged
+                    .iter()
+                    .map(|s| {
+                        Ok(UploadOutcome {
+                            size: s.size as i64,
+                        })
+                    })
+                    .collect());
+            }
+            Err(Cd2Error::RiskControl(m)) => return Err(DestError::RiskControl(m)),
+            Err(e) => {
+                tracing::debug!(error = %e, count = staged.len(), "批量改名失败，回查实际状态");
+            }
+        }
+
+        // 3. 逐项回查：正式名已存在且大小对得上就算成功，否则再单独改名一次
+        for (i, s) in staged.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                results[i] = Err(DestError::Other("已取消".to_string()));
+                continue;
+            }
+            // 先看正式名是不是已经就位（批量改名处理过的部分）
+            let already = self.client.find(&s.dst_path).await;
+            match already {
+                Ok(Some(entry)) if entry.size.max(0) as u64 == s.size => {
+                    results[i] = Ok(UploadOutcome {
+                        size: s.size as i64,
+                    });
+                    continue;
+                }
+                Err(e) => {
+                    results[i] = Err(e.into_dest());
+                    continue;
+                }
+                _ => {}
+            }
+            results[i] = self.publish_one(&s.temp_path, &s.dst_path, s.size).await;
+        }
+        Ok(results)
+    }
+
+    /// 单个发布：把临时文件改成正式名；目标已存在时按大小决定认领还是覆盖。
+    async fn publish_one(
         &self,
         temp_path: &str,
         dst_path: &str,
-        expect_existing: bool,
         size: u64,
-    ) -> Result<(), DestError> {
+    ) -> Result<UploadOutcome, DestError> {
         let (dir, name) = split_path(dst_path);
-        if expect_existing {
-            match self.client.delete(dst_path).await {
-                Ok(()) | Err(Cd2Error::NotFound(_)) => {}
-                Err(e) => return Err(e.into_dest()),
-            }
-        }
         match self.client.rename(temp_path, &name).await {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(UploadOutcome { size: size as i64 }),
             Err(e) => {
                 // 目标已存在（expect_existing 判断有误，或并发）：
                 // 大小一致就认领，否则删掉再改名一次。
-                if let Some(entry) = self.client.find(&join_path(&dir, &name)).await.map_err(|e| e.into_dest())? {
+                if let Some(entry) = self
+                    .client
+                    .find(&join_path(&dir, &name))
+                    .await
+                    .map_err(|e| e.into_dest())?
+                {
                     if entry.size.max(0) as u64 == size {
-                        self.client.delete(temp_path).await.map_err(|e| e.into_dest())?;
-                        return Ok(());
+                        self.client
+                            .delete(temp_path)
+                            .await
+                            .map_err(|e| e.into_dest())?;
+                        return Ok(UploadOutcome { size: size as i64 });
                     }
-                    self.client.delete(&join_path(&dir, &name)).await.map_err(|e2| e2.into_dest())?;
-                    self.client.rename(temp_path, &name).await.map_err(|e2| e2.into_dest())?;
-                    return Ok(());
+                    self.client
+                        .delete(&join_path(&dir, &name))
+                        .await
+                        .map_err(|e2| e2.into_dest())?;
+                    self.client
+                        .rename(temp_path, &name)
+                        .await
+                        .map_err(|e2| e2.into_dest())?;
+                    return Ok(UploadOutcome { size: size as i64 });
                 }
                 Err(e.into_dest())
             }
@@ -288,7 +492,11 @@ impl Destination for Cd2Destination {
             Err(_) => {}
         }
 
-        let root_entry = self.client.find(&self.root).await.map_err(|e| e.into_dest())?;
+        let root_entry = self
+            .client
+            .find(&self.root)
+            .await
+            .map_err(|e| e.into_dest())?;
         let root_exists = root_entry.as_ref().map(|f| f.is_directory).unwrap_or(false);
         let space = self.client.space(&self.root).await.ok().map(|s| SpaceView {
             total: s.total_space,
@@ -297,8 +505,14 @@ impl Destination for Cd2Destination {
         });
 
         Ok(ProbeReport {
-            product: runtime.as_ref().map(|r| r.product_name.clone()).unwrap_or_default(),
-            version: runtime.as_ref().map(|r| r.product_version.clone()).unwrap_or_default(),
+            product: runtime
+                .as_ref()
+                .map(|r| r.product_name.clone())
+                .unwrap_or_default(),
+            version: runtime
+                .as_ref()
+                .map(|r| r.product_version.clone())
+                .unwrap_or_default(),
             cloud_api_version: runtime
                 .as_ref()
                 .map(|r| r.cloud_api_version.clone())
@@ -333,10 +547,22 @@ impl Destination for Cd2Destination {
     }
 
     async fn ensure_dir(&self, path: &str) -> Result<(), DestError> {
-        self.client.ensure_dir(path).await.map_err(|e| e.into_dest())
+        self.client
+            .ensure_dir(path)
+            .await
+            .map_err(|e| e.into_dest())
     }
 
     async fn upload(&self, req: UploadRequest<'_>) -> Result<UploadOutcome, DestError> {
+        let staged = self.stage_upload(req).await?;
+        let mut out = self
+            .commit_batch(vec![staged], &Arc::new(AtomicBool::new(false)))
+            .await?;
+        out.pop()
+            .unwrap_or_else(|| Err(DestError::Other("上传没有返回结果".to_string())))
+    }
+
+    async fn stage_upload(&self, req: UploadRequest<'_>) -> Result<StagedUpload, DestError> {
         let (dir, name) = split_path(req.dst_path);
         let temp_name = format!("{name}.bmpart");
         let temp_path = join_path(&dir, &temp_name);
@@ -345,7 +571,10 @@ impl Destination for Cd2Destination {
         let handle = match self.client.create_file(&dir, &temp_name).await {
             Ok(h) => h,
             Err(Cd2Error::NotFound(msg)) => {
-                self.client.ensure_dir(&dir).await.map_err(|e| e.into_dest())?;
+                self.client
+                    .ensure_dir(&dir)
+                    .await
+                    .map_err(|e| e.into_dest())?;
                 self.client
                     .create_file(&dir, &temp_name)
                     .await
@@ -357,38 +586,53 @@ impl Destination for Cd2Destination {
             Err(e) => return Err(e.into_dest()),
         };
 
-        // 2. 写数据
-        let sent = self
+        // 2. 写数据（只写，不等 CD2 传到 115）
+        let written = self
             .client
             .write_stream(
                 handle,
                 req.reader,
-                self.policy.upload_immediately,
+                req.immediate,
                 req.progress.clone(),
                 req.cancel.clone(),
             )
-            .await
-            .map_err(|e| e.into_dest())?;
+            .await;
+        let sent = match written {
+            Ok(n) => n,
+            Err(e) => {
+                let err = e.into_dest();
+                // 写失败要清掉半截临时文件（风控命中时不再发请求）
+                if !matches!(err, DestError::RiskControl(_)) {
+                    let _ = self.client.delete(&temp_path).await;
+                }
+                return Err(err);
+            }
+        };
 
         // 2b. 已知长度时，先核对实际发送的字节数
         if let Some(expected) = req.expected_len {
             if expected != sent {
+                let _ = self.client.delete(&temp_path).await;
                 return Err(DestError::Transient(format!(
                     "发送字节数不匹配：预计 {expected}，实际 {sent}"
                 )));
             }
         }
 
-        // 3~5 步包起来：任何失败都清理临时文件（风控命中时不再发请求）
-        let result = self
-            .finish_upload(&temp_path, req.dst_path, req.expect_existing, sent, &req.cancel)
-            .await;
-        if let Err(e) = &result {
-            if !matches!(e, DestError::RiskControl(_)) {
-                let _ = self.client.delete(&temp_path).await;
-            }
-        }
-        result
+        Ok(StagedUpload {
+            dst_path: req.dst_path.to_string(),
+            temp_path,
+            size: sent,
+            expect_existing: req.expect_existing,
+        })
+    }
+
+    async fn commit_uploads(
+        &self,
+        staged: Vec<StagedUpload>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<Result<UploadOutcome, DestError>>, DestError> {
+        self.commit_batch(staged, cancel).await
     }
 
     async fn delete(&self, path: &str) -> Result<(), DestError> {

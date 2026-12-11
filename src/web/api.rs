@@ -41,11 +41,7 @@ impl From<&str> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": self.0 })),
-        )
-            .into_response()
+        (StatusCode::BAD_REQUEST, Json(json!({ "error": self.0 }))).into_response()
     }
 }
 
@@ -75,7 +71,10 @@ pub struct LoginReq {
     password: String,
 }
 
-pub async fn login(State(state): State<Arc<AppState>>, Json(req): Json<LoginReq>) -> ApiResult<Response> {
+pub async fn login(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LoginReq>,
+) -> ApiResult<Response> {
     let stored = state
         .store
         .get_setting("admin_password_hash")?
@@ -182,12 +181,15 @@ pub async fn overview(State(state): State<Arc<AppState>>) -> ApiResult<Json<Valu
     let mut job_views = Vec::new();
     for job in &jobs {
         let last = state.store.list_runs(Some(job.id), 1)?.into_iter().next();
-        let next = job
-            .cron
+        let next = if job.enabled {
+            job.cron
             .as_deref()
             .and_then(|c| crate::scheduler::parse(c).ok())
             .and_then(|s| s.after(&chrono::Local::now()).next())
-            .map(|t| t.format("%Y-%m-%d %H:%M").to_string());
+                .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+        } else {
+            None
+        };
         job_views.push(json!({
             "id": job.id,
             "name": job.name,
@@ -215,7 +217,11 @@ pub async fn overview(State(state): State<Arc<AppState>>) -> ApiResult<Json<Valu
 
 fn fmt_ts(ts: i64) -> String {
     chrono::DateTime::from_timestamp(ts, 0)
-        .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string())
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
         .unwrap_or_default()
 }
 
@@ -280,7 +286,9 @@ pub struct DestInput {
 fn build_secret(input: &DestInput) -> Result<Option<DestSecret>, String> {
     let token = input.token.as_deref().unwrap_or("").trim();
     if !token.is_empty() {
-        return Ok(Some(DestSecret::Token { token: token.to_string() }));
+        return Ok(Some(DestSecret::Token {
+            token: token.to_string(),
+        }));
     }
     let user = input.user.as_deref().unwrap_or("").trim();
     let password = input.password.as_deref().unwrap_or("");
@@ -308,7 +316,9 @@ fn validate_dest(input: &DestInput) -> ApiResult<(String, String)> {
     }
     let address = crate::cd2::client::normalize_address(&input.address);
     if address.len() < 10 || (!address.starts_with("http://") && !address.starts_with("https://")) {
-        return Err(ApiError("CD2 地址格式不对，例如 http://192.168.8.114:19798".into()));
+        return Err(ApiError(
+            "CD2 地址格式不对，例如 http://192.168.8.114:19798".into(),
+        ));
     }
     let root = input.root.trim().trim_end_matches('/').to_string();
     if !root.starts_with('/') || root.len() < 2 {
@@ -327,7 +337,10 @@ pub async fn create_destination(
         .as_ref()
         .map(|s| seal_secret(&state.sealer, s))
         .transpose()?;
-    let cfg = DestConfig { address: crate::cd2::client::normalize_address(&input.address), root };
+    let cfg = DestConfig {
+        address: crate::cd2::client::normalize_address(&input.address),
+        root,
+    };
     let cfg_json = serde_json::to_string(&cfg).map_err(|e| ApiError(e.to_string()))?;
     let id = state
         .store
@@ -346,7 +359,10 @@ pub async fn update_destination(
         Some(secret) => Some(seal_secret(&state.sealer, &secret)?),
         None => None, // 不改凭据
     };
-    let cfg = DestConfig { address: crate::cd2::client::normalize_address(&input.address), root };
+    let cfg = DestConfig {
+        address: crate::cd2::client::normalize_address(&input.address),
+        root,
+    };
     let cfg_json = serde_json::to_string(&cfg).map_err(|e| ApiError(e.to_string()))?;
     state
         .store
@@ -431,14 +447,17 @@ pub async fn probe_destination(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    probe_unsaved_destination(State(state), Json(ProbeInput {
+    probe_unsaved_destination(
+        State(state),
+        Json(ProbeInput {
         id: Some(id),
         address: String::new(),
         root: String::new(),
         token: None,
         user: None,
         password: None,
-    }))
+        }),
+    )
     .await
 }
 
@@ -501,6 +520,7 @@ async fn run_selftest(dest: &Cd2Destination, dir: &str, steps: &mut Vec<Value>) 
             expect_existing: false,
             progress: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            immediate: true,
         })
         .await;
     match outcome {
@@ -581,58 +601,6 @@ async fn destination_for(state: &AppState, id: i64) -> ApiResult<Cd2Destination>
 }
 
 #[derive(Deserialize)]
-pub struct ListQuery {
-    path: String,
-}
-
-pub async fn list_remote_dir(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<i64>,
-    Query(q): Query<ListQuery>,
-) -> ApiResult<Json<Value>> {
-    let dest = destination_for(&state, id).await?;
-    let path = q.path.trim().trim_end_matches('/').to_string();
-    let path = if path.is_empty() { "/".to_string() } else { path };
-    let entries = dest.list_dir(&path).await.map_err(|e| ApiError(e.to_string()))?;
-    let mut items: Vec<Value> = entries
-        .iter()
-        .map(|e| json!({ "name": e.name, "is_dir": e.is_dir, "size": e.size }))
-        .collect();
-    items.sort_by_key(|v| v["name"].as_str().unwrap_or("").to_string());
-    Ok(Json(json!({ "path": path, "items": items })))
-}
-
-#[derive(Deserialize)]
-pub struct DeletePathReq {
-    path: String,
-}
-
-/// 删除目的地根路径下的某个远端目录/文件（进网盘回收站）。
-/// 只用于清理：路径必须位于目的地根路径之下，且不能是根路径本身。
-pub async fn delete_remote_path(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<i64>,
-    Json(req): Json<DeletePathReq>,
-) -> ApiResult<Json<Value>> {
-    let row = state
-        .store
-        .get_destination(id)?
-        .ok_or_else(|| ApiError("目的地不存在".into()))?;
-    let cfg = row.config().map_err(ApiError)?;
-    let path = req.path.trim().trim_end_matches('/').to_string();
-    if !path.starts_with(&cfg.root) || path == cfg.root || path.len() <= cfg.root.len() + 1 {
-        return Err(ApiError(format!(
-            "只能删除目的地根路径 {} 之下的子路径（当前: {path}）",
-            cfg.root
-        )));
-    }
-    let dest = destination_for(&state, id).await?;
-    dest.delete(&path).await.map_err(|e| ApiError(e.to_string()))?;
-    tracing::info!(path = %path, "已删除远端路径");
-    Ok(Json(json!({"ok": true, "deleted": path})))
-}
-
-#[derive(Deserialize)]
 pub struct CreateTokenReq {
     address: String,
     user: String,
@@ -657,7 +625,10 @@ pub async fn create_cd2_token(
     let policy = state.store.policy();
     let client = crate::cd2::Cd2Client::new(
         &req.address,
-        DestSecret::Password { user: req.user.trim().to_string(), password: req.password.clone() },
+        DestSecret::Password {
+            user: req.user.trim().to_string(),
+            password: req.password.clone(),
+        },
         &policy,
     )
     .map_err(|e| ApiError(e.to_string()))?;
@@ -875,7 +846,9 @@ fn prepare_job(state: &AppState, input: &JobInput) -> ApiResult<PreparedJob> {
             } else if let Some(pw) = input.mysql_password.as_deref().filter(|s| !s.is_empty()) {
                 Some(seal_secret(
                     &state.sealer,
-                    &JobSecret { mysql_password: Some(pw.to_string()) },
+                    &JobSecret {
+                        mysql_password: Some(pw.to_string()),
+                    },
                 )?)
             } else {
                 None
@@ -908,12 +881,15 @@ pub async fn list_jobs(State(state): State<Arc<AppState>>) -> ApiResult<Json<Val
             .map(|d| d.name.clone())
             .unwrap_or_else(|| "(已删除)".to_string());
         let last = state.store.list_runs(Some(job.id), 1)?.into_iter().next();
-        let next = job
-            .cron
+        let next = if job.enabled {
+            job.cron
             .as_deref()
             .and_then(|c| crate::scheduler::parse(c).ok())
             .and_then(|s| s.after(&chrono::Local::now()).next())
-            .map(|t| t.format("%Y-%m-%d %H:%M").to_string());
+                .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+        } else {
+            None
+        };
         items.push(json!({
             "id": job.id,
             "name": job.name,
@@ -1145,10 +1121,21 @@ pub async fn set_policy(
     Json(policy): Json<Policy>,
 ) -> ApiResult<Json<Value>> {
     if policy.poll_ms < 1000 {
-        return Err(ApiError("轮询间隔最小 1 秒（再小没有意义还会增加负担）".into()));
+        return Err(ApiError(
+            "轮询间隔最小 1 秒（再小没有意义还会增加负担）".into(),
+        ));
     }
     if policy.max_failures == 0 {
         return Err(ApiError("连续失败阈值至少 1".into()));
+    }
+    if policy.upload_batch == 0 || policy.upload_batch > 512 {
+        return Err(ApiError("每批上传文件数要在 1~512 之间".into()));
+    }
+    if policy.rpc_concurrency == 0 || policy.rpc_concurrency > 64 {
+        return Err(ApiError("CD2 调用并发数要在 1~64 之间".into()));
+    }
+    if policy.upload_timeout_minutes == 0 || policy.upload_timeout_minutes > 1440 {
+        return Err(ApiError("单个文件上传超时要在 1~1440 分钟之间".into()));
     }
     state.store.set_policy(&policy)?;
     Ok(Json(json!({ "ok": true })))

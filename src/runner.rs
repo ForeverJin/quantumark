@@ -45,10 +45,14 @@ impl Runner {
             active: Mutex::new(HashSet::new()),
             cancels: Mutex::new(HashMap::new()),
         });
-        let runner = Runner { inner: inner.clone() };
+        let runner = Runner {
+            inner: inner.clone(),
+        };
         tokio::spawn(async move {
             while let Some((job_id, trigger)) = rx.recv().await {
-                let worker = Runner { inner: inner.clone() };
+                let worker = Runner {
+                    inner: inner.clone(),
+                };
                 if let Err(e) = worker.run_job(job_id, &trigger).await {
                     tracing::error!(job_id, "任务执行失败: {e}");
                 }
@@ -129,23 +133,28 @@ impl Runner {
 
         let run_id = store.start_run(job_id, trigger, &log_path.display().to_string())?;
         let cancel = Arc::new(AtomicBool::new(false));
-        self.inner.cancels.lock().await.insert(job_id, cancel.clone());
+        self.inner
+            .cancels
+            .lock()
+            .await
+            .insert(job_id, cancel.clone());
         let ctx = RunCtx::new(run_id, &job.name, policy.clone(), cancel, log_file);
 
         ctx.info(format!(
             "开始运行：{}（{}，目的地 {} {}，远端目录 {}）",
-            job.name,
-            job.kind,
-            dest_row.name,
-            dest_cfg.address,
-            job.remote_dir
+            job.name, job.kind, dest_row.name, dest_cfg.address, job.remote_dir
         ));
 
-        let destination = match Cd2Destination::new(&dest_cfg.address, secret, &dest_cfg.root, &policy)
-        {
-            Ok(d) => d,
+        let destination: std::sync::Arc<dyn crate::destination::Destination> =
+            match Cd2Destination::new(&dest_cfg.address, secret, &dest_cfg.root, &policy) {
+                Ok(d) => std::sync::Arc::new(d),
             Err(e) => {
-                finish(&store, &ctx, run_id, Err(RunAbort::Error(format!("目的地不可用: {e}"))));
+                    finish(
+                        &store,
+                        &ctx,
+                        run_id,
+                        Err(RunAbort::Error(format!("目的地不可用: {e}"))),
+                    );
                 self.inner.cancels.lock().await.remove(&job_id);
                 return Ok(());
             }
@@ -171,7 +180,7 @@ impl Runner {
                 Ok(opts) => {
                     archive::run(
                         &ctx,
-                        &destination,
+                        destination.as_ref(),
                         &store,
                         job_id,
                         &job.remote_dir,
@@ -221,12 +230,7 @@ impl Runner {
     }
 }
 
-fn finish(
-    store: &Store,
-    ctx: &RunCtx,
-    run_id: i64,
-    result: Result<(), RunAbort>,
-) {
+fn finish(store: &Store, ctx: &RunCtx, run_id: i64, result: Result<(), RunAbort>) {
     let stats = ctx.stats_snapshot();
     let (status, error) = match &result {
         Ok(()) => {
@@ -279,7 +283,10 @@ fn decrypt_job_secret(sealer: &Sealer, sealed: Option<&str>) -> Result<JobSecret
     }
 }
 
-fn decrypt_dest_secret(sealer: &Sealer, row: &crate::model::DestinationRow) -> Result<DestSecret, String> {
+fn decrypt_dest_secret(
+    sealer: &Sealer,
+    row: &crate::model::DestinationRow,
+) -> Result<DestSecret, String> {
     let sealed = row
         .secret_sealed
         .as_deref()

@@ -14,15 +14,14 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::codegen::InterceptedService;
 use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
-use tonic::codegen::InterceptedService;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Response, Status};
 
 use crate::destination::{DestError, split_path};
 use crate::model::{DestSecret, Policy};
-
 
 // CD2 的生成的客户端：包了一层「自动加 Authorization」的拦截器。
 #[allow(clippy::type_complexity)]
@@ -78,11 +77,20 @@ impl Cd2Error {
             }
             Code::NotFound => Cd2Error::NotFound(detail),
             Code::Unimplemented => Cd2Error::Unimplemented(detail),
-            Code::Unavailable | Code::DeadlineExceeded | Code::ResourceExhausted | Code::Aborted => {
+            Code::Unavailable
+            | Code::DeadlineExceeded
+            | Code::ResourceExhausted
+            | Code::Aborted => Cd2Error::Transient(detail),
+            // tonic 的 GrpcTimeout 到期时返回 Code::Cancelled("Timeout expired")。
+            // 按临时错误处理：它是可重试的网络/时限问题，不是内容错误。
+            Code::Cancelled if detail.to_lowercase().contains("timeout") => {
                 Cd2Error::Transient(detail)
             }
             Code::Internal | Code::Unknown => {
-                if detail.contains("connection") || detail.contains("transport") || detail.contains("timeout") {
+                if detail.contains("connection")
+                    || detail.contains("transport")
+                    || detail.contains("timeout")
+                {
                     Cd2Error::Transient(detail)
                 } else {
                     Cd2Error::Other(detail)
@@ -97,7 +105,9 @@ impl Cd2Error {
             Cd2Error::RiskControl(m) => DestError::RiskControl(m),
             Cd2Error::Transient(m) => DestError::Transient(m),
             Cd2Error::NotFound(m) => DestError::NotFound(m),
-            Cd2Error::PermissionDenied(m) | Cd2Error::Unauthenticated(m) => DestError::Permission(m),
+            Cd2Error::PermissionDenied(m) | Cd2Error::Unauthenticated(m) => {
+                DestError::Permission(m)
+            }
             Cd2Error::Unimplemented(m) => DestError::Unsupported(m),
             Cd2Error::Other(m) => DestError::Other(m),
         }
@@ -161,29 +171,47 @@ pub fn is_risk_control(text: &str) -> bool {
     .any(|p| t.contains(p))
 }
 
-/// 全局请求闸门：串行 + 最小间隔。
+/// 全局请求闸门：并发上限 + 最小启动间隔。
+///
+/// 早期实现是完全串行的（一次只放一个请求），但实测 CD2 的建文件/改名/查任务
+/// 都只要 3~5 ms，串行时每个文件的耗时几乎全花在按 `rpc_gap_ms` 排队上
+/// （每文件 2~3 次调用 × 200 ms）。现在改成：
+///   - 同时在途的请求不超过 `max_in_flight`；
+///   - 相邻两次请求的**启动时间**至少差 `gap`。
+/// 两者都能由策略配置，命中风控时把并发调回 1 即可退回原来的串行行为。
 pub struct Gate {
-    next_allowed: Mutex<Option<Instant>>,
+    permits: tokio::sync::Semaphore,
+    last_start: tokio::sync::Mutex<Option<Instant>>,
     gap: Duration,
 }
 
 impl Gate {
-    fn new(gap_ms: u64) -> Gate {
+    fn new(gap_ms: u64, max_in_flight: u64) -> Gate {
         Gate {
-            next_allowed: Mutex::new(None),
+            permits: tokio::sync::Semaphore::new(max_in_flight.clamp(1, 64) as usize),
+            last_start: tokio::sync::Mutex::new(None),
             gap: Duration::from_millis(gap_ms),
         }
     }
 
-    async fn wait(&self) {
-        let mut next = self.next_allowed.lock().await;
+    /// 等到可以发起请求为止。
+    ///
+    /// 返回的信号量许可要在请求结束时释放（其实就是 drop 掉）。
+    async fn wait(&self) -> tokio::sync::SemaphorePermit<'_> {
+        let permit = self.permits.acquire().await.expect("闸门信号量不会关闭");
+        // 只对「启动时刻」限频，不等整个请求完成，长调用（流式写入）不会挡住别人
+        {
+            let mut last = self.last_start.lock().await;
+            if let Some(at) = *last {
+                let next = at + self.gap;
         let now = Instant::now();
-        if let Some(at) = *next {
-            if at > now {
-                tokio::time::sleep(at - now).await;
+                if next > now {
+                    tokio::time::sleep(next - now).await;
+                }
             }
+            *last = Some(Instant::now());
         }
-        *next = Some(Instant::now() + self.gap);
+        permit
     }
 }
 
@@ -214,6 +242,11 @@ pub struct Cd2Client {
     cache: Mutex<Option<CachedAuth>>,
     gate: Gate,
     retries: u32,
+    /// 单个文件写流的超时（`policy.upload_timeout_minutes`）。
+    ///
+    /// 写流是一次 client-streaming RPC：对端要收完整条数据流才返回，
+    /// 所以这个超时覆盖的是「整个文件写进 CD2」的过程，而不是单次往返。
+    upload_timeout: Duration,
 }
 
 struct CachedAuth {
@@ -224,10 +257,16 @@ impl Cd2Client {
     /// 用目的地配置构造客户端。channel 是懒连接的，构造本身不会发请求。
     pub fn new(address: &str, secret: DestSecret, policy: &Policy) -> Result<Cd2Client, Cd2Error> {
         let uri = normalize_address(address);
+        // 写流可能持续很久（大文件按 115 的上行速度传几小时），单独给它一个超时。
+        let upload_timeout = Duration::from_secs(policy.upload_timeout_minutes.clamp(1, 1440) * 60);
+        // 通道级超时是兜底：tonic 取 min(endpoint 超时, 请求头 grpc-timeout)。
+        // 控制面各调用都用请求头设了 30/60/120/180 秒，所以这里只需要保证
+        // 不低于其中最长的一个，免得反而把它们压短（以前 120 秒就把列目录的 180 秒压掉了）。
+        let channel_timeout = upload_timeout.max(Duration::from_secs(180));
         let endpoint = Endpoint::from_shared(uri)
             .map_err(|e| Cd2Error::Other(format!("CD2 地址不合法: {e}")))?
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120))
+            .timeout(channel_timeout)
             .http2_keep_alive_interval(Duration::from_secs(30))
             .keep_alive_timeout(Duration::from_secs(20))
             .tcp_nodelay(true);
@@ -245,7 +284,9 @@ impl Cd2Client {
 
         let stub = cloud_drive_file_srv_client::CloudDriveFileSrvClient::with_interceptor(
             channel,
-            AuthInterceptor { bearer: bearer.clone() },
+            AuthInterceptor {
+                bearer: bearer.clone(),
+            },
         )
         .max_decoding_message_size(64 * 1024 * 1024)
         .max_encoding_message_size(16 * 1024 * 1024);
@@ -256,8 +297,9 @@ impl Cd2Client {
             secret,
             juggled: bearer,
             cache: Mutex::new(None),
-            gate: Gate::new(policy.rpc_gap_ms),
+            gate: Gate::new(policy.rpc_gap_ms, policy.rpc_concurrency),
             retries: 2,
+            upload_timeout,
         })
     }
 
@@ -265,10 +307,12 @@ impl Cd2Client {
         &self.address
     }
 
-    /// 调用前准备：闸门 + 鉴权。
-    async fn prepare(&self) -> Result<(), Cd2Error> {
-        self.gate.wait().await;
-        self.ensure_auth().await
+    /// 调用前准备：取一个闸门许可（整个请求期间持有），再确保鉴权。
+    ///
+    /// 许可的持有者是调用方：RPC 结束（含重试）后才释放，否则并发上限形同虚设。
+    async fn prepare(&self) -> Result<tokio::sync::SemaphorePermit<'_>, Cd2Error> {
+        self.ensure_auth().await?;
+        Ok(self.gate.wait().await)
     }
 
     async fn ensure_auth(&self) -> Result<(), Cd2Error> {
@@ -325,7 +369,7 @@ impl Cd2Client {
         let mut auth_retried = false;
         let mut attempt = 0u32;
         loop {
-            self.prepare().await?;
+            let _permit = self.prepare().await?;
             let mut req = Request::new(msg.clone());
             req.set_timeout(timeout);
             match f(self.stub.clone(), req).await {
@@ -340,7 +384,9 @@ impl Cd2Client {
                         }
                         Cd2Error::Transient(_) if attempt < self.retries => {
                             attempt += 1;
-                            let backoff = Duration::from_millis(500 * u64::from(attempt) * u64::from(attempt));
+                            let backoff = Duration::from_millis(
+                                500 * u64::from(attempt) * u64::from(attempt),
+                            );
                             tokio::time::sleep(backoff).await;
                             continue;
                         }
@@ -382,7 +428,9 @@ impl Cd2Client {
 
     /// 公开方法：按令牌串查令牌自己的权限信息。
     pub async fn token_info(&self, token: &str) -> Result<pb::TokenInfo, Cd2Error> {
-        let req = pb::StringValue { value: token.to_string() };
+        let req = pb::StringValue {
+            value: token.to_string(),
+        };
         self.call(req, Duration::from_secs(30), |mut stub, req| {
             Box::pin(async move { stub.get_api_token_info(req).await })
         })
@@ -415,7 +463,7 @@ impl Cd2Client {
         let mut auth_retried = false;
         let mut attempt = 0u32;
         loop {
-            self.prepare().await?;
+            let _permit = self.prepare().await?;
             let mut request = Request::new(req.clone());
             request.set_timeout(Duration::from_secs(180));
             let mut stub = self.stub.clone();
@@ -467,14 +515,21 @@ impl Cd2Client {
             return Ok(None);
         }
         let (parent, name) = split_path(path);
-        let req = pb::FindFileByPathRequest { parent_path: parent, path: name };
+        let req = pb::FindFileByPathRequest {
+            parent_path: parent,
+            path: name,
+        };
         let res = self
             .call(req, Duration::from_secs(60), |mut stub, req| {
                 Box::pin(async move { stub.find_file_by_path(req).await })
             })
             .await;
         match res {
-            Ok(file) => Ok(if file.name.is_empty() { None } else { Some(file) }),
+            Ok(file) => Ok(if file.name.is_empty() {
+                None
+            } else {
+                Some(file)
+            }),
             Err(Cd2Error::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
@@ -526,7 +581,10 @@ impl Cd2Client {
 
     /// 删除（进网盘回收站）。
     pub async fn delete(&self, path: &str) -> Result<(), Cd2Error> {
-        let req = pb::FileRequest { path: path.to_string(), force_refresh: None };
+        let req = pb::FileRequest {
+            path: path.to_string(),
+            force_refresh: None,
+        };
         let res = self
             .call(req, Duration::from_secs(60), |mut stub, req| {
                 Box::pin(async move { stub.delete_file(req).await })
@@ -537,7 +595,10 @@ impl Cd2Client {
 
     /// 空间信息。
     pub async fn space(&self, path: &str) -> Result<pb::SpaceInfo, Cd2Error> {
-        let req = pb::FileRequest { path: path.to_string(), force_refresh: None };
+        let req = pb::FileRequest {
+            path: path.to_string(),
+            force_refresh: None,
+        };
         self.call(req, Duration::from_secs(30), |mut stub, req| {
             Box::pin(async move { stub.get_space_info(req).await })
         })
@@ -560,11 +621,47 @@ impl Cd2Client {
 
     /// 查某个目标路径的上传任务（CD2 本地任务列表，读的是 CD2 自己）。
     pub async fn upload_tasks(&self, dest_path: &str) -> Result<Vec<pb::UploadFileInfo>, Cd2Error> {
+        let all = self.upload_tasks_page(dest_path, 50).await?;
+        Ok(all
+            .into_iter()
+            .filter(|t| t.dest_path == dest_path)
+            .collect())
+    }
+
+    /// 取一批文件的上传任务。一次调用覆盖多个临时名，避免每个文件各查一次。
+    ///
+    /// `filter` 是 CD2 侧的文件名过滤（子串匹配），所以同一目录下的文件合并成
+    /// 一次查询；返回的是过滤后的全量结果，调用方按 `dest_path` 自己归类。
+    pub async fn upload_tasks_batch(
+        &self,
+        dest_paths: &[String],
+    ) -> Result<Vec<pb::UploadFileInfo>, Cd2Error> {
+        let prefixes = common_filters(dest_paths);
+        let mut out: Vec<pb::UploadFileInfo> = Vec::new();
+        for filter in prefixes {
+            for task in self.upload_tasks_page(&filter, 200).await? {
+                if !out.iter().any(|t| t.key == task.key) {
+                    out.push(task);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 分页取完一次上传任务查询（CD2 默认一页 50 条，不能只看第一页）。
+    async fn upload_tasks_page(
+        &self,
+        filter: &str,
+        per_page: u32,
+    ) -> Result<Vec<pb::UploadFileInfo>, Cd2Error> {
+        let mut out: Vec<pb::UploadFileInfo> = Vec::new();
+        let mut page: u32 = 0;
+        loop {
         let req = pb::GetUploadFileListRequest {
             get_all: false,
-            items_per_page: 50,
-            page_number: 0,
-            filter: dest_path.to_string(),
+                items_per_page: per_page,
+                page_number: page,
+                filter: filter.to_string(),
             status_filter: None,
             operator_type_filter: None,
         };
@@ -573,11 +670,57 @@ impl Cd2Client {
                 Box::pin(async move { stub.get_upload_file_list(req).await })
             })
             .await?;
-        Ok(res
-            .upload_files
-            .into_iter()
-            .filter(|t| t.dest_path == dest_path)
-            .collect())
+            let n = res.upload_files.len() as u32;
+            out.extend(res.upload_files);
+            // 两页都没拿满，或者已经拿到全部，就停
+            if n < per_page
+                || (res.total_count_filtered > 0 && out.len() as u32 >= res.total_count_filtered)
+            {
+                return Ok(out);
+            }
+            page += 1;
+            if page > 50 {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// 批量改名（一次 RPC 换多个文件名）。
+    pub async fn rename_many(&self, items: &[(String, String)]) -> Result<(), Cd2Error> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let req = pb::RenameFilesRequest {
+            rename_files: items
+                .iter()
+                .map(|(path, new_name)| pb::RenameFileRequest {
+                    the_file_path: path.clone(),
+                    new_name: new_name.clone(),
+                })
+                .collect(),
+        };
+        let res = self
+            .call(req, Duration::from_secs(120), |mut stub, req| {
+                Box::pin(async move { stub.rename_files(req).await })
+            })
+            .await?;
+        expect_ok(res, "批量改名")
+    }
+
+    /// 批量删除（进回收站）。
+    pub async fn delete_many(&self, paths: &[String]) -> Result<(), Cd2Error> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let req = pb::MultiFileRequest {
+            path: paths.to_vec(),
+        };
+        let res = self
+            .call(req, Duration::from_secs(120), |mut stub, req| {
+                Box::pin(async move { stub.delete_files(req).await })
+            })
+            .await?;
+        expect_ok(res, "批量删除")
     }
 
     /// 把数据流写给一个已创建的句柄。返回已发送字节数。
@@ -587,18 +730,19 @@ impl Cd2Client {
         &self,
         handle: u64,
         mut src: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
-        upload_immediately: bool,
+        immediate: bool,
         progress: Arc<AtomicU64>,
         cancel: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<u64, Cd2Error> {
-        self.prepare().await?;
+        let _permit = self.prepare().await?;
 
         let (tx, rx) = mpsc::channel::<pb::WriteFileRequest>(4);
+        let feeder_cancel = cancel.clone();
         let feeder = tokio::spawn(async move {
             let mut buf = vec![0u8; CHUNK_BYTES];
             let mut pos: u64 = 0;
             loop {
-                if cancel.load(Ordering::Relaxed) {
+                if feeder_cancel.load(Ordering::Relaxed) {
                     return Err::<u64, Cd2Error>(Cd2Error::Other("上传已取消".to_string()));
                 }
                 let n = match src.read(&mut buf).await {
@@ -612,7 +756,7 @@ impl Cd2Client {
                     length: n as u64,
                     buffer: buf[..n].to_vec(),
                     close_file: last,
-                    upload_immediately: if last && upload_immediately { Some(true) } else { None },
+                    upload_immediately: if last && immediate { Some(true) } else { None },
                 };
                 pos += n as u64;
                 progress.store(pos, Ordering::Relaxed);
@@ -626,15 +770,51 @@ impl Cd2Client {
             Ok(pos)
         });
 
+        // 写流走 client-streaming，生成的方法接收 `IntoStreamingRequest`；
+        // 先自己包成 Request 才能带上 grpc-timeout 头（服务端据此知道本次上传的期限）。
+        let mut req = Request::new(ReceiverStream::new(rx));
+        req.set_timeout(self.upload_timeout);
         let mut stub = self.stub.clone();
-        let resp = stub.write_to_file_stream(ReceiverStream::new(rx)).await;
+        let rpc = async move { stub.write_to_file_stream(req).await };
+        tokio::pin!(rpc);
+
+        // 超时可能长达几小时，取消必须立刻生效，不能等对端回应：
+        // 否则用户点了取消，任务还要挂到写流超时才有反应。
+        let mut cancelled = false;
+        let resp = loop {
+            tokio::select! {
+                r = &mut rpc => break r,
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        break Err(Status::cancelled("上传已取消"));
+                    }
+                }
+            }
+        };
+        if cancelled {
+            feeder.abort();
+            return Err(Cd2Error::Other("上传已取消".to_string()));
+        }
         let fed = feeder
             .await
             .map_err(|e| Cd2Error::Other(format!("上传任务异常退出: {e}")))?;
 
         let result = match resp {
             Ok(r) => r.into_inner(),
-            Err(status) => return Err(Cd2Error::from_status(status)),
+            Err(status) => {
+                let mut err = Cd2Error::from_status(status);
+                // 让超时错误自带处理指引，而不是只报 "Timeout expired"
+                if let Cd2Error::Transient(m) = &err {
+                    if m.to_lowercase().contains("timeout") {
+                        err = Cd2Error::Transient(format!(
+                            "写入超时（单个文件超过 {} 分钟，可在「设置 → 单个文件上传超时」调大）: {m}",
+                            self.upload_timeout.as_secs() / 60
+                        ));
+                    }
+                }
+                return Err(err);
+            }
         };
         let sent = fed?;
         if result.bytes_written != sent {
@@ -700,11 +880,46 @@ impl Cd2Client {
     }
 }
 
+/// 把一批目标路径压成尽量少的 CD2 侧过滤串。
+///
+/// CD2 的 `GetUploadFileList.filter` 是文件名子串匹配，因此同一目录下的文件
+/// 可以用父目录做过滤。策略：按父目录归组；组数超过 `MAX_FILTERS` 时退化成
+/// 用一个共同祖先目录过滤（再不行就整批不筛）。
+pub fn common_filters(paths: &[String]) -> Vec<String> {
+    /// 一次结算里最多发几次任务列表查询。
+    const MAX_FILTERS: usize = 8;
+
+    let mut dirs: Vec<String> = Vec::new();
+    for p in paths {
+        let (dir, _) = split_path(p);
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    if dirs.len() <= MAX_FILTERS {
+        return dirs;
+    }
+    // 组太多：向上收一层，直到能覆盖住，或者收到根
+    let mut common = dirs[0].clone();
+    for d in &dirs[1..] {
+        while !common.is_empty() && !(d == &common || d.starts_with(&format!("{common}/"))) {
+            common = split_path(&common).0;
+            if common == "/" {
+                return vec![String::new()];
+            }
+        }
+    }
+    vec![common]
+}
+
 fn expect_ok(res: pb::FileOperationResult, what: &str) -> Result<(), Cd2Error> {
     if res.success {
         Ok(())
     } else {
-        Err(Cd2Error::Other(format!("{what}失败: {}", res.error_message)))
+        Err(Cd2Error::Other(format!(
+            "{what}失败: {}",
+            res.error_message
+        )))
     }
 }
 
@@ -775,6 +990,45 @@ mod tests {
         assert!(is_risk_control("操作过于频繁"));
         assert!(is_risk_control("Too Many Requests"));
         assert!(!is_risk_control("file not found"));
+    }
+
+    #[tokio::test]
+    async fn 写流超时来自策略() {
+        // 通道是懒连接的，构造本身不联网（但 tonic 建通道要运行时）。
+        let policy = Policy {
+            upload_timeout_minutes: 45,
+            ..Policy::default()
+        };
+        let client = Cd2Client::new(
+            "http://192.0.2.1:19798",
+            DestSecret::Token { token: "t".into() },
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(client.upload_timeout, Duration::from_secs(45 * 60));
+
+        // 越界值按 1~1440 分钟夹住，避免配置写坏后变成「永远不超时」
+        let policy = Policy {
+            upload_timeout_minutes: 0,
+            ..Policy::default()
+        };
+        let client = Cd2Client::new(
+            "http://192.0.2.1:19798",
+            DestSecret::Token { token: "t".into() },
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(client.upload_timeout, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn 超时错误算临时错误() {
+        // tonic 的 GrpcTimeout 过期时给的是 Cancelled("Timeout expired")
+        let e = Cd2Error::from_status(Status::cancelled("Timeout expired"));
+        assert!(matches!(e, Cd2Error::Transient(_)), "{e:?}");
+        // 其它原因的取消仍按其它错误处理，不当成可重试
+        let e = Cd2Error::from_status(Status::cancelled("request cancelled by caller"));
+        assert!(matches!(e, Cd2Error::Other(_)), "{e:?}");
     }
 
     #[test]
