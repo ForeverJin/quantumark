@@ -80,6 +80,17 @@ pub async fn run(
         scan.skipped_excluded,
         scan.unreadable
     ));
+    // 空队列也报告空间压力；在任何远端操作之前保存扫描信息。
+    if let Some(inbound) = &opts.inbound {
+        let free = inbound::free_bytes_of(&opts.source);
+        ctx.with_stats(|s| {
+            s.scanned = scan.files.len() as u64;
+            s.free_bytes = free;
+            s.pressure = inbound::is_pressured(inbound.reserve_bytes, free);
+            s.scan_incomplete = scan.unreadable > 0;
+            s.scan_at = Some(crate::store::now());
+        });
+    }
     // 中断残留是本任务自己的临时名，先清掉再谈内容（空队列稳态下通常是 0 行）
     cleanup_pending(ctx, dest.as_ref(), store, job_id).await?;
 
@@ -249,8 +260,8 @@ pub async fn run(
     let mut upload_order: Vec<LocalFile> = candidates.clone();
     let mut batch = (policy.upload_batch as usize).clamp(1, 512);
 
-    // 入站（投递队列）模式：过滤半成品/刚写入/仍在隔离的文件，按最老优先切预算，
-    // 再按设备归组排序。普通镜像任务完全走不到这里，行为不变。
+    // 入站（投递队列）模式：过滤半成品/刚写入/仍在隔离的文件，按设备轮询分配预算。
+    // 普通镜像任务完全走不到这里，行为不变。
     if let Some(inbound) = &opts.inbound {
         let failures: std::collections::HashMap<String, crate::model::InboundFailureRow> = store
             .load_inbound_failures(job_id)
@@ -276,16 +287,12 @@ pub async fn run(
             ));
         }
 
-        let pressured = inbound::is_pressured(
-            inbound.reserve_bytes,
-            inbound::free_bytes_of(&opts.source),
-        );
+        let pressured = ctx.stats_snapshot().pressure;
         if pressured {
             ctx.warn(format!(
                 "投递目录剩余空间低于保留值 {}，本轮放宽预算、减小批量，尽快排空队列",
                 human(inbound.reserve_bytes)
             ));
-            ctx.with_stats(|s| s.pressure = true);
         }
         let budget = inbound::effective_budget(inbound, pressured);
         let cursor_key = format!("inbound_cursor_{job_id}");
@@ -294,17 +301,19 @@ pub async fn run(
             .map_err(RunAbort::Error)?;
         let plan = inbound::plan_round(&candidates, &picked, budget, cursor.as_deref());
         ctx.with_stats(|s| {
-            s.backlog_files = plan.backlog_files;
-            s.backlog_bytes = plan.backlog_bytes;
+            s.initial_backlog = candidates.len() as u64;
+            s.backlog_files = s.initial_backlog;
+            s.backlog_bytes = candidates.iter().map(|f| f.size.max(0) as u64).sum();
+            s.settling = skipped_by_rule as u64;
         });
         ctx.info(format!(
-            "队列：积压 {} 个文件（{}），本轮安排 {} 个 / {} 台设备{}",
+            "队列：可上传 {} 个文件（{}），本轮安排 {} 个 / {} 台设备{}",
             plan.backlog_files,
             human(plan.backlog_bytes),
             plan.order.len(),
             plan.devices.len(),
             if plan.truncated {
-                "，受单轮预算限制只取最老的这部分"
+                "，达到本轮预算，剩余设备下轮优先"
             } else {
                 ""
             }
@@ -571,13 +580,13 @@ fn remove_local(ctx: &RunCtx, opts: &MirrorOptions, root: &Path, f: &LocalFile) 
 /// 处理客户端写入的删除标记：只删除索引里记录过、且位于本任务远端目录下的路径。
 ///
 /// 标记文件由客户端生成（JSON 数组，路径相对标记文件所在目录）。处理成功的标记
-/// 会被删掉；有失败项则保留，下一轮重试（已经删掉的行下次会因索引里没有而跳过）。
+/// 会被删掉；有失败项则保留，下一轮只重试未完成的请求。
 /// 入站任务的删除：先把标记里的路径写成账本行，再按账本执行，最后才删标记文件。
 ///
 /// 与 `process_tombstones` 的区别（普通镜像任务继续用那个）：
-///   - 请求先落库：标记文件丢了也不会丢删除意图，失败的行下轮继续；
+///   - 请求先落库，执行时必须仍出现在本轮读取的标记中；
 ///   - **本地本轮仍存在的路径不删**：客户端可能已经重新放回了新版本；
-///   - 标记目录首段必须是已登记设备，否则整份标记标成「待确认」留在原地等人处理。
+///   - 仅已确认设备在自己目录下的请求可自动执行，其余请求等待逐条审批。
 ///
 /// 返回本轮实际删掉的 `rel` 集合，供候选计算把同名文件让开一轮。
 async fn apply_inbound_tombstones(
@@ -615,6 +624,9 @@ async fn apply_inbound_tombstones(
     let policy = ctx.policy().clone();
     let mut streak = 0u32;
 
+    // 仅处理本轮成功读取且仍在标记中的请求。客户端可能撤回或替换标记。
+    let mut snapshots = HashMap::new();
+    let mut current = HashSet::new();
     // 1) 先把标记里能读到的路径写进账本（不碰云端）
     for (path, rel_dir) in tombstones {
         let marker = path.to_string_lossy().to_string();
@@ -674,22 +686,35 @@ async fn apply_inbound_tombstones(
             } else {
                 (ts::PENDING, None)
             };
-            let _ = store.ingest_tombstone(
-                job_id,
-                &marker,
-                &full_rel,
-                (!device.is_empty()).then_some(device.as_str()),
-                "marker",
-                status,
-                reason,
-            );
+            let id = store
+                .ingest_tombstone(
+                    job_id,
+                    &marker,
+                    &full_rel,
+                    (!device.is_empty()).then_some(device.as_str()),
+                    "marker",
+                    status,
+                    reason,
+                )
+                .map_err(RunAbort::Error)?;
+            current.insert(id);
         }
+        snapshots.insert(marker, (path, text));
     }
 
     // 2) 按账本执行：只删「索引里有 + 在任务目录下 + 本地本轮已不存在」的
     let open = store.list_open_tombstones(job_id).map_err(RunAbort::Error)?;
     let mut marker_failed: HashSet<String> = HashSet::new();
     for row in open {
+        if !current.contains(&row.id) {
+            // 只在成功读取同一标记后关闭撤回的条目，读取失败时保留原状态。
+            if snapshots.contains_key(&row.marker_path) {
+                store
+                    .mark_tombstone(row.id, ts::SKIPPED, Some("当前标记已不包含该请求"))
+                    .map_err(RunAbort::Error)?;
+            }
+            continue;
+        }
         if row.status != ts::PENDING && row.status != ts::FAILED {
             continue;
         }
@@ -748,8 +773,7 @@ async fn apply_inbound_tombstones(
     }
 
     // 3) 标记里没有未终态请求了才删标记文件；有失败就留着，下轮重试
-    for (path, _) in tombstones {
-        let marker = path.to_string_lossy().to_string();
+    for (marker, (path, text)) in snapshots {
         if marker_failed.contains(&marker) {
             ctx.warn(format!("删除标记 {marker} 还有失败项，保留到下一轮"));
             continue;
@@ -761,8 +785,14 @@ async fn apply_inbound_tombstones(
             // 还有待人工确认的条目：标记留着，等人处理
             continue;
         }
+        // 客户端可能在上传期间追加了新路径，留到下轮处理。
+        if std::fs::read_to_string(path).ok().as_ref() != Some(&text) {
+            continue;
+        }
         match std::fs::remove_file(path) {
-            Ok(()) => {}
+            Ok(()) => store
+                .consume_marker(job_id, &marker)
+                .map_err(RunAbort::Error)?,
             Err(e) => ctx.warn(format!("删除标记 {marker} 处理完但删不掉：{e}")),
         }
     }
@@ -1144,6 +1174,10 @@ async fn commit_chunk(
                     ))
                     .map_err(RunAbort::Error)?;
                 ctx.with_stats(|s| {
+                    if opts.inbound.is_some() {
+                        s.backlog_files = s.backlog_files.saturating_sub(1);
+                        s.backlog_bytes = s.backlog_bytes.saturating_sub(item.file.size.max(0) as u64);
+                    }
                     s.uploaded += 1;
                     s.uploaded_bytes += out.size.max(0) as u64;
                 });
@@ -1158,6 +1192,11 @@ async fn commit_chunk(
                 // 成功就把这个文件的失败记录清掉（含隔离状态）
                 if opts.inbound.is_some() {
                     let _ = store.clear_inbound_failure(job_id, &item.file.rel);
+                    if let Some(device) = crate::model::device_of(&item.file.rel) {
+                        if let Err(e) = store.note_device_success(job_id, device) {
+                            ctx.warn(e);
+                        }
+                    }
                 }
                 *streak = 0;
             }
@@ -1820,6 +1859,11 @@ mod tests {
         let devices = store.list_inbound_devices(job_id).unwrap();
         assert_eq!(devices.len(), 2);
         assert!(devices.iter().all(|d| !d.trusted), "自动登记不等于可信");
+        assert!(devices.iter().all(|d| d.last_success_at.is_some()));
+        let stats = ctx.stats_snapshot();
+        assert_eq!(stats.initial_backlog, 2);
+        assert_eq!((stats.backlog_files, stats.backlog_bytes), (0, 0));
+        assert!(stats.scan_at.is_some());
     }
 
     #[tokio::test]
@@ -1843,6 +1887,9 @@ mod tests {
         assert!(!dest.exists("/115open/inbox/laptop/fresh.bin"), "刚写入的下轮再传");
         // 下一轮它仍然在队列里，不会被误删
         assert!(src.path().join("laptop/fresh.bin").exists());
+        let stats = ctx.stats_snapshot();
+        assert_eq!(stats.settling, 2);
+        assert_eq!((stats.backlog_files, stats.backlog_bytes), (2, 4));
     }
 
     #[tokio::test]
@@ -1920,6 +1967,52 @@ mod tests {
             .await
             .unwrap();
         assert!(dest.exists("/115open/inbox/laptop/bad.bin"), "修好后应传上去");
+    }
+
+    #[tokio::test]
+    async fn 投递模式拒绝不重放且单次确认不授予设备信任() {
+        let src = inbox_with(&[("pc/a", b"a"), ("pc/b", b"b"), ("pc/c", b"c")]);
+        let (_sd, store, job_id) = store_with_job().await;
+        let dest = std::sync::Arc::new(FakeDest::new());
+        let opts = inbound_opts(src.path().to_str().unwrap());
+        let round = || async {
+            let (ctx, _log) = test_ctx(fast_policy());
+            run(&ctx, &as_dyn(&dest), &store, job_id, "/115open/inbox", &opts)
+                .await
+                .unwrap();
+        };
+        round().await;
+        let marker = src.path().join("pc/.qm-delete");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, r#"["a","b","c"]"#).unwrap();
+        round().await;
+        let rows = store.list_open_tombstones(job_id).unwrap();
+        let a = rows.iter().find(|r| r.rel == "pc/a").unwrap().id;
+        let b = rows.iter().find(|r| r.rel == "pc/b").unwrap().id;
+        let c = rows.iter().find(|r| r.rel == "pc/c").unwrap().id;
+        assert!(store.review_tombstone(job_id, c, true).unwrap());
+        // 客户端撤回 c，重写同一标记不能让 a 重新入账。
+        std::fs::write(&marker, r#"["a","b"]"#).unwrap();
+        assert!(store.review_tombstone(job_id, a, false).unwrap());
+        assert!(!store.review_tombstone(job_id, a, true).unwrap());
+        round().await;
+        assert!(marker.exists());
+        assert_eq!(store.list_open_tombstones(job_id).unwrap().len(), 1);
+        assert!(store.review_tombstone(job_id, b, true).unwrap());
+        assert!(!store.list_inbound_devices(job_id).unwrap()[0].trusted);
+        // 即便此时另行信任设备，原标记中被拒绝的 a 也不能自动删除。
+        store.set_inbound_device_trusted(job_id, "pc", true).unwrap();
+        round().await;
+        assert!(dest.exists("/115open/inbox/pc/a"));
+        assert!(!dest.exists("/115open/inbox/pc/b"));
+        assert!(!marker.exists());
+        assert!(dest.exists("/115open/inbox/pc/c"));
+        assert_eq!(store.list_tombstones(job_id, None, 50).unwrap().len(), 3);
+
+        // 原标记已清理，同一路径的新请求可以正常执行。
+        std::fs::write(&marker, r#"["a"]"#).unwrap();
+        round().await;
+        assert!(!dest.exists("/115open/inbox/pc/a"));
     }
 
     #[tokio::test]

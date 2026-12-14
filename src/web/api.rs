@@ -1373,6 +1373,7 @@ pub async fn inbound_overview(State(state): State<Arc<AppState>>) -> ApiResult<J
             "running": state.runner.is_active(job.id).await,
             "last_run": last.map(|r| run_view(&r, Some(&job.name))),
             "stats": stats,
+            "scan_at": fmt_ts_opt(stats.as_ref().and_then(|s| s["scan_at"].as_i64())),
             "backlog_files": stats.as_ref().and_then(|s| s["backlog_files"].as_u64()).unwrap_or(0),
             "backlog_bytes": stats.as_ref().and_then(|s| s["backlog_bytes"].as_u64()).unwrap_or(0),
             "pressure": stats.as_ref().and_then(|s| s["pressure"].as_bool()).unwrap_or(false),
@@ -1397,15 +1398,28 @@ pub async fn inbound_detail(
         .and_then(|r| r.stats_json.as_deref())
         .and_then(|s| serde_json::from_str::<Value>(s).ok());
 
+    let mut errors = std::collections::HashMap::new();
+    for f in &failures {
+        if let Some(name) = crate::model::device_of(&f.rel) {
+            let counts = errors.entry(name).or_insert((0usize, 0usize));
+            counts.0 += 1;
+            counts.1 += usize::from(f.quarantined);
+        }
+    }
     let device_views: Vec<Value> = devices
         .iter()
         .map(|d| {
+            let (failed, isolated) = errors.get(d.name.as_str()).copied().unwrap_or_default();
             json!({
                 "name": d.name,
                 "trusted": d.trusted,
                 "note": d.note,
                 "first_seen": fmt_ts(d.created_at),
                 "last_seen": fmt_ts_opt(d.last_seen_at),
+                "last_success": fmt_ts_opt(d.last_success_at),
+                "receipts_enabled": d.receipts_enabled,
+                "failed": failed,
+                "isolated": isolated,
             })
         })
         .collect();
@@ -1446,6 +1460,8 @@ pub async fn inbound_detail(
             "name": job.name,
             "enabled": job.enabled,
             "source": opts.source,
+            "queue": crate::jobs::inbound::queue_subdir_of(&opts.source,
+                &state.store.inbound_source().map(|s| s.path).unwrap_or_default()),
             "remote_dir": job.remote_dir,
             "cron": job.cron,
             "destination_id": job.destination_id,
@@ -1503,24 +1519,10 @@ pub async fn inbound_confirm_deletions(
 ) -> ApiResult<Json<Value>> {
     inbound_job(&state, id)?;
     let mut confirmed = 0usize;
-    for entry in state.store.list_open_tombstones(id)? {
-        if !input.ids.contains(&entry.id)
-            || entry.status != crate::model::tombstone_status::PENDING_CONFIRM
-        {
-            continue;
+    for entry_id in input.ids {
+        if state.store.review_tombstone(id, entry_id, true)? {
+            confirmed += 1;
         }
-        // 只改状态：真正的云端删除由下一轮任务在限速、索引范围与本地存在性
-        // 复核之后执行，不能绕过 Gate 和 delete_gap_ms。
-        state.store.mark_tombstone(
-            entry.id,
-            crate::model::tombstone_status::PENDING,
-            Some("已人工确认，下一轮执行"),
-        )?;
-        // 确认的同时把该设备标为可信：这是设备获得删除权的唯一途径
-        if let Some(device) = entry.device.as_deref() {
-            state.store.set_inbound_device_trusted(id, device, true)?;
-        }
-        confirmed += 1;
     }
     Ok(Json(json!({ "ok": true, "confirmed": confirmed })))
 }
@@ -1532,16 +1534,10 @@ pub async fn inbound_reject_deletions(
 ) -> ApiResult<Json<Value>> {
     inbound_job(&state, id)?;
     let mut rejected = 0usize;
-    for entry in state.store.list_open_tombstones(id)? {
-        if !input.ids.contains(&entry.id) {
-            continue;
+    for entry_id in input.ids {
+        if state.store.review_tombstone(id, entry_id, false)? {
+            rejected += 1;
         }
-        state.store.mark_tombstone(
-            entry.id,
-            crate::model::tombstone_status::REJECTED,
-            Some("已人工拒绝"),
-        )?;
-        rejected += 1;
     }
     Ok(Json(json!({ "ok": true, "rejected": rejected })))
 }
@@ -1570,16 +1566,79 @@ pub async fn inbound_trust_devices(
         if name.is_empty() || name.contains('/') || name.contains("..") {
             return Err(ApiError(format!("设备名不合法: {name}")));
         }
-        if input.trusted {
-            state.store.set_inbound_device_trusted(id, name, true)?;
-        } else {
-            // 取消确认：连同登记一起删掉，下次在源目录里出现会重新按「未确认」登记。
-            // 这样撤销删除权是彻底的，不留一条「见过但不可信」的中间态。
-            state.store.delete_inbound_device(id, name)?;
-        }
+        // 删除授权与只读回执独立，撤销授权保留设备历史。
+        state.store.set_inbound_device_trusted(id, name, input.trusted)?;
         changed += 1;
     }
     Ok(Json(json!({ "ok": true, "changed": changed })))
+}
+
+#[derive(Deserialize)]
+pub struct ReceiptAccess {
+    device: String,
+    token: Option<String>,
+}
+
+/// 密钥由管理员的浏览器生成，服务端只接收、加密保存，绝不回显。
+pub async fn set_device_receipt(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(input): Json<ReceiptAccess>,
+) -> ApiResult<Json<Value>> {
+    inbound_job(&state, id)?;
+    crate::jobs::inbound::validate_device_name(&input.device)?;
+    let sealed = match input.token {
+        Some(token) if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Some(state.sealer.seal(&token)?)
+        }
+        Some(_) => return Err(ApiError("回执密钥格式无效".into())),
+        None => None,
+    };
+    state.store.set_receipt_secret(id, &input.device, sealed.as_deref())?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+pub struct ReceiptQuery {
+    device: String,
+    files: Vec<crate::model::ReceiptFile>,
+}
+
+fn valid_receipt_query(query: &ReceiptQuery) -> bool {
+    crate::jobs::inbound::validate_device_name(&query.device).is_ok()
+        && (1..=256).contains(&query.files.len())
+        && query.files.iter().all(|f| {
+            f.size >= 0 && f.rel.len() <= 4096 && mirror::is_safe_rel(&f.rel)
+                && !f.rel.contains(char::is_control)
+        })
+}
+
+pub async fn device_receipts(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(query): Json<ReceiptQuery>,
+) -> Result<Json<Value>, StatusCode> {
+    if !valid_receipt_query(&query) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let token = headers.get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .filter(|s| s.len() == 64)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let expected = state.store.receipt_secret(id, &query.device)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .and_then(|s| state.sealer.open(&s).ok())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if expected.len() != token.len() || expected.bytes().zip(token.bytes())
+        .fold(0u8, |diff, (a, b)| diff | (a ^ b)) != 0 {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let (job, _) = inbound_job(&state, id).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let states = state.store.receipt_states(id, &query.device, &job.remote_dir, &query.files)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({"states": states})))
 }
 
 // ---------- 多根目录：客户端转移脚本 ----------
@@ -1653,7 +1712,7 @@ pub async fn inbound_plan(
             json!({
                 "src": src,
                 "subdir": subdir,
-                "local_dest": format!("{}/{}", mount.trim_end_matches('/'), subdir),
+                "local_dest": format!("{}/{}/{}/{}", mount.trim_end_matches('/'), queue_subdir, device, subdir),
                 "remote_prefix": plan::planned_prefix(&job.remote_dir, &device, subdir),
             })
         })

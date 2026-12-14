@@ -155,6 +155,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/inbound/{id}/devices/trust",
             post(api::inbound_trust_devices),
         )
+        .route("/api/inbound/{id}/devices/receipt", put(api::set_device_receipt))
         // 多根目录转移脚本：只读 Store + 纯函数，绝不调用 Destination。
         .route("/api/inbound/{id}/plan", post(api::inbound_plan))
         // 运行记录
@@ -176,6 +177,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/logout", post(api::logout))
         .route("/api/me", get(api::me))
         .route("/api/setup", post(api::setup))
+        // 设备只读接口使用单独的设备凭据，不接受管理员 Cookie。
+        .route("/api/inbound/{id}/receipts", post(api::device_receipts))
         .merge(protected)
         .layer(middleware::from_fn(security_headers))
         .with_state(state)

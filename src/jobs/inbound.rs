@@ -30,7 +30,7 @@ pub struct DevicePlan {
 /// 一轮的候选规划结果。
 #[derive(Clone, Debug, Default)]
 pub struct RoundPlan {
-    /// 按设备分段、段内按 (mtime, rel) 排好序的待传文件下标
+    /// 按设备轮询、设备内按 (mtime, rel) 排序的待传文件下标
     pub order: Vec<usize>,
     pub devices: Vec<DevicePlan>,
     /// 本轮字节预算是否截断了候选
@@ -100,10 +100,7 @@ pub fn pick_candidates(
     (out, quarantined)
 }
 
-/// 按最老优先切出本轮预算内的一段，并给出下轮游标。
-///
-/// 排序键是 `(mtime_ns, rel)`；游标之后（含没取到的第一个）留给下一轮，全部取完则
-/// 回卷到最小键，保证新到的更老文件最多晚一个周期。
+/// 按设备轮询分配单轮预算。保留旧版游标格式，只使用上次入选路径的设备名。
 pub fn plan_round(
     files: &[LocalFile],
     candidates: &[usize],
@@ -122,59 +119,45 @@ pub fn plan_round(
         (files[a].mtime_ns, files[a].rel.as_str()).cmp(&(files[b].mtime_ns, files[b].rel.as_str()))
     });
 
-    // 游标是「上一轮最后一个已传的键」，严格大于它继续；到队尾就回卷到队首，
-    // 否则新到的更老文件会被永远排在游标后面。
-    let start = match cursor.and_then(decode_cursor) {
-        Some((ts, rel)) => sorted
-            .iter()
-            .position(|&i| (files[i].mtime_ns, files[i].rel.as_str()) > (ts, rel.as_str()))
-            .unwrap_or(0),
-        None => 0,
-    };
-
-    let mut picked: Vec<usize> = Vec::new();
-    let mut used: u64 = 0;
-    for &idx in sorted[start..].iter() {
-        let size = files[idx].size.max(0) as u64;
-        // 单个文件超过预算时仍然放行，否则大文件会被永远截在队列里
-        if budget_bytes > 0 && used > 0 && used + size > budget_bytes {
+    // 每台设备每次取一个文件，设备内部保留最老优先。预算不足时下轮从
+    // 被截断的设备开始，避免一台设备的大量旧文件长期占满预算。
+    let mut queues = std::collections::BTreeMap::new();
+    for i in sorted {
+        queues.entry(device_key(&files[i].rel))
+            .or_insert_with(std::collections::VecDeque::new)
+            .push_back(i);
+    }
+    let mut active: std::collections::VecDeque<_> = queues.into_iter().collect();
+    if let Some((_, last)) = cursor.and_then(decode_cursor) {
+        let device = device_key(&last);
+        let offset = active.iter().take_while(|(d, _)| d <= &device).count();
+        active.rotate_left(offset);
+    }
+    let mut totals = std::collections::BTreeMap::new();
+    let mut used = 0u64;
+    while let Some((name, mut queue)) = active.pop_front() {
+        let i = queue.pop_front().expect("活跃设备至少有一个候选");
+        let size = files[i].size.max(0) as u64;
+        if budget_bytes > 0 && used > 0 && used.saturating_add(size) > budget_bytes {
             plan.truncated = true;
+            // 已耗尽的设备可能不再出现在下轮列表里，直接记下一个设备的前驱。
+            let last = &files[*plan.order.last().unwrap()];
+            plan.next_cursor = Some(encode_cursor(last.mtime_ns, &last.rel));
             break;
         }
-        used += size;
-        picked.push(idx);
-    }
-    // 只在本轮确实被截断时留下游标；没截断就置空，下一轮回卷到队首，
-    // 让新到的更老文件能插进来。
-    if plan.truncated {
-        if let Some(&last) = picked.last() {
-            plan.next_cursor = Some(encode_cursor(files[last].mtime_ns, &files[last].rel));
+        used = used.saturating_add(size);
+        plan.order.push(i);
+        let total = totals.entry(name.clone()).or_insert_with(|| DevicePlan {
+            name: name.clone(),
+            ..Default::default()
+        });
+        total.files += 1;
+        total.bytes += size;
+        if !queue.is_empty() {
+            active.push_back((name, queue));
         }
     }
-
-    // 按设备归组：同一设备的文件连续发送，减少目录反复创建；
-    // 只在整轮候选内重排，不切碎批次。
-    let mut by_device: HashMap<String, Vec<usize>> = HashMap::new();
-    for idx in picked {
-        let device = device_key(&files[idx].rel);
-        by_device.entry(device).or_default().push(idx);
-    }
-    let mut devices: Vec<String> = by_device.keys().cloned().collect();
-    devices.sort();
-    for name in devices {
-        let mut list = by_device.remove(&name).unwrap_or_default();
-        list.sort_by(|&a, &b| {
-            (files[a].mtime_ns, files[a].rel.as_str())
-                .cmp(&(files[b].mtime_ns, files[b].rel.as_str()))
-        });
-        plan.devices.push(DevicePlan {
-            name,
-            files: list.len(),
-            bytes: list.iter().map(|&i| files[i].size.max(0) as u64).sum(),
-        });
-        plan.order.extend(list);
-    }
-
+    plan.devices = totals.into_values().collect();
     plan
 }
 
@@ -442,11 +425,6 @@ pub fn render_script(
     if !super::mirror::is_safe_rel(queue_subdir) {
         return Err("队列子目录不合法".into());
     }
-    let dest = format!(
-        "{}/{}",
-        mount.trim_end_matches('/'),
-        queue_subdir.trim_matches('/')
-    );
 
     let mut out = String::new();
     out.push_str("#!/bin/sh\n");
@@ -456,7 +434,8 @@ pub fn render_script(
     out.push_str("# 退出码 0 只表示文件写进了共享队列，不代表已到 115。\n");
     out.push_str("# 先看会传什么：给任一命令加 --dry-run；小文件多时可加 --jobs 16。\n");
     out.push_str("set -u\n");
-    out.push_str(&format!("DEST={}\n", sh_quote(&dest)?));
+    out.push_str(&format!("DEST={}\n", sh_quote(mount)?));
+    out.push_str(&format!("QUEUE={}\n", sh_quote(queue_subdir)?));
     out.push_str(&format!("CLIENT={}\n", sh_quote(device)?));
     out.push_str("QM_PUSH=\"${QM_PUSH:-./qm_push.py}\"\n");
     out.push_str("if [ ! -d \"$DEST\" ]; then echo \"投递目录不存在：$DEST\" >&2; exit 2; fi\n");
@@ -464,12 +443,14 @@ pub fn render_script(
         "if [ ! -f \"$QM_PUSH\" ]; then echo \"找不到 qm_push.py（可用 QM_PUSH 指定）\" >&2; exit 2; fi\n",
     );
     out.push_str("# 一个源失败不挡住后面的源；退出码取最大值（2 > 1 > 0）。\n");
+    out.push_str("# 可选：运行脚本时将设备回执配置文件路径作为第一个参数。\n");
+    out.push_str("if [ $# -gt 0 ]; then set -- \"--receipt-config\" \"$1\"; fi\n");
     out.push_str("rc=0\n");
     for source in sources {
         let subdir = derive_subdir(source)?;
         out.push_str(&format!("echo {}\n", sh_quote(&format!("==> {source}"))?));
         out.push_str(&format!(
-            "python3 \"$QM_PUSH\" --src {} --dest \"$DEST\" --client \"$CLIENT\" --subdir {}; s=$?; [ \"$s\" -gt \"$rc\" ] && rc=$s\n",
+            "python3 \"$QM_PUSH\" --src {} --dest \"$DEST\" --queue \"$QUEUE\" --client \"$CLIENT\" --subdir {} \"$@\"; s=$?; [ \"$s\" -gt \"$rc\" ] && rc=$s\n",
             sh_quote(source)?,
             sh_quote(&subdir)?
         ));
@@ -591,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn 预算按最老优先截断并给出下轮游标() {
+    fn 预算在设备间轮换且设备内最老优先() {
         let now = 1_000_000;
         let files = vec![
             f("d1/c", 100, now - 300),
@@ -601,15 +582,15 @@ mod tests {
         let cands = vec![0, 1, 2];
         let plan = plan_round(&files, &cands, 200, None);
         assert!(plan.truncated);
-        // 本轮名额给最老的两个（最终发送顺序会按设备归组，所以断言集合）
+        // 本轮两台设备各取一个最老的文件
         assert_eq!(plan.order.len(), 2);
         let mut picked: Vec<&str> = plan.order.iter().map(|&i| files[i].rel.as_str()).collect();
         picked.sort();
         assert_eq!(picked, vec!["d1/b", "d2/a"]);
         let cursor = plan.next_cursor.expect("应给出下轮游标");
 
-        // 下一轮从游标继续，取到剩下的最后一个
-        let plan2 = plan_round(&files, &cands, 200, Some(&cursor));
+        // 成功项已清理，下一轮只剩最后一个。
+        let plan2 = plan_round(&files, &[0], 200, Some(&cursor));
         assert_eq!(plan2.order.len(), 1);
         assert_eq!(files[plan2.order[0]].rel, "d1/c");
         assert!(plan2.next_cursor.is_none(), "取完应回卷");
@@ -625,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn 同设备文件相邻_设备之间按名字排序() {
+    fn 设备交替发送_预算仅够单文件时跨轮轮换() {
         let now = 1_000_000;
         let files = vec![
             f("z/1", 1, now - 100),
@@ -636,9 +617,13 @@ mod tests {
         let plan = plan_round(&files, &[0, 1, 2, 3], 0, None);
         let rels: Vec<&str> = plan.order.iter().map(|&i| files[i].rel.as_str()).collect();
         // 设备按名字排；设备内部仍是最老优先（z/2 比 z/1 更老）
-        assert_eq!(rels, vec!["a/1", "a/2", "z/2", "z/1"]);
+        assert_eq!(rels, vec!["a/1", "z/2", "a/2", "z/1"]);
         assert_eq!(plan.devices.len(), 2);
         assert_eq!(plan.devices[0].name, "a");
+        let first = plan_round(&files, &[0, 1, 2, 3], 1, None);
+        let second = plan_round(&files, &[0, 2, 3], 1, first.next_cursor.as_deref());
+        assert_eq!(first.order, vec![1]);
+        assert_eq!(second.order, vec![2]);
     }
 
     #[test]
@@ -820,7 +805,8 @@ mod tests {
         let script = render_script("jin-nas", "armbian", mount, &sources, "2026-12-14").unwrap();
 
         assert!(!script.contains("set -e"), "不能用 set -e 挡住后面的源");
-        assert!(script.contains("DEST='/mnt/quantumark-inbox/jin-nas'\n"));
+        assert!(script.contains("DEST='/mnt/quantumark-inbox'\n"));
+        assert!(script.contains("QUEUE='jin-nas'"));
         assert!(script.contains("CLIENT='armbian'\n"));
         assert!(script.contains("--subdir 'user/file1/file2/file3'"));
         assert!(script.contains("--subdir 'user/code'"));
