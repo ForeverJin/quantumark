@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::destination::{
     DestError, Destination, PermissionSummary, ProbeReport, RemoteEntry, StagedUpload,
@@ -26,8 +26,11 @@ pub struct FakeDest {
     pub risk_on: Mutex<Option<String>>,
     /// 接下来多少次删除要失败
     pub fail_deletes: Mutex<usize>,
+    /// 接下来多少次下载要失败
+    pub fail_downloads: Mutex<usize>,
     pub uploads: Mutex<Vec<String>>,
     pub deletes: Mutex<Vec<String>>,
+    pub downloads: Mutex<Vec<String>>,
     pub list_calls: AtomicU64,
 }
 
@@ -94,6 +97,7 @@ impl Destination for FakeDest {
             root_path: "/115open".to_string(),
             permissions: Some(PermissionSummary {
                 list: true,
+                read: true,
                 create_folder: true,
                 create_file: true,
                 write: true,
@@ -288,6 +292,49 @@ impl Destination for FakeDest {
             Some(_) => Err(DestError::Other("超过读取上限".to_string())),
             None => Err(DestError::NotFound(path.to_string())),
         }
+    }
+
+    async fn download(
+        &self,
+        path: &str,
+        mut writer: Box<dyn AsyncWrite + Send + Unpin>,
+        progress: Arc<AtomicU64>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<u64, DestError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DestError::Other("下载已取消".to_string()));
+        }
+        if let Some(pattern) = self.risk_on.lock().unwrap().clone() {
+            if path.contains(&pattern) {
+                return Err(DestError::RiskControl("770004".to_string()));
+            }
+        }
+        {
+            let mut fail = self.fail_downloads.lock().unwrap();
+            if *fail > 0 {
+                *fail -= 1;
+                return Err(DestError::Transient("模拟下载失败".to_string()));
+            }
+        }
+        let data = self
+            .content(path)
+            .ok_or_else(|| DestError::NotFound(path.to_string()))?;
+        writer
+            .write_all(&data)
+            .await
+            .map_err(|e| DestError::Other(e.to_string()))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| DestError::Other(e.to_string()))?;
+        writer
+            .shutdown()
+            .await
+            .map_err(|e| DestError::Other(e.to_string()))?;
+        let n = data.len() as u64;
+        progress.store(n, Ordering::Relaxed);
+        self.downloads.lock().unwrap().push(path.to_string());
+        Ok(n)
     }
 }
 

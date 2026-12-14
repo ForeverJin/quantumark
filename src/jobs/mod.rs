@@ -7,6 +7,7 @@ pub mod fake;
 pub mod mirror;
 pub mod mysql;
 pub mod pipeline;
+pub mod restore;
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -135,7 +136,11 @@ impl RunCtx {
     }
 
     pub fn stats_snapshot(&self) -> RunStats {
-        self.inner.stats.lock().map(|s| s.clone()).unwrap_or_default()
+        self.inner
+            .stats
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
     }
 
     /// 每处理一个对象前调用：检查是否被取消。
@@ -399,16 +404,15 @@ pub async fn apply_retention(
     }
     rows.sort_by(|a, b| b.id.cmp(&a.id));
     let stale: Vec<_> = rows.into_iter().skip(keep).collect();
-    ctx.info(format!(
-        "保留最近 {keep} 份，删除 {} 份旧归档",
-        stale.len()
-    ));
+    ctx.info(format!("保留最近 {keep} 份，删除 {} 份旧归档", stale.len()));
     let mut streak = 0u32;
     for row in stale {
         ctx.checkpoint()?;
         match dest.delete(&row.remote_path).await {
             Ok(()) | Err(DestError::NotFound(_)) => {
-                store.remove_archive(&row.remote_path).map_err(RunAbort::Error)?;
+                store
+                    .remove_archive(&row.remote_path)
+                    .map_err(RunAbort::Error)?;
                 ctx.with_stats(|s| s.deleted += 1);
                 ctx.info(format!("已删除旧归档 {}", row.remote_path));
             }
@@ -477,7 +481,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.mkv"), b"a").unwrap();
         std::fs::write(dir.path().join("b.txt"), b"b").unwrap();
-        let res = scan_local(dir.path(), &build(&["*.mkv"]), &build(&[]), &AtomicBool::new(false)).unwrap();
+        let res = scan_local(
+            dir.path(),
+            &build(&["*.mkv"]),
+            &build(&[]),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(res.files.len(), 1);
         assert_eq!(res.files[0].rel, "a.mkv");
     }
@@ -491,6 +501,9 @@ mod tests {
 
     #[test]
     fn 远端路径拼接() {
-        assert_eq!(remote_path_of("/115open/backup", "a/b.mkv"), "/115open/backup/a/b.mkv");
+        assert_eq!(
+            remote_path_of("/115open/backup", "a/b.mkv"),
+            "/115open/backup/a/b.mkv"
+        );
     }
 }

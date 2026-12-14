@@ -17,8 +17,8 @@ use super::pipeline::{
     Pipeline, StageSpec, find_dump_program, find_mysql_client, program_available,
 };
 use super::{
-    RemoteDirCache, RunAbort, RunCtx, apply_retention, archive, cleanup_pending,
-    ensure_dir_cached, mirror, register_failure,
+    RemoteDirCache, RunAbort, RunCtx, apply_retention, archive, cleanup_pending, ensure_dir_cached,
+    mirror, register_failure,
 };
 use crate::destination::{DestError, Destination, UploadRequest, join_path};
 use crate::model::{ArchiveOptions, JobSecret, MirrorOptions, MysqlOptions};
@@ -118,7 +118,11 @@ async fn run_dump(
     ensure_dir_cached(ctx, dest, store, &mut dirs, remote_dir).await?;
 
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let ext = if recipient.is_some() { ".zst.age" } else { ".zst" };
+    let ext = if recipient.is_some() {
+        ".zst.age"
+    } else {
+        ".zst"
+    };
     let mut streak = 0u32;
 
     for db in &databases {
@@ -229,7 +233,9 @@ async fn run_dump(
 
     ctx.info(format!(
         "恢复方式：age -d -i <私钥> <归档> | zstd -d | {} -h {} -P {} -u {} -p <库名>",
-        find_mysql_client().await.unwrap_or_else(|_| "mariadb".to_string()),
+        find_mysql_client()
+            .await
+            .unwrap_or_else(|_| "mariadb".to_string()),
         opts.host,
         opts.port,
         opts.user
@@ -365,6 +371,7 @@ pub fn default_excludes() -> Vec<String> {
         "*.tmp",
         "*.part",
         "*.bmpart",
+        "*.qmpart",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -390,8 +397,8 @@ fn looks_like_datadir(path: &Path) -> bool {
         "aria_log_control",
         "#innodb_redo",
     ]
-        .iter()
-        .any(|name| path.join(name).exists())
+    .iter()
+    .any(|name| path.join(name).exists())
 }
 
 fn running_markers(path: &Path) -> Vec<String> {
@@ -425,7 +432,7 @@ fn normalize_recipient(raw: &Option<String>) -> Result<Option<String>, RunAbort>
     Ok(recipient)
 }
 
-fn valid_db_name(name: &str) -> bool {
+pub(crate) fn valid_db_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
@@ -500,7 +507,10 @@ mod tests {
         assert!(ex.contains(&"ibtmp1".to_string()));
         assert!(ex.contains(&"#innodb_temp".to_string()));
         assert!(ex.contains(&"*.pid".to_string()));
-        assert!(!ex.iter().any(|x| x.contains("ib_logfile")), "redo 日志不能排除");
+        assert!(
+            !ex.iter().any(|x| x.contains("ib_logfile")),
+            "redo 日志不能排除"
+        );
     }
 
     #[test]

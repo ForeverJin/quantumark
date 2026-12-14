@@ -13,7 +13,8 @@ use std::sync::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{
-    ArchiveRow, DestinationRow, FileRow, JobRow, PendingRow, Policy, RunRow, RunStats,
+    ArchiveRow, DestinationRow, FileRow, JobRow, PendingRow, Policy, RestoreRow, RestoreStats,
+    RunRow, RunStats,
 };
 
 pub struct Store {
@@ -35,7 +36,9 @@ impl Store {
         )
         .map_err(|e| format!("设置数据库参数失败: {e}"))?;
 
-        let store = Store { conn: Mutex::new(conn) };
+        let store = Store {
+            conn: Mutex::new(conn),
+        };
         store.migrate()?;
         Ok(store)
     }
@@ -129,6 +132,18 @@ impl Store {
                 path   TEXT NOT NULL,
                 PRIMARY KEY (job_id, path)
             );
+
+            -- 灾难恢复运行记录（只保存脱敏摘要，绝不落盘任何密码、令牌或私钥）
+            CREATE TABLE IF NOT EXISTS restores (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                status      TEXT NOT NULL,
+                summary     TEXT NOT NULL,
+                started_at  INTEGER NOT NULL,
+                finished_at INTEGER,
+                stats       TEXT,
+                error       TEXT,
+                log_path    TEXT
+            );
             "#,
         )
         .map_err(|e| format!("建表失败: {e}"))?;
@@ -146,9 +161,13 @@ impl Store {
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
         let conn = self.lock();
-        conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0))
-            .optional()
-            .map_err(|e| format!("读设置失败: {e}"))
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("读设置失败: {e}"))
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
@@ -266,7 +285,11 @@ impl Store {
         let conn = self.lock();
         // 有任务在用就不许删
         let used: i64 = conn
-            .query_row("SELECT COUNT(*) FROM jobs WHERE destination_id = ?1", params![id], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE destination_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
             .map_err(|e| format!("检查目的地引用失败: {e}"))?;
         if used > 0 {
             return Err(format!("还有 {used} 个任务在用这个目的地，先删任务"));
@@ -309,6 +332,19 @@ impl Store {
             .map_err(|e| format!("查询任务失败: {e}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("读取任务失败: {e}"))
+    }
+
+    pub fn job_by_name(&self, name: &str) -> Result<Option<JobRow>, String> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT id, name, enabled, kind, destination_id, remote_dir, cron, keep,
+                    options, secret, created_at, updated_at
+             FROM jobs WHERE name = ?1",
+            params![name],
+            Store::job_from_row,
+        )
+        .optional()
+        .map_err(|e| format!("读取任务失败: {e}"))
     }
 
     pub fn get_job(&self, id: i64) -> Result<Option<JobRow>, String> {
@@ -380,13 +416,34 @@ impl Store {
                 "UPDATE jobs SET name=?1, enabled=?2, destination_id=?3, remote_dir=?4, cron=?5,
                                  keep=?6, options=?7, secret=?8, updated_at=?9
                  WHERE id=?10",
-                params![name, enabled as i64, destination_id, remote_dir, cron, keep, options_json, s, now, id],
+                params![
+                    name,
+                    enabled as i64,
+                    destination_id,
+                    remote_dir,
+                    cron,
+                    keep,
+                    options_json,
+                    s,
+                    now,
+                    id
+                ],
             ),
             None => conn.execute(
                 "UPDATE jobs SET name=?1, enabled=?2, destination_id=?3, remote_dir=?4, cron=?5,
                                  keep=?6, options=?7, updated_at=?8
                  WHERE id=?9",
-                params![name, enabled as i64, destination_id, remote_dir, cron, keep, options_json, now, id],
+                params![
+                    name,
+                    enabled as i64,
+                    destination_id,
+                    remote_dir,
+                    cron,
+                    keep,
+                    options_json,
+                    now,
+                    id
+                ],
             ),
         }
         .map_err(|e| format!("更新任务失败: {e}"))?;
@@ -659,8 +716,11 @@ impl Store {
 
     pub fn remove_archive(&self, remote_path: &str) -> Result<(), String> {
         let conn = self.lock();
-        conn.execute("DELETE FROM archives WHERE remote_path = ?1", params![remote_path])
-            .map_err(|e| format!("删除归档记录失败: {e}"))?;
+        conn.execute(
+            "DELETE FROM archives WHERE remote_path = ?1",
+            params![remote_path],
+        )
+        .map_err(|e| format!("删除归档记录失败: {e}"))?;
         Ok(())
     }
 
@@ -742,6 +802,115 @@ impl Store {
             .map_err(|e| format!("清空远端目录失败: {e}"))?;
         Ok(())
     }
+
+    // ---------- 灾难恢复记录 ----------
+
+    pub fn create_restore(&self, summary_json: &str, log_path: &str) -> Result<i64, String> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO restores(status, summary, started_at, log_path)
+             VALUES('queued', ?1, ?2, ?3)",
+            params![summary_json, now(), log_path],
+        )
+        .map_err(|e| format!("创建恢复记录失败: {e}"))?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn mark_restore_running(&self, id: i64) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE restores SET status='running', started_at=?1 WHERE id=?2",
+            params![now(), id],
+        )
+        .map_err(|e| format!("更新恢复状态失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn update_restore_stats(&self, id: i64, stats: &RestoreStats) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE restores SET stats=?1 WHERE id=?2",
+            params![stats.to_json(), id],
+        )
+        .map_err(|e| format!("更新恢复进度失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn finish_restore(
+        &self,
+        id: i64,
+        status: &str,
+        stats: &RestoreStats,
+        error: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE restores SET status=?1, finished_at=?2, stats=?3, error=?4 WHERE id=?5",
+            params![status, now(), stats.to_json(), error, id],
+        )
+        .map_err(|e| format!("更新恢复记录失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn fail_stale_restores(&self) -> Result<usize, String> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE restores SET status='failed', finished_at=?1,
+                    error='程序重启时恢复任务被中断'
+             WHERE status IN ('queued', 'running')",
+            params![now()],
+        )
+        .map_err(|e| format!("清理中断恢复记录失败: {e}"))
+    }
+
+    pub fn restore_by_id(&self, id: i64) -> Result<Option<RestoreRow>, String> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT id, status, summary, started_at, finished_at, stats, error, log_path
+             FROM restores WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(RestoreRow {
+                    id: r.get(0)?,
+                    status: r.get(1)?,
+                    summary_json: r.get(2)?,
+                    started_at: r.get(3)?,
+                    finished_at: r.get(4)?,
+                    stats_json: r.get(5)?,
+                    error: r.get(6)?,
+                    log_path: r.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| format!("读取恢复记录失败: {e}"))
+    }
+
+    pub fn list_restores(&self, limit: i64) -> Result<Vec<RestoreRow>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, status, summary, started_at, finished_at, stats, error, log_path
+                 FROM restores ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| format!("查询恢复记录失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit], |r| {
+                Ok(RestoreRow {
+                    id: r.get(0)?,
+                    status: r.get(1)?,
+                    summary_json: r.get(2)?,
+                    started_at: r.get(3)?,
+                    finished_at: r.get(4)?,
+                    stats_json: r.get(5)?,
+                    error: r.get(6)?,
+                    log_path: r.get(7)?,
+                })
+            })
+            .map_err(|e| format!("查询恢复记录失败: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取恢复记录失败: {e}"))
+    }
 }
 
 pub fn now() -> i64 {
@@ -762,14 +931,29 @@ mod tests {
     fn 目的地增删改查() {
         let (_dir, store) = temp_store();
         let id = store
-            .insert_destination("nas-cd2", "clouddrive2", r#"{"address":"http://x:19798","root":"/115open"}"#, Some("sealed"))
+            .insert_destination(
+                "nas-cd2",
+                "clouddrive2",
+                r#"{"address":"http://x:19798","root":"/115open"}"#,
+                Some("sealed"),
+            )
             .unwrap();
         let row = store.get_destination(id).unwrap().unwrap();
         assert_eq!(row.name, "nas-cd2");
         assert_eq!(row.secret_sealed.as_deref(), Some("sealed"));
         // 不带 secret 的更新保留旧密文
-        store.update_destination(id, "nas-cd2", row.config_json.as_str(), None).unwrap();
-        assert_eq!(store.get_destination(id).unwrap().unwrap().secret_sealed.as_deref(), Some("sealed"));
+        store
+            .update_destination(id, "nas-cd2", row.config_json.as_str(), None)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_destination(id)
+                .unwrap()
+                .unwrap()
+                .secret_sealed
+                .as_deref(),
+            Some("sealed")
+        );
         store.delete_destination(id).unwrap();
         assert!(store.get_destination(id).unwrap().is_none());
     }
@@ -777,9 +961,21 @@ mod tests {
     #[test]
     fn 有任务引用时不许删目的地() {
         let (_dir, store) = temp_store();
-        let id = store.insert_destination("d", "clouddrive2", "{}", None).unwrap();
+        let id = store
+            .insert_destination("d", "clouddrive2", "{}", None)
+            .unwrap();
         store
-            .insert_job("j", true, "mirror", id, "/115open/a", None, None, "{}", None)
+            .insert_job(
+                "j",
+                true,
+                "mirror",
+                id,
+                "/115open/a",
+                None,
+                None,
+                "{}",
+                None,
+            )
             .unwrap();
         assert!(store.delete_destination(id).is_err());
     }
@@ -823,5 +1019,35 @@ mod tests {
         p.poll_ms = 4000;
         store.set_policy(&p).unwrap();
         assert_eq!(store.policy().poll_ms, 4000);
+    }
+
+    #[test]
+    fn 恢复记录读写与重启中断清理() {
+        let (_dir, store) = temp_store();
+        let id = store
+            .create_restore(
+                r#"{"address":"http://x:19798","root":"/115open"}"#,
+                "/tmp/r.log",
+            )
+            .unwrap();
+        let row = store.restore_by_id(id).unwrap().unwrap();
+        assert_eq!(row.status, "queued");
+        store.mark_restore_running(id).unwrap();
+        assert_eq!(store.restore_by_id(id).unwrap().unwrap().status, "running");
+
+        let stats = RestoreStats {
+            items_total: 2,
+            items_done: 1,
+            files_restored: 3,
+            bytes_restored: 1024,
+            ..Default::default()
+        };
+        store.update_restore_stats(id, &stats).unwrap();
+        assert_eq!(store.list_restores(10).unwrap().len(), 1);
+
+        assert_eq!(store.fail_stale_restores().unwrap(), 1);
+        let failed = store.restore_by_id(id).unwrap().unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.finished_at.is_some());
     }
 }

@@ -10,13 +10,29 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::cd2::Cd2Destination;
 use crate::config::Config;
-use crate::jobs::{RunAbort, RunCtx, archive, mirror, mysql};
-use crate::model::{ArchiveOptions, DestSecret, JobKind, JobSecret, MirrorOptions, MysqlOptions};
+use crate::jobs::restore::{RestoreCtx, RestorePlan};
+use crate::jobs::{RunAbort, RunCtx, archive, mirror, mysql, restore};
+use crate::manifest;
+use crate::model::{
+    ArchiveOptions, DestSecret, JobKind, JobSecret, MirrorOptions, MysqlOptions, RestoreStats,
+};
 use crate::secrets::Sealer;
 use crate::store::{Store, now};
 
 /// 风控冷却的存储键。
 const COOLDOWN_KEY: &str = "cooldown_until";
+
+enum WorkItem {
+    Backup {
+        job_id: i64,
+        trigger: String,
+    },
+    Restore {
+        restore_id: i64,
+        log_path: std::path::PathBuf,
+        plan: Box<RestorePlan>,
+    },
+}
 
 #[derive(Clone)]
 pub struct Runner {
@@ -27,16 +43,20 @@ struct Inner {
     store: Arc<Store>,
     sealer: Arc<Sealer>,
     config: Config,
-    tx: mpsc::Sender<(i64, String)>,
-    /// 正在跑或排队中的任务
+    tx: mpsc::Sender<WorkItem>,
+    /// 正在跑或排队中的备份任务
     active: Mutex<HashSet<i64>>,
-    /// 正在跑的任务 → 取消标志
+    /// 正在跑的备份任务 → 取消标志
     cancels: Mutex<HashMap<i64, Arc<AtomicBool>>>,
+    /// 正在跑或排队中的恢复任务
+    active_restores: Mutex<HashSet<i64>>,
+    /// 正在跑或排队中的恢复任务 → 取消标志
+    restore_cancels: Mutex<HashMap<i64, Arc<AtomicBool>>>,
 }
 
 impl Runner {
     pub fn start(store: Arc<Store>, sealer: Arc<Sealer>, config: Config) -> Runner {
-        let (tx, mut rx) = mpsc::channel::<(i64, String)>(64);
+        let (tx, mut rx) = mpsc::channel::<WorkItem>(64);
         let inner = Arc::new(Inner {
             store,
             sealer,
@@ -44,19 +64,36 @@ impl Runner {
             tx,
             active: Mutex::new(HashSet::new()),
             cancels: Mutex::new(HashMap::new()),
+            active_restores: Mutex::new(HashSet::new()),
+            restore_cancels: Mutex::new(HashMap::new()),
         });
         let runner = Runner {
             inner: inner.clone(),
         };
         tokio::spawn(async move {
-            while let Some((job_id, trigger)) = rx.recv().await {
+            while let Some(item) = rx.recv().await {
                 let worker = Runner {
                     inner: inner.clone(),
                 };
-                if let Err(e) = worker.run_job(job_id, &trigger).await {
-                    tracing::error!(job_id, "任务执行失败: {e}");
+                match item {
+                    WorkItem::Backup { job_id, trigger } => {
+                        if let Err(e) = worker.run_job(job_id, &trigger).await {
+                            tracing::error!(job_id, "任务执行失败: {e}");
+                        }
+                        inner.active.lock().await.remove(&job_id);
+                    }
+                    WorkItem::Restore {
+                        restore_id,
+                        log_path,
+                        plan,
+                    } => {
+                        if let Err(e) = worker.run_restore(restore_id, &log_path, *plan).await {
+                            tracing::error!(restore_id, "恢复任务执行失败: {e}");
+                        }
+                        inner.active_restores.lock().await.remove(&restore_id);
+                        inner.restore_cancels.lock().await.remove(&restore_id);
+                    }
                 }
-                inner.active.lock().await.remove(&job_id);
             }
         });
         runner
@@ -71,12 +108,68 @@ impl Runner {
             }
             active.insert(job_id);
         }
-        if let Err(e) = self.inner.tx.send((job_id, trigger.to_string())).await {
+        if let Err(e) = self
+            .inner
+            .tx
+            .send(WorkItem::Backup {
+                job_id,
+                trigger: trigger.to_string(),
+            })
+            .await
+        {
             self.inner.active.lock().await.remove(&job_id);
             return Err(format!("任务队列不可用: {e}"));
         }
         tracing::info!(job_id, trigger, "任务已排队");
         Ok(())
+    }
+
+    /// 将灾难恢复计划排入全局串行队列（与备份互斥）。
+    pub async fn enqueue_restore(&self, plan: RestorePlan) -> Result<i64, String> {
+        let log_dir = self.inner.config.log_dir();
+        std::fs::create_dir_all(&log_dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let mut suffix = [0u8; 3];
+        rand::fill(&mut suffix[..]);
+        let log_path = log_dir.join(format!("restore-{stamp}-{}.log", hex::encode(suffix)));
+
+        let summary_json = serde_json::to_string(&plan.summary())
+            .map_err(|e| format!("恢复摘要序列化失败: {e}"))?;
+        let restore_id = self
+            .inner
+            .store
+            .create_restore(&summary_json, &log_path.display().to_string())?;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.inner.active_restores.lock().await.insert(restore_id);
+        self.inner
+            .restore_cancels
+            .lock()
+            .await
+            .insert(restore_id, cancel);
+
+        if let Err(e) = self
+            .inner
+            .tx
+            .send(WorkItem::Restore {
+                restore_id,
+                log_path,
+                plan: Box::new(plan),
+            })
+            .await
+        {
+            self.inner.active_restores.lock().await.remove(&restore_id);
+            self.inner.restore_cancels.lock().await.remove(&restore_id);
+            let _ = self.inner.store.finish_restore(
+                restore_id,
+                "failed",
+                &RestoreStats::default(),
+                Some(&format!("恢复队列不可用: {e}")),
+            );
+            return Err(format!("恢复队列不可用: {e}"));
+        }
+        tracing::info!(restore_id, "灾难恢复任务已排队");
+        Ok(restore_id)
     }
 
     /// 请求停止正在跑的任务。
@@ -91,13 +184,35 @@ impl Runner {
         }
     }
 
+    /// 请求停止正在跑或排队中的恢复任务。
+    pub async fn stop_restore(&self, restore_id: i64) -> Result<(), String> {
+        let cancels = self.inner.restore_cancels.lock().await;
+        match cancels.get(&restore_id) {
+            Some(flag) => {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            None => Err("该恢复任务没有在运行或排队".to_string()),
+        }
+    }
+
     pub async fn is_active(&self, job_id: i64) -> bool {
         self.inner.active.lock().await.contains(&job_id)
     }
 
+    pub async fn is_restore_active(&self, restore_id: i64) -> bool {
+        self.inner
+            .active_restores
+            .lock()
+            .await
+            .contains(&restore_id)
+    }
+
     async fn run_job(&self, job_id: i64, trigger: &str) -> Result<(), String> {
         let store = self.inner.store.clone();
-        let job = store.get_job(job_id)?.ok_or_else(|| "任务不存在".to_string())?;
+        let job = store
+            .get_job(job_id)?
+            .ok_or_else(|| "任务不存在".to_string())?;
         let policy = store.policy();
 
         // 定时触发时遵守冷却；手动触发允许，但会先警告。
@@ -148,17 +263,17 @@ impl Runner {
         let destination: std::sync::Arc<dyn crate::destination::Destination> =
             match Cd2Destination::new(&dest_cfg.address, secret, &dest_cfg.root, &policy) {
                 Ok(d) => std::sync::Arc::new(d),
-            Err(e) => {
+                Err(e) => {
                     finish(
                         &store,
                         &ctx,
                         run_id,
                         Err(RunAbort::Error(format!("目的地不可用: {e}"))),
                     );
-                self.inner.cancels.lock().await.remove(&job_id);
-                return Ok(());
-            }
-        };
+                    self.inner.cancels.lock().await.remove(&job_id);
+                    return Ok(());
+                }
+            };
 
         let kind = match job.kind() {
             Ok(k) => k,
@@ -222,11 +337,152 @@ impl Runner {
                 "触发风控/限流：{msg}；已设置 {} 分钟冷却，期间定时任务不会启动",
                 policy.cooldown_minutes
             ));
+        } else if result.is_ok() {
+            // 备份成功后，若配置清单相对上次有变化则顺手同步一份到云端（失败仅告警）
+            let in_cooldown = get_cooldown(&store).is_some_and(|until| until > now());
+            if !in_cooldown {
+                match manifest::sync_to_destination(
+                    &store,
+                    destination.as_ref(),
+                    job.destination_id,
+                    false,
+                )
+                .await
+                {
+                    Ok((true, rec)) => {
+                        ctx.info(format!("已自动同步配置清单到云端 {}", rec.remote_path))
+                    }
+                    Ok((false, _)) => {}
+                    Err(e) => {
+                        ctx.warn(format!("自动同步配置清单到云端失败（不影响本次备份）：{e}"))
+                    }
+                }
+            }
         }
 
         finish(&store, &ctx, run_id, result);
         self.inner.cancels.lock().await.remove(&job_id);
         Ok(())
+    }
+
+    async fn run_restore(
+        &self,
+        restore_id: i64,
+        log_path: &std::path::Path,
+        plan: RestorePlan,
+    ) -> Result<(), String> {
+        let store = self.inner.store.clone();
+        let policy = store.policy();
+        let cancel = self
+            .inner
+            .restore_cancels
+            .lock()
+            .await
+            .get(&restore_id)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .map_err(|e| format!("创建恢复日志失败: {e}"))?;
+        let ctx = RestoreCtx::new(
+            restore_id,
+            policy.clone(),
+            cancel.clone(),
+            log_file,
+            Some(store.clone()),
+        );
+
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            finish_restore(&store, &ctx, restore_id, Err(RunAbort::Cancelled));
+            return Ok(());
+        }
+
+        store.mark_restore_running(restore_id)?;
+        ctx.info(format!(
+            "开始灾难恢复：CD2 {}，根路径 {}，共 {} 个数据项{}",
+            plan.address,
+            plan.root,
+            plan.items.len(),
+            if plan.import_config.is_some() {
+                "（含配置清单还原）"
+            } else {
+                ""
+            }
+        ));
+
+        let destination =
+            match Cd2Destination::new(&plan.address, plan.secret.clone(), &plan.root, &policy) {
+                Ok(d) => d,
+                Err(e) => {
+                    finish_restore(
+                        &store,
+                        &ctx,
+                        restore_id,
+                        Err(RunAbort::Error(format!("云盘连接配置无效: {e}"))),
+                    );
+                    return Ok(());
+                }
+            };
+
+        let result = restore::run_plan(&ctx, &destination, &store, &self.inner.sealer, &plan).await;
+
+        if let Err(RunAbort::RiskControl(msg)) = &result {
+            let until = now() + (policy.cooldown_minutes as i64) * 60;
+            set_cooldown(&store, until);
+            ctx.warn(format!(
+                "恢复期间触发风控/限流：{msg}；已设置 {} 分钟冷却，期间定时备份不会启动",
+                policy.cooldown_minutes
+            ));
+        }
+
+        finish_restore(&store, &ctx, restore_id, result);
+        Ok(())
+    }
+}
+
+fn finish_restore(store: &Store, ctx: &RestoreCtx, restore_id: i64, result: Result<(), RunAbort>) {
+    let stats = ctx.stats_snapshot();
+    let (status, error) = match &result {
+        Ok(()) => {
+            if stats.failed > 0 {
+                (
+                    "partial",
+                    Some(format!("{} 个文件或恢复项失败，其余已完成", stats.failed)),
+                )
+            } else {
+                ("success", None)
+            }
+        }
+        Err(abort) => {
+            let (status, message) = abort.status_message();
+            (status, Some(message))
+        }
+    };
+    ctx.info(format!(
+        "恢复统计：完成项 {}/{}，下载/还原 {} 个（{}），跳过 {}，导入配置任务 {}，回填索引 {}，失败 {}",
+        stats.items_done,
+        stats.items_total,
+        stats.files_restored,
+        crate::jobs::mirror::human(stats.bytes_restored),
+        stats.skipped,
+        stats.jobs_imported,
+        stats.files_indexed,
+        stats.failed
+    ));
+    ctx.info(match status {
+        "success" => "本次恢复结束：成功".to_string(),
+        "cancelled" => "本次恢复结束：已停止".to_string(),
+        other => format!(
+            "本次恢复结束：{}（{}）",
+            other,
+            error.clone().unwrap_or_default()
+        ),
+    });
+    if let Err(e) = store.finish_restore(restore_id, status, &stats, error.as_deref()) {
+        tracing::error!(restore_id, "写入恢复记录失败: {e}");
     }
 }
 

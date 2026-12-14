@@ -95,7 +95,24 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/destinations/{id}/selftest",
             post(api::selftest_destination),
         )
+        .route(
+            "/api/destinations/{id}/sync-manifest",
+            post(api::sync_destination_manifest),
+        )
         .route("/api/token/create", post(api::create_cd2_token))
+        // 灾难恢复
+        .route("/api/restore/inspect", post(api::restore_inspect))
+        .route(
+            "/api/restore/browse-remote",
+            post(api::restore_browse_remote),
+        )
+        .route("/api/restore/check-path", post(api::restore_check_path))
+        .route("/api/restore/test-mysql", post(api::restore_test_mysql))
+        .route("/api/restore/start", post(api::restore_start))
+        .route("/api/restore/runs", get(api::list_restores))
+        .route("/api/restore/runs/{id}", get(api::get_restore))
+        .route("/api/restore/runs/{id}/log", get(api::restore_log))
+        .route("/api/restore/runs/{id}/stop", post(api::stop_restore))
         // 任务
         .route("/api/jobs", get(api::list_jobs).post(api::create_job))
         .route(

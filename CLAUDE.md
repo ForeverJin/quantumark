@@ -18,7 +18,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 cargo build --release --locked
-cargo test --locked                                   # 单元测试，不联网（当前 62 个）
+cargo test --locked                                   # 单元测试，不联网（当前 83 个）
 cargo test --locked mirror                            # 按名字过滤，只跑镜像相关
 cargo test --locked 删除标记                           # 测试名是中文，直接按子串过滤
 cargo fmt --check                                     # 格式检查（见下方说明）
@@ -84,12 +84,19 @@ web (axum)  ──enqueue──>  Runner（单工作协程，全局串行）
 1. **`files` 表是「云端有什么」的唯一事实来源**。除「索引为空时的一次性认领」
    （`mirror::adopt`，按大小认领、最多列 5000 个远端目录）外不要新增读远端目录的逻辑——
    115 侧列目录计配额，超额返回 `770004`。已知目录用 `remote_dirs` 表持久化缓存。
+   备份任务之外唯一读远端目录的地方是用户主动发起的灾难恢复（`jobs/restore.rs`）：它按需
+   现读云端目录，目录镜像恢复到某个任务的源目录后会按大小回填该任务的 `files` 索引
+   （行里的 mtime 取落盘后的真实值：云端只记上传时间且是秒级，不是本地文件原来的修改时间）。
 2. **删除只作用于索引里记录过、且位于本任务远端目录下的路径**；源目录为空时不得执行同步
    删除；`.qm-delete` 标记里的路径必须是相对路径且不能越界（`is_safe_rel`）。
 3. **上传是「临时名 `.bmpart` → 等 CD2 传到 115 → 核对大小 → 改名」**，不要改成直接写正式
    名：旧版本在新版本校验通过前必须一直存在。上传失败要清理临时文件（风控命中时除外），
    中断残留记在 `pending_uploads`，下轮开跑前清掉。批量改名有个坑：一批里只要有一项失败，
    RPC 整体报错，但**已处理的项已经生效**——失败后必须回查正式名，不能盲目重试。
+   还有一个坑（实机踩过）：往已存在的正式名上改名会被 115 拒绝，而刚上传完的文件要过几秒
+   才出现在 115 的目录列表里，在此之前 CD2 按路径找它会失败。所以回退路径里「删旧版本 →
+   改名」之前必须先等列表赶上并强制刷新目录（`settle_dirs`），否则旧版本删了、新版本还卡在
+   临时名上。明知云端已有同名文件时把 `expect_existing` 置真，直接走「先删旧再改名」的常规路径。
 4. **不做内容校验**：只比大小 + mtime。删本地前会再 stat 一次（`local_still_matches`），
    因为投递目录（SMB 中转）里客户端可能在运行途中换上新版本。
 5. 令牌/密码只加密存库（`destinations.secret` / `jobs.secret`），不进日志、不在接口回显，
@@ -107,7 +114,8 @@ web (axum)  ──enqueue──>  Runner（单工作协程，全局串行）
 | `src/destination.rs` | `Destination` trait、`DestError` 分类、路径工具；新目的地实现这个 trait 并在 `runner.rs` 按 `kind` 构造 |
 | `src/cd2/client.rs` | 鉴权（Token 直用 / 账号密码换 JWT 并自动重取）、`Gate` 限速、错误分类、流式写入 |
 | `src/cd2/destination.rs` | 上传流程编排、等待 CD2 传完（读 CD2 本地任务列表，不走 115）、`probe` / 自检读回 |
-| `src/jobs/` | `mod.rs` 公共设施（扫描、`RunCtx`、目录缓存、保留份数）+ 各任务实现 + `fake.rs` |
+| `src/manifest.rs` | 云端脱敏配置清单（`<root>/_quantumark/manifest.json`）增量同步、读取与安全导入（新任务默认停用；换机迁移时可改写新导入任务的源目录 / 数据库地址） |
+| `src/jobs/` | `mod.rs` 公共设施（扫描、`RunCtx`、目录缓存、保留份数）+ 各任务与灾难恢复引擎（`restore.rs`、`SinkPipeline`）+ `fake.rs` |
 | `src/web/` | axum 路由、Cookie 会话 + CSRF 头校验、JSON 接口、内嵌界面（`ui/`） |
 | `proto/clouddrive.proto` | CD2 官方 proto，升级时整份替换并用 `--cd2-check` + 自检确认兼容 |
 

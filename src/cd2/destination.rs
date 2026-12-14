@@ -7,10 +7,15 @@
 //   这样既不依赖 CD2 对同名文件的处理策略，也不会出现「新版没传完、旧版已删除」。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use http_body_util::{BodyExt, Empty};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use super::client::{Cd2Client, Cd2Error, UploadState, is_risk_control, to_remote_entry};
 use crate::destination::{
@@ -22,9 +27,16 @@ use crate::pb;
 
 /// 阿里/Debian 上的进度判定的下限速度：按 128 KiB/s 估算等待上传完成的总时长。
 const MIN_SPEED_BYTES_PER_SEC: u64 = 128 * 1024;
+/// 流式下载时单个数据块等待上限，防止对端僵死无限挂起。
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+/// 批量改名失败后、逐个覆盖同名文件之前，留给 115 的目录列表赶上刚才上传的时间。
+const TEMP_SETTLE_WAIT: Duration = Duration::from_secs(3);
+
+type HttpClient = Client<HttpConnector, Empty<bytes::Bytes>>;
 
 pub struct Cd2Destination {
     client: Cd2Client,
+    http: HttpClient,
     root: String,
     policy: Policy,
     /// API Token 原文（用于查令牌权限），Password 模式为 None
@@ -49,8 +61,10 @@ impl Cd2Destination {
             DestSecret::Password { .. } => None,
         };
         let client = Cd2Client::new(address, secret, policy).map_err(|e| e.into_dest())?;
+        let http = Client::builder(TokioExecutor::new()).build_http::<Empty<bytes::Bytes>>();
         Ok(Cd2Destination {
             client,
+            http,
             root,
             policy: policy.clone(),
             token,
@@ -369,30 +383,76 @@ impl Cd2Destination {
             }
         }
 
-        // 3. 逐项回查：正式名已存在且大小对得上就算成功，否则再单独改名一次
+        // 3. 逐项回查：正式名已存在且大小对得上就算成功（批量改名已经处理过的部分；或者
+        //    云端早就有同大小的文件、改名被拒——按大小认领）。其余的记下来，等目录稳定后再单独改名。
+        let mut pending: Vec<usize> = Vec::new();
         for (i, s) in staged.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 results[i] = Err(DestError::Other("已取消".to_string()));
                 continue;
             }
-            // 先看正式名是不是已经就位（批量改名处理过的部分）
             let already = self.client.find(&s.dst_path).await;
+            tracing::debug!(
+                dst = %s.dst_path,
+                temp = %s.temp_path,
+                local = s.size,
+                remote = already.as_ref().ok().and_then(|e| e.as_ref().map(|e| e.size)),
+                "批量改名失败后回查正式名"
+            );
             match already {
                 Ok(Some(entry)) if entry.size.max(0) as u64 == s.size => {
+                    // 认领之后临时文件就是多余的，不能留在云端
+                    let _ = self.client.delete(&s.temp_path).await;
                     results[i] = Ok(UploadOutcome {
                         size: s.size as i64,
                     });
-                    continue;
                 }
-                Err(e) => {
-                    results[i] = Err(e.into_dest());
-                    continue;
-                }
-                _ => {}
+                Err(e) => results[i] = Err(e.into_dest()),
+                _ => pending.push(i),
             }
-            results[i] = self.publish_one(&s.temp_path, &s.dst_path, s.size).await;
+        }
+        if !pending.is_empty() {
+            self.settle_dirs(staged, &pending).await?;
+            for i in pending {
+                if cancel.load(Ordering::Relaxed) {
+                    results[i] = Err(DestError::Other("已取消".to_string()));
+                    continue;
+                }
+                results[i] = self
+                    .publish_one(&staged[i].temp_path, &staged[i].dst_path, staged[i].size)
+                    .await;
+            }
         }
         Ok(results)
+    }
+
+    /// 批量改名没成、要逐个覆盖之前：先等 115 的目录列表赶上刚才的上传，再强制刷新这些文件
+    /// 所在的目录。
+    ///
+    /// 刚上传的文件要过几秒才会出现在 115 的目录列表里，在那之前 CD2 按路径找它可能失败
+    /// （文件本身一直在云端）。删旧文件、改名都靠这个查找，不先等出来就会出现
+    /// 「旧版本删了、新版本还卡在临时名上」。
+    async fn settle_dirs(
+        &self,
+        staged: &[StagedUpload],
+        pending: &[usize],
+    ) -> Result<(), DestError> {
+        tokio::time::sleep(TEMP_SETTLE_WAIT).await;
+        let mut dirs: Vec<String> = pending
+            .iter()
+            .map(|&i| split_path(&staged[i].dst_path).0)
+            .collect();
+        dirs.sort();
+        dirs.dedup();
+        for dir in &dirs {
+            // 强制刷新要读一次云端目录（计配额），只在这个少见的回退路径里做
+            match self.client.list_sub_files(dir, true).await {
+                Ok(_) => {}
+                Err(e @ Cd2Error::RiskControl(_)) => return Err(e.into_dest()),
+                Err(e) => tracing::debug!(error = %e, %dir, "刷新目录失败"),
+            }
+        }
+        Ok(())
     }
 
     /// 单个发布：把临时文件改成正式名；目标已存在时按大小决定认领还是覆盖。
@@ -408,18 +468,40 @@ impl Cd2Destination {
             Err(e) => {
                 // 目标已存在（expect_existing 判断有误，或并发）：
                 // 大小一致就认领，否则删掉再改名一次。
-                if let Some(entry) = self
+                let found = self
                     .client
                     .find(&join_path(&dir, &name))
                     .await
-                    .map_err(|e| e.into_dest())?
-                {
+                    .map_err(|e| e.into_dest())?;
+                tracing::debug!(
+                    error = %e,
+                    temp = %temp_path,
+                    local = size,
+                    remote = found.as_ref().map(|f| f.size),
+                    "单个改名失败，回查正式名"
+                );
+                if let Some(entry) = found {
                     if entry.size.max(0) as u64 == size {
-                        self.client
-                            .delete(temp_path)
-                            .await
-                            .map_err(|e| e.into_dest())?;
+                        // 认领之后临时文件就是多余的；CD2 一时找不到它也不影响正式名
+                        match self.client.delete(temp_path).await {
+                            Ok(()) | Err(Cd2Error::NotFound(_)) => {}
+                            Err(e) => return Err(e.into_dest()),
+                        }
                         return Ok(UploadOutcome { size: size as i64 });
+                    }
+                    // 要删掉正式名再改名，前提是目录刷新之后临时文件确实还在：
+                    // 不在还删的话，改名会再失败一次，旧版本没了、新版本卡在临时名上，两头落空。
+                    if self
+                        .client
+                        .find(temp_path)
+                        .await
+                        .map_err(|e| e.into_dest())?
+                        .is_none()
+                    {
+                        return Err(DestError::Transient(format!(
+                            "云端已有同名但大小不同的文件，而刚上传的临时文件还没出现在目录列表里；\
+                             已保留旧文件不做覆盖，下一轮会重试"
+                        )));
                     }
                     self.client
                         .delete(&join_path(&dir, &name))
@@ -463,6 +545,7 @@ impl Destination for Cd2Destination {
                     if let Some(p) = &info.permissions {
                         permissions = Some(PermissionSummary {
                             list: p.allow_list,
+                            read: p.allow_read,
                             create_folder: p.allow_create_folder,
                             create_file: p.allow_create_file,
                             write: p.allow_write,
@@ -648,49 +731,184 @@ impl Destination for Cd2Destination {
             .download_url_path(path)
             .await
             .map_err(|e| e.into_dest())?;
-        if info.direct_url.is_some() {
-            // 要求 get_direct_url=false 后理论上不会出现；出现就说明 CD2 版本行为不同，
-            // 这里仍用 CD2 自己的 /static 路径，避免直接去 115。
-        }
         let url = super::client::assemble_download_url(self.client.address(), &info);
-        http_get_limited(&url, max_bytes).await
+        http_get_limited(&self.http, &url, max_bytes).await
+    }
+
+    async fn download(
+        &self,
+        path: &str,
+        mut writer: Box<dyn AsyncWrite + Send + Unpin>,
+        progress: Arc<AtomicU64>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<u64, DestError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DestError::Other("下载已取消".to_string()));
+        }
+        let info = self
+            .client
+            .download_url_path(path)
+            .await
+            .map_err(|e| e.into_dest())?;
+        let url = super::client::assemble_download_url(self.client.address(), &info);
+        http_stream_to_writer(&self.http, &url, &mut *writer, &progress, &cancel).await
     }
 }
 
-/// 通过 CD2 的 /static 端点读回内容（不碰 115 直链）。
-async fn http_get_limited(url: &str, max_bytes: usize) -> Result<Vec<u8>, DestError> {
-    use http_body_util::{BodyExt, Empty};
-    use hyper_util::client::legacy::Client;
-    use hyper_util::rt::TokioExecutor;
+/// 将非 2xx 的 HTTP 响应归类到统一的 DestError（识别风控、缺读权限和不存在）。
+async fn classify_http_error(
+    status: hyper::StatusCode,
+    mut body: hyper::body::Incoming,
+) -> DestError {
+    let mut snippet = Vec::new();
+    while snippet.len() < 2048 {
+        match tokio::time::timeout(Duration::from_secs(5), body.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    let take = (2048 - snippet.len()).min(data.len());
+                    snippet.extend_from_slice(&data[..take]);
+                }
+            }
+            _ => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&snippet).trim().to_string();
+    let combined = if text.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("HTTP {status}: {}", text.replace('\n', " "))
+    };
+    if status.as_u16() == 405 || status.as_u16() == 429 || is_risk_control(&combined) {
+        return DestError::RiskControl(format!("CD2 下载命中风控/限流 ({combined})"));
+    }
+    if status.as_u16() == 404 {
+        return DestError::NotFound(format!("云端文件不存在 ({combined})"));
+    }
+    if status.as_u16() == 401 || status.as_u16() == 403 {
+        return DestError::Permission(format!(
+            "CD2 拒绝读取该文件，请确认令牌已勾选「读取/下载」权限 ({combined})"
+        ));
+    }
+    DestError::Transient(format!("CD2 下载失败: {combined}"))
+}
 
+/// 通过 CD2 的 /static 端点读回小文件内容（不碰 115 直链）。
+async fn http_get_limited(
+    client: &HttpClient,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, DestError> {
     let uri: hyper::Uri = url
         .parse()
         .map_err(|e| DestError::Other(format!("下载地址不合法: {e}")))?;
-    let client = Client::builder(TokioExecutor::new()).build_http::<Empty<bytes::Bytes>>();
-    let resp = client
-        .get(uri)
+    let resp = tokio::time::timeout(Duration::from_secs(60), client.get(uri))
         .await
+        .map_err(|_| DestError::Transient("连接 CD2 下载地址超时".to_string()))?
         .map_err(|e| DestError::Transient(format!("连接 CD2 下载地址失败: {e}")))?;
     if !resp.status().is_success() {
-        return Err(DestError::Transient(format!(
-            "CD2 下载失败: HTTP {}",
-            resp.status()
-        )));
+        return Err(classify_http_error(resp.status(), resp.into_body()).await);
     }
     let mut body = resp.into_body();
     let mut out: Vec<u8> = Vec::new();
-    while let Some(frame) = body.frame().await {
+    while let Some(frame) = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, body.frame())
+        .await
+        .map_err(|_| DestError::Transient("读取下载内容超时".to_string()))?
+    {
         let frame = frame.map_err(|e| DestError::Transient(format!("读取下载内容失败: {e}")))?;
         if let Some(data) = frame.data_ref() {
             if out.len() + data.len() > max_bytes {
                 return Err(DestError::Other(format!(
-                    "文件超过读取上限（{max_bytes} 字节），自检只读小文件"
+                    "文件超过读取上限（{max_bytes} 字节）"
                 )));
             }
             out.extend_from_slice(data);
         }
     }
     Ok(out)
+}
+
+/// 通过 CD2 的 /static 端点流式下载到任意 AsyncWrite（不碰 115 直链）。
+async fn http_stream_to_writer(
+    client: &HttpClient,
+    url: &str,
+    writer: &mut (dyn AsyncWrite + Send + Unpin),
+    progress: &AtomicU64,
+    cancel: &AtomicBool,
+) -> Result<u64, DestError> {
+    let uri: hyper::Uri = url
+        .parse()
+        .map_err(|e| DestError::Other(format!("下载地址不合法: {e}")))?;
+
+    let req_fut = client.get(uri);
+    tokio::pin!(req_fut);
+    let head_deadline = Instant::now() + Duration::from_secs(60);
+    let resp = loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DestError::Other("下载已取消".to_string()));
+        }
+        if Instant::now() > head_deadline {
+            return Err(DestError::Transient("连接 CD2 下载地址超时".to_string()));
+        }
+        tokio::select! {
+            r = &mut req_fut => break r.map_err(|e| DestError::Transient(format!("连接 CD2 下载地址失败: {e}")))?,
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+    };
+
+    if !resp.status().is_success() {
+        return Err(classify_http_error(resp.status(), resp.into_body()).await);
+    }
+
+    let mut body = resp.into_body();
+    let mut total: u64 = 0;
+    loop {
+        let frame_fut = body.frame();
+        tokio::pin!(frame_fut);
+        let chunk_deadline = Instant::now() + DOWNLOAD_IDLE_TIMEOUT;
+        let next = loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(DestError::Other("下载已取消".to_string()));
+            }
+            if Instant::now() > chunk_deadline {
+                return Err(DestError::Transient(format!(
+                    "下载读取超时（已下载 {total} 字节）"
+                )));
+            }
+            tokio::select! {
+                f = &mut frame_fut => break f,
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        };
+        match next {
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    if !data.is_empty() {
+                        writer
+                            .write_all(data)
+                            .await
+                            .map_err(|e| DestError::Other(format!("写入恢复数据失败: {e}")))?;
+                        total += data.len() as u64;
+                        progress.store(total, Ordering::Relaxed);
+                    }
+                }
+            }
+            Some(Err(e)) => {
+                return Err(DestError::Transient(format!(
+                    "读取下载流失败（已下载 {total} 字节）: {e}"
+                )));
+            }
+            None => break,
+        }
+    }
+    writer
+        .flush()
+        .await
+        .map_err(|e| DestError::Other(format!("刷盘/刷新恢复流失败: {e}")))?;
+    writer
+        .shutdown()
+        .await
+        .map_err(|e| DestError::Other(format!("关闭恢复输出流失败: {e}")))?;
+    Ok(total)
 }
 
 #[cfg(test)]

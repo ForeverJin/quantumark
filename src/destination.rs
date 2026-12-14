@@ -5,11 +5,11 @@
 // 由 CD2 去访问 115。程序里不存在直连 115 的代码路径。
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use async_trait::async_trait;
 use serde::Serialize;
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 /// 目的地操作错误。运行器靠这些分类决定「跳过这个文件」还是「整轮停下」。
 #[derive(Debug, Clone)]
@@ -76,6 +76,7 @@ pub struct RemoteEntry {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PermissionSummary {
     pub list: bool,
+    pub read: bool,
     pub create_folder: bool,
     pub create_file: bool,
     pub write: bool,
@@ -85,7 +86,7 @@ pub struct PermissionSummary {
 }
 
 impl PermissionSummary {
-    /// 缺少哪些必需权限（给用户看的提示）。
+    /// 备份缺少哪些必需权限（给用户看的提示）。
     pub fn missing(&self) -> Vec<&'static str> {
         let mut v = Vec::new();
         if !self.list {
@@ -105,6 +106,18 @@ impl PermissionSummary {
         }
         if !self.transfer_tasks {
             v.push("查看传输任务");
+        }
+        v
+    }
+
+    /// 灾难恢复缺少哪些必需权限。
+    pub fn missing_for_restore(&self) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if !self.list {
+            v.push("列目录");
+        }
+        if !self.read {
+            v.push("读取/下载");
         }
         v
     }
@@ -239,8 +252,18 @@ pub trait Destination: Send + Sync {
     /// 删除路径（目录或文件）。
     async fn delete(&self, path: &str) -> Result<(), DestError>;
 
-    /// 读回一个小文件（自检用；超过 max_bytes 报错）。
+    /// 读回一个小文件（自检/读清单用；超过 max_bytes 报错）。
     async fn read_small(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, DestError>;
+
+    /// 流式下载任意大小文件到 `writer`，持续更新已写入字节数 `progress`，支持即时取消。
+    /// 返回写入的总字节数。
+    async fn download(
+        &self,
+        path: &str,
+        writer: Box<dyn AsyncWrite + Send + Unpin>,
+        progress: Arc<AtomicU64>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<u64, DestError>;
 }
 
 /// 拼接 CD2 路径。parent 的末尾斜杠会被吃掉。

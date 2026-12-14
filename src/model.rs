@@ -130,6 +130,7 @@ pub fn default_excludes() -> Vec<String> {
         "*.tmp",
         "*.part",
         "*.bmpart",
+        "*.qmpart",
         "qm_push.py",
         "qm_push.ps1",
         "qm_push.command",
@@ -282,6 +283,47 @@ pub struct RunRow {
     pub log_path: Option<String>,
 }
 
+/// 灾难恢复运行统计。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RestoreStats {
+    /// 计划恢复的总项数（含配置还原、各任务/库项）
+    pub items_total: u64,
+    /// 已完成的项数
+    pub items_done: u64,
+    /// 实际下载/还原的文件数（镜像按文件计、归档按包计、MySQL 按库计）
+    pub files_restored: u64,
+    /// 下载/处理的总字节数
+    pub bytes_restored: u64,
+    /// 跳过的已有同大小文件数
+    pub skipped: u64,
+    /// 失败数（文件或单项）
+    pub failed: u64,
+    /// 还原的配置任务数
+    pub jobs_imported: u64,
+    /// 回填到备份任务索引的文件数（之后首次备份不必再做云端认领）
+    #[serde(default)]
+    pub files_indexed: u64,
+}
+
+impl RestoreStats {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+/// 恢复记录行（只存脱敏摘要，绝不含任何令牌/密码/私钥）。
+#[derive(Clone, Debug)]
+pub struct RestoreRow {
+    pub id: i64,
+    pub status: String,
+    pub summary_json: String,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+    pub stats_json: Option<String>,
+    pub error: Option<String>,
+    pub log_path: Option<String>,
+}
+
 /// 文件索引行。
 #[derive(Clone, Debug)]
 pub struct FileRow {
@@ -419,7 +461,8 @@ impl Default for Policy {
 impl Policy {
     /// 从设置里读，损坏时回落到默认值。
     pub fn from_json_or_default(raw: Option<&str>) -> Policy {
-        raw.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
+        raw.and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default()
     }
 
     /// 单个文件写流的超时。

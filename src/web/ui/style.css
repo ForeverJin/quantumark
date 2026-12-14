@@ -962,6 +962,97 @@ label {
   .kv div:nth-child(even) { margin-bottom: 7px; }
 }
 
+/* ---------- 灾难恢复 ---------- */
+
+.seg-tabs {
+  display: inline-flex;
+  border: 1px solid var(--border-strong);
+  margin-bottom: var(--sp-4);
+}
+.seg-tabs button {
+  border: 0;
+  border-right: 1px solid var(--border-strong);
+  min-height: 32px;
+  padding: 5px 12px;
+  background: var(--bg);
+  color: var(--text-secondary);
+}
+.seg-tabs button:last-child { border-right: 0; }
+.seg-tabs button.active {
+  background: var(--text);
+  color: var(--bg);
+}
+
+.restore-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  margin-top: var(--sp-3);
+}
+.restore-item {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  padding: var(--sp-3) var(--sp-4);
+}
+.restore-item.selected {
+  border-color: var(--border-strong);
+  background: var(--panel);
+}
+.restore-item__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+.restore-item__title {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  font-weight: 500;
+  color: var(--text);
+}
+.restore-item__title input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+}
+.restore-item__body {
+  margin-top: var(--sp-3);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--border);
+}
+.path-row {
+  display: flex;
+  gap: var(--sp-2);
+  align-items: center;
+  flex-wrap: wrap;
+}
+.path-row input { flex: 1 1 240px; }
+.remote-browser {
+  margin-top: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px dashed var(--border-strong);
+  background: var(--panel-soft);
+}
+.remote-entry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.remote-entry:last-child { border-bottom: 0; }
+.empty-actions {
+  margin-top: var(--sp-4);
+  display: flex;
+  gap: var(--sp-2);
+  justify-content: center;
+  flex-wrap: wrap;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   *, *::before, *::after {

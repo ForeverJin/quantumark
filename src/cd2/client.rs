@@ -84,9 +84,7 @@ impl Cd2Error {
             // tonic 的 GrpcTimeout 到期时返回 Code::Cancelled("Timeout expired")。
             // 按临时错误处理：它是可重试的网络/时限问题，不是内容错误。
             // 只认这个固定文案：其它原因的 Cancelled（如调用方主动取消）不应被当成可重试。
-            Code::Cancelled if detail.starts_with("Timeout expired") => {
-                Cd2Error::Transient(detail)
-            }
+            Code::Cancelled if detail.starts_with("Timeout expired") => Cd2Error::Transient(detail),
             Code::Internal | Code::Unknown => {
                 if detail.contains("connection")
                     || detail.contains("transport")
@@ -138,6 +136,8 @@ fn permission_hint(detail: &str) -> Option<String> {
         "建文件"
     } else if d.contains("write permission") {
         "写入"
+    } else if d.contains("read permission") || d.contains("download permission") {
+        "读取/下载"
     } else if d.contains("list permission") {
         "列目录"
     } else if d.contains("token management") {
@@ -500,7 +500,8 @@ impl Cd2Client {
                         }
                         Cd2Error::Transient(_) if attempt < self.retries => {
                             attempt += 1;
-                            tokio::time::sleep(Duration::from_millis(800 * u64::from(attempt))).await;
+                            tokio::time::sleep(Duration::from_millis(800 * u64::from(attempt)))
+                                .await;
                         }
                         other => return Err(other),
                     }
@@ -831,7 +832,11 @@ impl Cd2Client {
 
     /// 判断路径是否存在且为目录。
     pub async fn dir_exists(&self, path: &str) -> Result<bool, Cd2Error> {
-        Ok(self.find(path).await?.map(|f| f.is_directory).unwrap_or(false))
+        Ok(self
+            .find(path)
+            .await?
+            .map(|f| f.is_directory)
+            .unwrap_or(false))
     }
 
     /// 递归确保目录存在。
@@ -958,7 +963,11 @@ pub fn to_remote_entry(f: &pb::CloudDriveFile) -> crate::destination::RemoteEntr
 /// 拼出 CD2 自己的下载地址（get_direct_url=false 时返回 /static/... 形式）。
 pub fn assemble_download_url(base: &str, info: &pb::DownloadUrlPathInfo) -> String {
     let base = base.trim().trim_end_matches('/');
-    let scheme = if base.starts_with("https://") { "https" } else { "http" };
+    let scheme = if base.starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
     let host = base
         .trim_start_matches("https://")
         .trim_start_matches("http://");
@@ -980,7 +989,10 @@ mod tests {
 
     #[test]
     fn 地址补全协议() {
-        assert_eq!(normalize_address("192.168.8.114:19798"), "http://192.168.8.114:19798");
+        assert_eq!(
+            normalize_address("192.168.8.114:19798"),
+            "http://192.168.8.114:19798"
+        );
         assert_eq!(normalize_address("https://x:19798"), "https://x:19798");
         assert_eq!(normalize_address("  http://x:1  "), "http://x:1");
     }

@@ -16,9 +16,15 @@ use super::{AppState, cookie_value};
 use crate::cd2::Cd2Destination;
 use crate::destination::Destination;
 use crate::jobs::mirror;
+use crate::jobs::restore::{
+    self, ImportConfigPlan, RestoreItem, RestorePlan, check_dir_writable, detect_local_shortcuts,
+    is_archive_filename, is_sql_dump_filename, scan_archive_versions, scan_mysql_dump_versions,
+    suggest_target_dir, test_mysql_connection,
+};
+use crate::manifest::{self, Manifest};
 use crate::model::{
     ArchiveOptions, DestConfig, DestSecret, DestinationRow, JobKind, JobSecret, MirrorOptions,
-    MysqlOptions, Policy, RunRow,
+    MysqlOptions, Policy, RestoreRow, RunRow,
 };
 use crate::runner::get_cooldown;
 use crate::store::now;
@@ -104,7 +110,12 @@ pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> J
 
 pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<Value> {
     let csrf = match cookie_value(&headers, "qm_session") {
-        Some(token) => state.store.get_session(&token).ok().flatten().map(|(csrf, _)| csrf),
+        Some(token) => state
+            .store
+            .get_session(&token)
+            .ok()
+            .flatten()
+            .map(|(csrf, _)| csrf),
         None => None,
     };
     Json(json!({
@@ -159,7 +170,10 @@ pub async fn change_password(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PasswordReq>,
 ) -> ApiResult<Json<Value>> {
-    let stored = state.store.get_setting("admin_password_hash")?.unwrap_or_default();
+    let stored = state
+        .store
+        .get_setting("admin_password_hash")?
+        .unwrap_or_default();
     if !verify_password(&req.old, &stored) {
         tokio::time::sleep(Duration::from_millis(500)).await;
         return Err(ApiError("原密码不正确".into()));
@@ -183,9 +197,9 @@ pub async fn overview(State(state): State<Arc<AppState>>) -> ApiResult<Json<Valu
         let last = state.store.list_runs(Some(job.id), 1)?.into_iter().next();
         let next = if job.enabled {
             job.cron
-            .as_deref()
-            .and_then(|c| crate::scheduler::parse(c).ok())
-            .and_then(|s| s.after(&chrono::Local::now()).next())
+                .as_deref()
+                .and_then(|c| crate::scheduler::parse(c).ok())
+                .and_then(|s| s.after(&chrono::Local::now()).next())
                 .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
         } else {
             None
@@ -243,7 +257,11 @@ fn run_view(r: &RunRow, job_name: Option<&str>) -> Value {
 
 // ---------- 目的地 ----------
 
-fn dest_view(row: &DestinationRow, sealer: &crate::secrets::Sealer) -> Value {
+fn dest_view(
+    row: &DestinationRow,
+    sealer: &crate::secrets::Sealer,
+    store: &crate::store::Store,
+) -> Value {
     let cfg = row.config().ok();
     let masked = row
         .secret_sealed
@@ -252,6 +270,7 @@ fn dest_view(row: &DestinationRow, sealer: &crate::secrets::Sealer) -> Value {
         .and_then(|p| serde_json::from_str::<DestSecret>(&p).ok())
         .map(|s| s.masked())
         .unwrap_or_else(|| "未配置".to_string());
+    let sync = manifest::get_sync_record(store, row.id);
     json!({
         "id": row.id,
         "name": row.name,
@@ -260,13 +279,19 @@ fn dest_view(row: &DestinationRow, sealer: &crate::secrets::Sealer) -> Value {
         "root": cfg.as_ref().map(|c| c.root.clone()).unwrap_or_default(),
         "secret_masked": masked,
         "has_secret": row.secret_sealed.is_some(),
+        "manifest_synced_at": sync.as_ref().map(|s| s.synced_at),
+        "manifest_synced_at_text": sync.as_ref().map(|s| fmt_ts(s.synced_at)),
+        "manifest_remote_path": sync.as_ref().map(|s| s.remote_path.clone()),
     })
 }
 
 pub async fn list_destinations(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
     let rows = state.store.list_destinations()?;
     Ok(Json(json!({
-        "items": rows.iter().map(|r| dest_view(r, &state.sealer)).collect::<Vec<_>>()
+        "items": rows
+            .iter()
+            .map(|r| dest_view(r, &state.sealer, &state.store))
+            .collect::<Vec<_>>()
     })))
 }
 
@@ -407,10 +432,14 @@ pub async fn probe_unsaved_destination(
             .ok_or_else(|| ApiError("目的地不存在".into()))?;
         let cfg = row.config().map_err(ApiError)?;
         let secret = decrypt_secret(&state.sealer, &row)?;
-        let address = if input.address.trim().is_empty() { cfg.address } else {
+        let address = if input.address.trim().is_empty() {
+            cfg.address
+        } else {
             crate::cd2::client::normalize_address(&input.address)
         };
-        let root = if input.root.trim().is_empty() { cfg.root } else {
+        let root = if input.root.trim().is_empty() {
+            cfg.root
+        } else {
             input.root.trim().trim_end_matches('/').to_string()
         };
         (address, root, secret)
@@ -450,12 +479,12 @@ pub async fn probe_destination(
     probe_unsaved_destination(
         State(state),
         Json(ProbeInput {
-        id: Some(id),
-        address: String::new(),
-        root: String::new(),
-        token: None,
-        user: None,
-        password: None,
+            id: Some(id),
+            address: String::new(),
+            root: String::new(),
+            token: None,
+            user: None,
+            password: None,
         }),
     )
     .await
@@ -643,6 +672,7 @@ pub async fn create_cd2_token(
 
     let permissions = crate::pb::TokenPermissions {
         allow_list: true,
+        allow_read: true,
         allow_create_folder: true,
         allow_create_file: true,
         allow_write: true,
@@ -684,9 +714,12 @@ fn friendly_unique(err: String) -> ApiError {
 fn normalize_options(kind: JobKind, value: &Value) -> ApiResult<String> {
     let text = match kind {
         JobKind::Mirror => {
-            let opts: MirrorOptions =
-                serde_json::from_value(value.clone()).map_err(|e| ApiError(format!("参数不正确: {e}")))?;
-            let opts = MirrorOptions { source: opts.source.trim().to_string(), ..opts };
+            let opts: MirrorOptions = serde_json::from_value(value.clone())
+                .map_err(|e| ApiError(format!("参数不正确: {e}")))?;
+            let opts = MirrorOptions {
+                source: opts.source.trim().to_string(),
+                ..opts
+            };
             if opts.source.is_empty() {
                 return Err(ApiError("源目录不能为空".into()));
             }
@@ -695,7 +728,12 @@ fn normalize_options(kind: JobKind, value: &Value) -> ApiResult<String> {
                     "「上传后删除本地」和「同步删除云端」不能同时开启".into(),
                 ));
             }
-            if let Some(trash) = opts.local_trash.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(trash) = opts
+                .local_trash
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if !trash.starts_with('/') {
                     return Err(ApiError("本地回收目录要写绝对路径".into()));
                 }
@@ -707,17 +745,20 @@ fn normalize_options(kind: JobKind, value: &Value) -> ApiResult<String> {
             serde_json::to_string(&opts)
         }
         JobKind::Archive => {
-            let opts: ArchiveOptions =
-                serde_json::from_value(value.clone()).map_err(|e| ApiError(format!("参数不正确: {e}")))?;
-            let opts = ArchiveOptions { source: opts.source.trim().to_string(), ..opts };
+            let opts: ArchiveOptions = serde_json::from_value(value.clone())
+                .map_err(|e| ApiError(format!("参数不正确: {e}")))?;
+            let opts = ArchiveOptions {
+                source: opts.source.trim().to_string(),
+                ..opts
+            };
             if opts.source.is_empty() {
                 return Err(ApiError("源目录不能为空".into()));
             }
             serde_json::to_string(&opts)
         }
         JobKind::Mysql => {
-            let opts: MysqlOptions =
-                serde_json::from_value(value.clone()).map_err(|e| ApiError(format!("参数不正确: {e}")))?;
+            let opts: MysqlOptions = serde_json::from_value(value.clone())
+                .map_err(|e| ApiError(format!("参数不正确: {e}")))?;
             let mode = if opts.mode.trim().is_empty() {
                 "dump".to_string()
             } else {
@@ -883,9 +924,9 @@ pub async fn list_jobs(State(state): State<Arc<AppState>>) -> ApiResult<Json<Val
         let last = state.store.list_runs(Some(job.id), 1)?.into_iter().next();
         let next = if job.enabled {
             job.cron
-            .as_deref()
-            .and_then(|c| crate::scheduler::parse(c).ok())
-            .and_then(|s| s.after(&chrono::Local::now()).next())
+                .as_deref()
+                .and_then(|c| crate::scheduler::parse(c).ok())
+                .and_then(|s| s.after(&chrono::Local::now()).next())
                 .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
         } else {
             None
@@ -1015,7 +1056,8 @@ pub async fn dry_run_job(
     if kind != JobKind::Mirror {
         return Err(ApiError("只有目录镜像任务支持预览".into()));
     }
-    let opts: MirrorOptions = serde_json::from_str(&job.options_json).map_err(|e| ApiError(format!("任务参数损坏: {e}")))?;
+    let opts: MirrorOptions = serde_json::from_str(&job.options_json)
+        .map_err(|e| ApiError(format!("任务参数损坏: {e}")))?;
     let preview = mirror::preview(&state.store, id, &job.remote_dir, &opts)
         .await
         .map_err(|e| ApiError(format!("{e:?}")))?;
@@ -1042,7 +1084,10 @@ pub async fn list_runs(
     let items: Vec<Value> = runs
         .iter()
         .map(|r| {
-            let name = jobs.iter().find(|j| j.id == r.job_id).map(|j| j.name.clone());
+            let name = jobs
+                .iter()
+                .find(|j| j.id == r.job_id)
+                .map(|j| j.name.clone());
             run_view(r, name.as_deref())
         })
         .collect();
@@ -1171,14 +1216,30 @@ pub async fn age_keygen() -> ApiResult<Json<Value>> {
 pub struct BrowseQuery {
     #[serde(default)]
     path: Option<String>,
+    /// 恢复页优先定位到可写目录
+    #[serde(default)]
+    prefer_writable: Option<bool>,
 }
 
 pub async fn browse_local(Query(q): Query<BrowseQuery>) -> ApiResult<Json<Value>> {
-    // 默认从宿主机的只读挂载点开始；没有这个挂载时依次退回旧路径和根目录
-    let fallback = ["/host", "/mnt/source", "/"]
-        .into_iter()
-        .find(|p| std::path::Path::new(p).is_dir())
-        .unwrap_or("/");
+    let shortcuts = detect_local_shortcuts();
+    let fallback = if q.prefer_writable.unwrap_or(false) {
+        shortcuts
+            .iter()
+            .find(|s| s.writable)
+            .map(|s| s.path.as_str())
+            .or_else(|| {
+                ["/restore", "/upload", "/host", "/mnt/source", "/"]
+                    .into_iter()
+                    .find(|p| std::path::Path::new(p).is_dir())
+            })
+            .unwrap_or("/")
+    } else {
+        ["/host", "/mnt/source", "/"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).is_dir())
+            .unwrap_or("/")
+    };
     let root = q
         .path
         .as_deref()
@@ -1205,10 +1266,627 @@ pub async fn browse_local(Query(q): Query<BrowseQuery>) -> ApiResult<Json<Value>
         }
     }
     dirs.sort_by_key(|v| v["name"].as_str().unwrap_or("").to_string());
+    let root_str = root.to_string_lossy().to_string();
+    let wcheck = check_dir_writable(&root_str);
     Ok(Json(json!({
-        "path": root.to_string_lossy(),
+        "path": root_str,
         "parent": root.parent().map(|p| p.to_string_lossy().to_string()),
         "dirs": dirs,
         "file_count": files,
+        "writable": wcheck.writable,
+        "writable_reason": wcheck.reason,
+        "shortcuts": shortcuts,
     })))
+}
+
+// ---------- 清单同步与灾难恢复 ----------
+
+/// 手动立即把指定目的地的脱敏配置清单同步到云端 `<root>/_quantumark/manifest.json`。
+pub async fn sync_destination_manifest(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let dest = destination_for(&state, id).await?;
+    let (_uploaded, rec) = manifest::sync_to_destination(&state.store, &dest, id, true)
+        .await
+        .map_err(|e| ApiError(e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "remote_path": rec.remote_path,
+        "synced_at": rec.synced_at,
+        "synced_at_text": fmt_ts(rec.synced_at),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct CloudConnInput {
+    #[serde(default)]
+    destination_id: Option<i64>,
+    #[serde(default)]
+    address: String,
+    #[serde(default)]
+    root: String,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+fn resolve_cloud_conn(
+    state: &AppState,
+    input: &CloudConnInput,
+) -> ApiResult<(String, String, DestSecret)> {
+    if let Some(id) = input.destination_id {
+        let row = state
+            .store
+            .get_destination(id)?
+            .ok_or_else(|| ApiError("目的地不存在".into()))?;
+        let cfg = row.config().map_err(ApiError)?;
+        let secret = decrypt_secret(&state.sealer, &row)?;
+        let address = if input.address.trim().is_empty() {
+            cfg.address
+        } else {
+            crate::cd2::client::normalize_address(&input.address)
+        };
+        let root = if input.root.trim().is_empty() {
+            cfg.root
+        } else {
+            input.root.trim().trim_end_matches('/').to_string()
+        };
+        return Ok((address, root, secret));
+    }
+    let address = crate::cd2::client::normalize_address(&input.address);
+    if address.len() < 10 || (!address.starts_with("http://") && !address.starts_with("https://")) {
+        return Err(ApiError(
+            "CD2 地址格式不对，例如 http://192.168.8.114:19798".into(),
+        ));
+    }
+    let root = input.root.trim().trim_end_matches('/').to_string();
+    if !root.starts_with('/') || root.len() < 2 {
+        return Err(ApiError("根路径要以 / 开头，例如 /115open".into()));
+    }
+    let secret = build_secret(&DestInput {
+        name: String::new(),
+        address: address.clone(),
+        root: root.clone(),
+        token: input.token.clone(),
+        user: input.user.clone(),
+        password: input.password.clone(),
+    })
+    .map_err(ApiError)?
+    .ok_or_else(|| ApiError("请填写 CD2 的 API Token 或账号密码".into()))?;
+    Ok((address, root, secret))
+}
+
+/// 连接云盘并扫描配置清单与各任务可恢复版本。
+pub async fn restore_inspect(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<CloudConnInput>,
+) -> ApiResult<Json<Value>> {
+    let (address, root, secret) = resolve_cloud_conn(&state, &input)?;
+    let policy = state.store.policy();
+    let dest = Cd2Destination::new(&address, secret, &root, &policy)
+        .map_err(|e| ApiError(e.to_string()))?;
+
+    let report = dest.probe().await.map_err(|e| ApiError(e.to_string()))?;
+    if !report.root_exists {
+        return Err(ApiError(format!(
+            "云端根路径 {} 不存在或不是目录，请核对 CD2 根路径",
+            report.root_path
+        )));
+    }
+    let missing_restore_permissions: Vec<String> = report
+        .permissions
+        .as_ref()
+        .map(|p| {
+            p.missing_for_restore()
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let manifest = manifest::fetch_manifest(&dest, &root)
+        .await
+        .map_err(|e| ApiError(format!("读取云端配置清单失败: {e}")))?;
+
+    let mut inspected_jobs = Vec::new();
+    if let Some(m) = &manifest {
+        let list_gap = policy.list_gap_ms.min(1000);
+        for job in &m.jobs {
+            match job.kind.as_str() {
+                "mirror" => {
+                    let orig = job.options["source"].as_str().unwrap_or("");
+                    let (suggested, wcheck, note) = suggest_target_dir(orig, &job.name);
+                    let remote_exists = dest
+                        .stat(&job.remote_dir)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|e| e.is_dir)
+                        .unwrap_or(false);
+                    inspected_jobs.push(json!({
+                        "job": job,
+                        "mode": "mirror",
+                        "remote_exists": remote_exists,
+                        "suggested_target_dir": suggested,
+                        "target_writable": wcheck,
+                        "target_note": note,
+                    }));
+                }
+                "archive" => {
+                    let orig = job.options["source"].as_str().unwrap_or("");
+                    let (suggested, wcheck, note) = suggest_target_dir(orig, &job.name);
+                    let versions = scan_archive_versions(&dest, &job.remote_dir)
+                        .await
+                        .unwrap_or_default();
+                    inspected_jobs.push(json!({
+                        "job": job,
+                        "mode": "archive",
+                        "remote_exists": !versions.is_empty(),
+                        "versions": versions,
+                        "suggested_target_dir": suggested,
+                        "target_writable": wcheck,
+                        "target_note": note,
+                    }));
+                }
+                "mysql" => {
+                    let mode = job.options["mode"].as_str().unwrap_or("dump");
+                    if mode == "dump" {
+                        let databases = scan_mysql_dump_versions(&dest, &job.remote_dir, list_gap)
+                            .await
+                            .unwrap_or_default();
+                        inspected_jobs.push(json!({
+                            "job": job,
+                            "mode": "mysql_dump",
+                            "remote_exists": !databases.is_empty(),
+                            "databases": databases,
+                        }));
+                    } else if mode == "archive" {
+                        let orig = job.options["source"].as_str().unwrap_or("");
+                        let (suggested, wcheck, note) = suggest_target_dir(orig, &job.name);
+                        let versions = scan_archive_versions(&dest, &job.remote_dir)
+                            .await
+                            .unwrap_or_default();
+                        inspected_jobs.push(json!({
+                            "job": job,
+                            "mode": "mysql_archive",
+                            "remote_exists": !versions.is_empty(),
+                            "versions": versions,
+                            "suggested_target_dir": suggested,
+                            "target_writable": wcheck,
+                            "target_note": note,
+                        }));
+                    } else {
+                        let orig = job.options["source"].as_str().unwrap_or("");
+                        let (suggested, wcheck, note) = suggest_target_dir(orig, &job.name);
+                        let remote_exists = dest
+                            .stat(&job.remote_dir)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|e| e.is_dir)
+                            .unwrap_or(false);
+                        inspected_jobs.push(json!({
+                            "job": job,
+                            "mode": "mysql_mirror",
+                            "remote_exists": remote_exists,
+                            "suggested_target_dir": suggested,
+                            "target_writable": wcheck,
+                            "target_note": note,
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "probe": report,
+        "address": address,
+        "root": root,
+        "missing_restore_permissions": missing_restore_permissions,
+        "manifest_found": manifest.is_some(),
+        "manifest_path": manifest::manifest_path(&root),
+        "manifest": manifest,
+        "inspected_jobs": inspected_jobs,
+        "shortcuts": detect_local_shortcuts(),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct BrowseRemoteInput {
+    #[serde(flatten)]
+    conn: CloudConnInput,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    detect_mysql: bool,
+}
+
+/// 按需列出单层云端目录（用于无清单或自定义路径恢复）。
+pub async fn restore_browse_remote(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<BrowseRemoteInput>,
+) -> ApiResult<Json<Value>> {
+    let (address, root, secret) = resolve_cloud_conn(&state, &input.conn)?;
+    let policy = state.store.policy();
+    let dest = Cd2Destination::new(&address, secret, &root, &policy)
+        .map_err(|e| ApiError(e.to_string()))?;
+
+    let target = input
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| root.clone());
+    if !target.starts_with(&root) {
+        return Err(ApiError(format!(
+            "只能浏览根路径 {root} 之下的目录（当前: {target}）"
+        )));
+    }
+
+    if input.detect_mysql {
+        let dbs = scan_mysql_dump_versions(&dest, &target, policy.list_gap_ms.min(1000))
+            .await
+            .map_err(|e| ApiError(e.to_string()))?;
+        return Ok(Json(json!({
+            "path": target,
+            "databases": dbs,
+        })));
+    }
+
+    let entries = dest
+        .list_dir(&target)
+        .await
+        .map_err(|e| ApiError(e.to_string()))?;
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    for e in entries {
+        if !e.is_dir && e.name.ends_with(".bmpart") {
+            continue;
+        }
+        let full = crate::destination::join_path(&target, &e.name);
+        if e.is_dir {
+            dirs.push(json!({
+                "name": e.name,
+                "path": full,
+                "write_time": e.write_time,
+                "write_time_text": e.write_time.map(fmt_ts),
+            }));
+        } else {
+            let kind = if is_archive_filename(&e.name) {
+                "archive"
+            } else if is_sql_dump_filename(&e.name) {
+                "mysql_dump"
+            } else {
+                "file"
+            };
+            files.push(json!({
+                "name": e.name,
+                "path": full,
+                "size": e.size,
+                "write_time": e.write_time,
+                "write_time_text": e.write_time.map(fmt_ts),
+                "kind": kind,
+                "encrypted": e.name.ends_with(".age"),
+                "inferred_db": if kind == "mysql_dump" {
+                    restore::infer_db_from_filename(&e.name)
+                } else {
+                    None
+                },
+            }));
+        }
+    }
+    dirs.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    files.sort_by(|a, b| b["name"].as_str().cmp(&a["name"].as_str()));
+
+    let parent = if target == root {
+        None
+    } else {
+        let p = crate::destination::split_path(&target).0;
+        if p.starts_with(&root) { Some(p) } else { None }
+    };
+
+    Ok(Json(json!({
+        "path": target,
+        "root": root,
+        "parent": parent,
+        "dirs": dirs,
+        "files": files,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct CheckPathsReq {
+    paths: Vec<String>,
+}
+
+pub async fn restore_check_path(Json(req): Json<CheckPathsReq>) -> ApiResult<Json<Value>> {
+    let checks: Vec<_> = req.paths.iter().map(|p| check_dir_writable(p)).collect();
+    Ok(Json(json!({ "checks": checks })))
+}
+
+#[derive(Deserialize)]
+pub struct TestMysqlReq {
+    host: String,
+    #[serde(default = "default_mysql_port")]
+    port: u16,
+    user: String,
+    #[serde(default)]
+    password: String,
+}
+
+fn default_mysql_port() -> u16 {
+    3306
+}
+
+pub async fn restore_test_mysql(Json(req): Json<TestMysqlReq>) -> ApiResult<Json<Value>> {
+    let report = test_mysql_connection(&req.host, req.port, &req.user, &req.password)
+        .await
+        .map_err(ApiError)?;
+    Ok(Json(json!({
+        "ok": true,
+        "version": report.version,
+        "existing_databases": report.existing_databases,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct ImportConfigInput {
+    manifest: Manifest,
+    #[serde(default)]
+    job_names: Option<Vec<String>>,
+    #[serde(default)]
+    apply_policy: bool,
+    /// 换机迁移：把新导入任务的源目录 / 数据库地址改成新机器上的位置
+    #[serde(default)]
+    remap: Option<manifest::ImportRemap>,
+}
+
+#[derive(Deserialize)]
+pub struct RestoreStartReq {
+    #[serde(flatten)]
+    conn: CloudConnInput,
+    #[serde(default)]
+    import_config: Option<ImportConfigInput>,
+    #[serde(default)]
+    items: Vec<RestoreItem>,
+    #[serde(default)]
+    mysql_password: Option<String>,
+    #[serde(default)]
+    age_identity: Option<String>,
+}
+
+fn path_within_root(path: &str, root: &str) -> bool {
+    let p = path.trim().trim_end_matches('/');
+    let r = root.trim().trim_end_matches('/');
+    p == r || p.starts_with(&format!("{r}/"))
+}
+
+pub async fn restore_start(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RestoreStartReq>,
+) -> ApiResult<Json<Value>> {
+    let (address, root, secret) = resolve_cloud_conn(&state, &req.conn)?;
+    if req.import_config.is_none() && req.items.is_empty() {
+        return Err(ApiError(
+            "请至少勾选「还原任务配置」或 1 个要恢复的数据项".into(),
+        ));
+    }
+    if let Some(remap) = req.import_config.as_ref().and_then(|c| c.remap.as_ref()) {
+        manifest::validate_remap(remap).map_err(ApiError)?;
+    }
+
+    // 预检所有恢复项，尽早把路径越界、只读目录、缺失私钥、库名非法拦在入队前
+    let mut needs_age = false;
+    for item in &req.items {
+        if item.needs_age_key() {
+            needs_age = true;
+        }
+        match item {
+            RestoreItem::Mirror {
+                label,
+                remote_dir,
+                subdir,
+                target_dir,
+                ..
+            } => {
+                if !path_within_root(remote_dir, &root) {
+                    return Err(ApiError(format!(
+                        "{label}: 远端目录 {remote_dir} 不在根路径 {root} 之下"
+                    )));
+                }
+                if let Some(sub) = subdir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !crate::jobs::mirror::is_safe_rel(sub) {
+                        return Err(ApiError(format!("{label}: 子目录 {sub} 不合法")));
+                    }
+                }
+                let w = check_dir_writable(target_dir);
+                if !w.writable {
+                    return Err(ApiError(format!(
+                        "{label}: 目标目录 {} 不可写（{}）",
+                        target_dir,
+                        w.reason
+                            .unwrap_or_else(|| "请改选可写目录或调整容器挂载".into())
+                    )));
+                }
+            }
+            RestoreItem::Archive {
+                label,
+                remote_file,
+                target_dir,
+                ..
+            } => {
+                if !path_within_root(remote_file, &root) {
+                    return Err(ApiError(format!(
+                        "{label}: 远端归档 {remote_file} 不在根路径 {root} 之下"
+                    )));
+                }
+                let w = check_dir_writable(target_dir);
+                if !w.writable {
+                    return Err(ApiError(format!(
+                        "{label}: 目标目录 {} 不可写（{}）",
+                        target_dir,
+                        w.reason
+                            .unwrap_or_else(|| "请改选可写目录或调整容器挂载".into())
+                    )));
+                }
+            }
+            RestoreItem::MysqlDump {
+                label,
+                remote_file,
+                host,
+                user,
+                database,
+                ..
+            } => {
+                if !path_within_root(remote_file, &root) {
+                    return Err(ApiError(format!(
+                        "{label}: 远端转储 {remote_file} 不在根路径 {root} 之下"
+                    )));
+                }
+                if host.trim().is_empty() || user.trim().is_empty() {
+                    return Err(ApiError(format!("{label}: 请填写目标 MySQL 地址和用户名")));
+                }
+                if !crate::jobs::mysql::valid_db_name(database.trim()) {
+                    return Err(ApiError(format!("{label}: 目标数据库名不合法: {database}")));
+                }
+            }
+        }
+    }
+
+    if needs_age {
+        let key = req
+            .age_identity
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError("选中了 .age 加密备份，请填写对应的 age 私钥后再开始恢复".into())
+            })?;
+        if !key
+            .lines()
+            .any(|l| l.trim().starts_with("AGE-SECRET-KEY-1"))
+        {
+            return Err(ApiError(
+                "age 私钥格式不正确（应包含 AGE-SECRET-KEY-1... 行）".into(),
+            ));
+        }
+    }
+
+    let plan = RestorePlan {
+        address,
+        root,
+        secret,
+        import_config: req.import_config.map(|c| ImportConfigPlan {
+            manifest: c.manifest,
+            job_names: c.job_names,
+            apply_policy: c.apply_policy,
+            remap: c.remap,
+        }),
+        items: req.items,
+        mysql_password: req.mysql_password,
+        age_identity: req.age_identity,
+    };
+
+    let id = state.runner.enqueue_restore(plan).await.map_err(ApiError)?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn restore_view(state: &AppState, r: &RestoreRow) -> Value {
+    let active = state.runner.is_restore_active(r.id).await;
+    json!({
+        "id": r.id,
+        "status": r.status,
+        "active": active,
+        "summary": serde_json::from_str::<Value>(&r.summary_json).unwrap_or(Value::Null),
+        "started_at": r.started_at,
+        "started_at_text": fmt_ts(r.started_at),
+        "finished_at": r.finished_at,
+        "finished_at_text": r.finished_at.map(fmt_ts),
+        "stats": r.stats_json.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()),
+        "error": r.error,
+    })
+}
+
+#[derive(Deserialize)]
+pub struct RestoresQuery {
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+pub async fn list_restores(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<RestoresQuery>,
+) -> ApiResult<Json<Value>> {
+    let limit = q.limit.unwrap_or(30).clamp(1, 200);
+    let rows = state.store.list_restores(limit)?;
+    let mut items = Vec::with_capacity(rows.len());
+    for r in &rows {
+        items.push(restore_view(&state, r).await);
+    }
+    Ok(Json(json!({ "items": items })))
+}
+
+pub async fn get_restore(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let row = state
+        .store
+        .restore_by_id(id)?
+        .ok_or_else(|| ApiError("恢复记录不存在".into()))?;
+    Ok(Json(restore_view(&state, &row).await))
+}
+
+pub async fn restore_log(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Query(q): Query<LogQuery>,
+) -> ApiResult<Json<Value>> {
+    let row = state
+        .store
+        .restore_by_id(id)?
+        .ok_or_else(|| ApiError("恢复记录不存在".into()))?;
+    let Some(path) = row.log_path else {
+        return Ok(Json(json!({ "text": "", "offset": 0, "eof": true })));
+    };
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(_) => {
+            return Ok(Json(json!({ "text": "", "offset": 0, "eof": true })));
+        }
+    };
+    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let offset = q.offset.min(len);
+    use tokio::io::AsyncSeekExt;
+    file.seek(std::io::SeekFrom::Start(offset))
+        .await
+        .map_err(|e| ApiError(e.to_string()))?;
+    let mut buf = Vec::new();
+    (&mut file)
+        .take(128 * 1024)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| ApiError(e.to_string()))?;
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let new_offset = offset + buf.len() as u64;
+    Ok(Json(json!({
+        "text": text,
+        "offset": new_offset,
+        "eof": new_offset >= len,
+    })))
+}
+
+pub async fn stop_restore(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    state.runner.stop_restore(id).await.map_err(ApiError)?;
+    Ok(Json(json!({ "ok": true })))
 }

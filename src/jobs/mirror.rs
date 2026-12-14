@@ -503,7 +503,7 @@ async fn process_tombstones(
 }
 
 /// 标记里的路径必须是相对路径，且不能跳出所在目录。
-fn is_safe_rel(rel: &str) -> bool {
+pub(crate) fn is_safe_rel(rel: &str) -> bool {
     if rel.starts_with('/') || rel.contains('\\') {
         return false;
     }

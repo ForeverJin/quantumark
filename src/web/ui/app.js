@@ -27,7 +27,39 @@ const S = {
   // 只留在内存里，绝不写入 sessionStorage / 日志。
   jobDraftSecrets: Object.create(null),
   destDraftSecrets: Object.create(null),
+  restore: createDefaultRestoreState(),
+  restoreSecrets: createDefaultRestoreSecrets(),
+  restoreTimer: null,
 };
+
+function createDefaultRestoreState() {
+  return {
+    mode: 'direct',
+    destination_id: '',
+    address: '',
+    root: '/115open',
+    user: '',
+    inspect: null,
+    inspectError: null,
+    importConfig: true,
+    applyPolicy: true,
+    // 换机迁移：清单里每个任务在新机器上的源目录
+    jobRemap: [],
+    remapSources: true,
+    remapMysql: true,
+    saveMysqlPassword: true,
+    planItems: [],
+    nextItemId: 1,
+    mysql: { host: '127.0.0.1', port: 3306, user: 'root', testResult: null, testError: null },
+    remotePick: null,
+    runs: [],
+    log: { restoreId: null, offset: 0, timer: null, text: '' },
+  };
+}
+
+function createDefaultRestoreSecrets() {
+  return { token: '', password: '', mysql_password: '', age_identity: '' };
+}
 
 const app = document.getElementById('app');
 const UI_STATE_KEY = 'quantumark_ui_state_v1';
@@ -91,6 +123,7 @@ function serviceBadge() {
 function statusBadge(status, running) {
   if (running) return '<span class="badge run">运行中</span>';
   const map = {
+    queued: ['warn', '排队中'],
     success: ['ok', '成功'],
     partial: ['warn', '部分失败'],
     failed: ['bad', '失败'],
@@ -194,8 +227,12 @@ function restoreStoredUiState() {
 function stopPolling() {
   clearInterval(S.log.timer);
   clearInterval(S.runsTimer);
+  clearInterval(S.restoreTimer);
+  if (S.restore && S.restore.log) clearInterval(S.restore.log.timer);
   S.log = { runId: null, offset: 0, timer: null, text: '' };
   S.runsTimer = null;
+  S.restoreTimer = null;
+  if (S.restore) S.restore.log = { restoreId: null, offset: 0, timer: null, text: '' };
 }
 
 function clearWorkspaceState() {
@@ -216,6 +253,8 @@ function clearWorkspaceState() {
   S.ageKey = null;
   S.error = null;
   S.busy = Object.create(null);
+  S.restore = createDefaultRestoreState();
+  S.restoreSecrets = createDefaultRestoreSecrets();
   clearJobDraftSecret();
   clearDestDraftSecret();
   clearStoredUiState();
@@ -236,6 +275,8 @@ async function boot() {
       S.view = readHashView() || 'dashboard';
       syncHash();
       if (S.view === 'runs') await loadRuns();
+      if (S.view === 'restore') await loadRestoreRuns();
+      initRestoreDefaultMode();
       render();
       startRunsPolling();
     } else {
@@ -307,6 +348,8 @@ async function doLogin() {
     S.view = readHashView() || 'dashboard';
     syncHash();
     if (S.view === 'runs') await loadRuns();
+    if (S.view === 'restore') await loadRestoreRuns();
+    initRestoreDefaultMode();
     render();
     startRunsPolling();
   } catch (e) {
@@ -331,6 +374,8 @@ async function doSetup() {
     S.view = readHashView() || 'dashboard';
     syncHash();
     if (S.view === 'runs') await loadRuns();
+    if (S.view === 'restore') await loadRestoreRuns();
+    initRestoreDefaultMode();
     render();
     startRunsPolling();
   } catch (e) {
@@ -346,6 +391,7 @@ const TABS = [
   ['jobs', '备份任务', '备份任务', '配置目录、归档与 MySQL 备份策略'],
   ['runs', '运行记录', '运行记录', '追踪每次备份的结果与详细日志'],
   ['dests', '目的地', '目的地', '管理 CD2 连接与云端备份根路径'],
+  ['restore', '灾难恢复', '灾难恢复', '本地数据丢失后，从云盘快速还原配置、目录、归档与 MySQL'],
   ['settings', '设置', '系统设置', '调整限速策略、管理员密码与运行参数'],
 ];
 
@@ -354,6 +400,7 @@ const NAV_ICONS = {
   jobs: '<path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
   runs: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
   dests: '<rect width="18" height="8" x="3" y="3" rx="2"/><rect width="18" height="8" x="3" y="13" rx="2"/><path d="M7 7h.01"/><path d="M7 17h.01"/>',
+  restore: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
   settings: '<path d="M4 21v-7"/><path d="M4 10V3"/><path d="M12 21v-9"/><path d="M12 8V3"/><path d="M20 21v-5"/><path d="M20 12V3"/><path d="M1 14h6"/><path d="M9 8h6"/><path d="M17 16h6"/>',
 };
 
@@ -440,9 +487,85 @@ function snapshotDestForm() {
   saveStoredUiState();
 }
 
+function snapshotRestoreForm() {
+  if (S.view !== 'restore') return;
+  const val = (id) => {
+    const el = document.getElementById(id);
+    return el ? el.value : null;
+  };
+  const checked = (id) => {
+    const el = document.getElementById(id);
+    return el ? el.checked : null;
+  };
+  const r = S.restore;
+  const destId = val('r-dest-id');
+  if (destId != null) r.destination_id = destId;
+  const addr = val('r-address');
+  if (addr != null) r.address = addr;
+  const root = val('r-root');
+  if (root != null) r.root = root;
+  const user = val('r-user');
+  if (user != null) r.user = user;
+  const tok = val('r-token');
+  if (tok != null) S.restoreSecrets.token = tok;
+  const pass = val('r-pass');
+  if (pass != null) S.restoreSecrets.password = pass;
+
+  const imp = checked('r-import-cfg');
+  if (imp != null) r.importConfig = imp;
+  const ap = checked('r-apply-policy');
+  if (ap != null) r.applyPolicy = ap;
+  const remapSrc = checked('r-remap-src');
+  if (remapSrc != null) r.remapSources = remapSrc;
+  const remapDb = checked('r-remap-mysql');
+  if (remapDb != null) r.remapMysql = remapDb;
+  const saveDbPw = checked('r-save-mysql-pw');
+  if (saveDbPw != null) r.saveMysqlPassword = saveDbPw;
+
+  const mh = val('r-mysql-host');
+  if (mh != null) r.mysql.host = mh;
+  const mp = val('r-mysql-port');
+  if (mp != null) r.mysql.port = Number(mp || 3306);
+  const mu = val('r-mysql-user');
+  if (mu != null) r.mysql.user = mu;
+  const mpw = val('r-mysql-pass');
+  if (mpw != null) S.restoreSecrets.mysql_password = mpw;
+  const ageKey = val('r-age-key');
+  if (ageKey != null) S.restoreSecrets.age_identity = ageKey;
+
+  r.planItems.forEach((it) => {
+    const en = checked(`ri-en-${it.id}`);
+    if (en != null) it.enabled = en;
+    const tgt = val(`ri-target-${it.id}`);
+    if (tgt != null) it.target_dir = tgt;
+    const sub = val(`ri-sub-${it.id}`);
+    if (sub != null) it.subdir = sub;
+    const ow = checked(`ri-ow-${it.id}`);
+    if (ow != null) it.overwrite_same_size = ow;
+    const ver = val(`ri-ver-${it.id}`);
+    if (ver != null) {
+      it.remote_file = ver;
+      it.encrypted = ver.endsWith('.age');
+    }
+    const db = val(`ri-db-${it.id}`);
+    if (db != null) it.database = db;
+    const cdb = checked(`ri-cdb-${it.id}`);
+    if (cdb != null) it.create_database = cdb;
+  });
+
+  // 恢复项目标目录可能刚被改过，所以放在 planItems 之后算。
+  // 输入框里的值和自动推导的一样时不算手动覆盖，继续保持跟随恢复项目标目录。
+  r.jobRemap.forEach((j, i) => {
+    const v = val(`rj-src-${i}`);
+    if (v == null) return;
+    j.sourceOverride = v.trim() === remapSourceFor(r, j).trim() ? '' : v;
+  });
+}
+
 function snapshotForms() {
   snapshotJobForm();
   snapshotDestForm();
+  snapshotRestoreForm();
 }
 
 function clearJobDraftSecret() {
@@ -475,6 +598,7 @@ function render() {
   else if (S.view === 'jobs') inner = viewJobs();
   else if (S.view === 'runs') inner = viewRuns();
   else if (S.view === 'dests') inner = viewDests();
+  else if (S.view === 'restore') inner = viewRestore();
   else inner = viewSettings();
 
   app.innerHTML = `
@@ -562,7 +686,13 @@ function viewDashboard() {
     </div>`;
 
   if (!jobs.length) {
-    return cards + `<div class="panel"><div class="empty-state">还没有备份任务。请先到「目的地」配置 CD2，再创建第一个任务。</div></div>`;
+    return cards + `<div class="panel"><div class="empty-state">
+      <div>还没有备份任务。如果是全新部署的灾后恢复，可直接填 CD2 配置从云盘快速还原全部配置与数据；否则请先新增目的地并创建任务。</div>
+      <div class="empty-actions">
+        <button class="primary" data-act="tab" data-view="restore">从云盘灾难恢复</button>
+        <button data-act="tab" data-view="dests">去配置目的地</button>
+      </div>
+    </div></div>`;
   }
   const rows = jobs.map((j) => {
     const last = j.last_run;
@@ -1131,11 +1261,12 @@ function viewDests() {
   const rows = S.dests.map((d) => `<tr>
       <td>${esc(d.name)}</td>
       <td class="mono">${esc(d.address)}</td>
-      <td class="mono">${esc(d.root)}</td>
+      <td class="mono">${esc(d.root)}<div class="sortcell">${d.manifest_synced_at_text ? '清单已同步：' + esc(d.manifest_synced_at_text) : '清单尚未同步'}</div></td>
       <td>${esc(d.secret_masked)}</td>
       <td><div class="row-actions">
         <button class="small" data-act="probe" data-id="${d.id}" ${S.busy['probe-' + d.id] ? 'disabled' : ''}>${S.busy['probe-' + d.id] ? '测试中…' : '测试连接'}</button>
         <button class="small" data-act="selftest" data-id="${d.id}" ${S.busy['selftest-' + d.id] ? 'disabled' : ''}>${S.busy['selftest-' + d.id] ? '自检中…' : '自检'}</button>
+        <button class="small" data-act="sync-manifest" data-id="${d.id}" ${S.busy['sync-' + d.id] ? 'disabled' : ''}>${S.busy['sync-' + d.id] ? '同步中…' : '同步清单'}</button>
         <button class="small" data-act="edit-dest" data-id="${d.id}">编辑</button>
         <button class="small danger" data-act="del-dest" data-id="${d.id}" ${S.busy['del-dest-' + d.id] ? 'disabled' : ''}>删除</button>
       </div></td>
@@ -1147,9 +1278,9 @@ function viewDests() {
         <h2 style="margin:0">目的地</h2>
         <button class="primary" data-act="new-dest">新增目的地</button>
       </div>
-      ${S.dests.length ? `<div class="table-wrap"><table><thead><tr><th>名称</th><th>CD2 地址</th><th>根路径</th><th>凭据</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
+      ${S.dests.length ? `<div class="table-wrap"><table><thead><tr><th>名称</th><th>CD2 地址</th><th>根路径 / 清单</th><th>凭据</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
         : '<p class="hint">还没有目的地。首版只支持 CD2，填好地址和 API Token 即可。</p>'}
-      <p class="hint">说明：备份管理器只认识 CD2 的地址和令牌，115 的读写都由 CD2 完成。</p>
+      <p class="hint">说明：备份管理器只认识 CD2 的地址和令牌，115 的读写都由 CD2 完成。点「同步清单」会把脱敏后的任务配置写入 <span class="mono">&lt;根路径&gt;/_quantumark/manifest.json</span>（不含密码与令牌），备份成功后也会按变更自动同步。</p>
     </div>
     ${S.destForm ? viewDestForm() : ''}
     ${S.probe ? viewProbe() : ''}
@@ -1170,7 +1301,7 @@ function viewDestForm() {
     <div class="sep"></div>
     <label for="d-token">API Token（推荐）</label>
     <input id="d-token" type="password" value="${esc(S.destDraftSecrets.token || '')}" autocomplete="new-password" placeholder="${f.id && f.has_secret ? '已设置，留空不修改' : '在 CD2 网页 → 令牌管理里创建'}">
-    <p class="hint">需要的权限：列目录、建文件夹、建文件、写入、改名、删除、查看传输任务（空间信息可选）；建议把令牌根目录限制到 <span class="mono">/115open</span>。</p>
+    <p class="hint">需要的权限：列目录、读取（恢复与自检需要）、建文件夹、建文件、写入、改名、删除、查看传输任务（空间信息可选）；建议把令牌根目录限制到 <span class="mono">/115open</span>。</p>
     <div class="sep"></div>
     <h3>或者用 CD2 账号密码（可选）</h3>
     <div class="grid2">
@@ -1210,6 +1341,7 @@ function viewProbe() {
   const perms = r.permissions ? `
     <div class="kv">
       <div>列目录</div><div>${r.permissions.list ? '✅' : '❌'}</div>
+      <div>读取/下载</div><div>${r.permissions.read ? '✅' : '⚠️（灾难恢复需要）'}</div>
       <div>建文件夹</div><div>${r.permissions.create_folder ? '✅' : '❌'}</div>
       <div>建文件</div><div>${r.permissions.create_file ? '✅' : '❌'}</div>
       <div>改名</div><div>${r.permissions.rename ? '✅' : '❌'}</div>
@@ -1257,6 +1389,577 @@ function viewCreatedToken() {
       <button class="small" data-act="copy" data-target="new-token">复制</button></div>
     <div style="margin-top:10px"><button class="small" data-act="use-new-token">填入表单</button></div>
   </div>`;
+}
+
+// ---------- 灾难恢复 ----------
+
+function initRestoreDefaultMode() {
+  const r = S.restore;
+  if (S.dests.length && !r.address && !r.destination_id) {
+    r.mode = 'dest';
+    r.destination_id = String(S.dests[0].id);
+  } else if (!S.dests.length) {
+    r.mode = 'direct';
+    r.destination_id = '';
+  }
+}
+
+function restoreConnPayload() {
+  const r = S.restore;
+  if (r.mode === 'dest' && r.destination_id) {
+    return { destination_id: Number(r.destination_id) };
+  }
+  return {
+    address: (r.address || '').trim(),
+    root: (r.root || '').trim(),
+    token: (S.restoreSecrets.token || '').trim() || undefined,
+    user: (r.user || '').trim() || undefined,
+    password: S.restoreSecrets.password || undefined,
+  };
+}
+
+function restoreKindLabel(kind) {
+  return ({
+    mirror: '目录镜像',
+    archive: '目录归档',
+    mysql_dump: 'MySQL 逻辑转储',
+    mysql_archive: 'MySQL 数据目录归档',
+    mysql_mirror: 'MySQL 数据目录镜像',
+  })[kind] || kind;
+}
+
+function buildPlanFromInspect(res) {
+  const r = S.restore;
+  r.planItems = [];
+  r.nextItemId = 1;
+  r.importConfig = !!res.manifest_found;
+  r.applyPolicy = true;
+  r.mysql.testResult = null;
+  r.mysql.testError = null;
+  let mysqlSeeded = false;
+
+  (res.inspected_jobs || []).forEach((ij) => {
+    const job = ij.job || {};
+    const opts = job.options || {};
+    if (ij.mode === 'mirror' || ij.mode === 'mysql_mirror') {
+      r.planItems.push({
+        id: r.nextItemId++,
+        enabled: !!ij.remote_exists,
+        kind: ij.mode,
+        label: job.name || '目录镜像',
+        jobName: job.name || '',
+        remote_dir: job.remote_dir || '',
+        subdir: '',
+        target_dir: ij.suggested_target_dir || '',
+        writable: !!(ij.target_writable && ij.target_writable.writable),
+        writable_reason: (ij.target_writable && ij.target_writable.reason) || '',
+        target_note: ij.target_note || '',
+        overwrite_same_size: false,
+        remote_exists: !!ij.remote_exists,
+        encrypted: false,
+        fromManifest: true,
+      });
+    } else if (ij.mode === 'archive' || ij.mode === 'mysql_archive') {
+      const vers = ij.versions || [];
+      const first = vers[0] || null;
+      r.planItems.push({
+        id: r.nextItemId++,
+        enabled: !!first,
+        kind: ij.mode,
+        label: job.name || '归档',
+        jobName: job.name || '',
+        remote_dir: job.remote_dir || '',
+        remote_file: first ? first.path : '',
+        versions: vers,
+        target_dir: ij.suggested_target_dir || '',
+        writable: !!(ij.target_writable && ij.target_writable.writable),
+        writable_reason: (ij.target_writable && ij.target_writable.reason) || '',
+        target_note: ij.target_note || '',
+        remote_exists: vers.length > 0,
+        encrypted: !!(first && first.encrypted),
+        fromManifest: true,
+      });
+    } else if (ij.mode === 'mysql_dump') {
+      if (!mysqlSeeded) {
+        if (opts.host) r.mysql.host = opts.host;
+        if (opts.port) r.mysql.port = Number(opts.port);
+        if (opts.user) r.mysql.user = opts.user;
+        mysqlSeeded = true;
+      }
+      (ij.databases || []).forEach((db) => {
+        const vers = db.versions || [];
+        const first = vers[0] || null;
+        if (!first) return;
+        r.planItems.push({
+          id: r.nextItemId++,
+          enabled: true,
+          kind: 'mysql_dump',
+          label: `${job.name || 'MySQL'} / ${db.database}`,
+          jobName: job.name || '',
+          sourceDb: db.database,
+          database: db.database,
+          create_database: true,
+          remote_file: first.path,
+          versions: vers,
+          remote_exists: true,
+          encrypted: !!first.encrypted,
+          fromManifest: true,
+        });
+      });
+    }
+  });
+
+  r.jobRemap = ((res.manifest && res.manifest.jobs) || []).map((job) => {
+    const opts = job.options || {};
+    const mode = job.kind === 'mysql' ? (opts.mode || 'dump') : '';
+    const dump = job.kind === 'mysql' && mode === 'dump';
+    const fileBased = job.kind === 'mirror' || job.kind === 'archive' || (job.kind === 'mysql' && !dump);
+    return {
+      name: job.name,
+      fileBased,
+      dump,
+      // 归档包里自带原目录名，解压后内容在「解压目录/原目录名」下
+      archiveStyle: job.kind === 'archive' || (job.kind === 'mysql' && mode === 'archive'),
+      kindLabel: job.kind === 'mysql'
+        ? restoreKindLabel(dump ? 'mysql_dump' : 'mysql_' + mode)
+        : restoreKindLabel(job.kind),
+      origSource: fileBased ? (opts.source || '') : '',
+      sourceOverride: '',
+    };
+  });
+}
+
+// 换机迁移时某个任务的新源目录：手动填过用手动值，否则跟随对应恢复项目的标目录。
+function remapSourceFor(r, j) {
+  if (j.sourceOverride) return j.sourceOverride;
+  const linked = r.planItems.find((it) => it.fromManifest && it.jobName === j.name && typeof it.target_dir === 'string');
+  const target = linked && linked.target_dir ? linked.target_dir.replace(/\/+$/, '') : '';
+  if (!target) return j.origSource;
+  if (j.archiveStyle && j.origSource) {
+    return target + '/' + j.origSource.replace(/\/+$/, '').split('/').pop();
+  }
+  return target;
+}
+
+function viewRestore() {
+  const r = S.restore;
+  const hasDests = S.dests.length > 0;
+  const destOpts = S.dests.map((d) =>
+    `<option value="${d.id}" ${String(r.destination_id) === String(d.id) ? 'selected' : ''}>${esc(d.name)} (${esc(d.address)} · ${esc(d.root)})</option>`
+  ).join('');
+
+  const connBody = r.mode === 'dest' && hasDests ? `
+    <label for="r-dest-id">选择已保存的目的地</label>
+    <select id="r-dest-id">${destOpts}</select>
+    <p class="hint">会直接使用该目的地已保存的 CD2 凭据和根路径。</p>
+  ` : `
+    <div class="grid2">
+      ${field('CD2 地址', 'r-address', r.address, 'http://192.168.8.114:19798')}
+      ${field('云端根路径', 'r-root', r.root, '/115open')}
+    </div>
+    <label for="r-token">CD2 API Token（推荐，需包含列目录与读取权限）</label>
+    <input id="r-token" type="password" value="${esc(S.restoreSecrets.token || '')}" autocomplete="new-password" placeholder="填 API Token（或留空改填下方 CD2 账号密码）">
+    <div class="grid2" style="margin-top:8px">
+      ${field('或 CD2 账号（可选）', 'r-user', r.user, '仅未填 Token 时使用')}
+      <div><label for="r-pass">CD2 密码（可选）</label><input id="r-pass" type="password" value="${esc(S.restoreSecrets.password || '')}" autocomplete="new-password" placeholder="仅在本次恢复期间驻留内存"></div>
+    </div>
+  `;
+
+  const inspectBox = r.inspectError ? `<div class="errbox" style="margin-top:12px">${esc(r.inspectError)}</div>` : (r.inspect ? viewRestoreInspectStatus(r.inspect) : '');
+
+  return `
+    <div class="panel">
+      <h2>1. 连接云盘</h2>
+      <p class="hint">本地数据（含 <span class="mono">/data</span>）全部丢失时，在新部署的实例上只需填 CD2 连接信息即可自动扫描云端配置清单与历史备份，所有凭据仅在内存使用、不落盘。</p>
+      ${hasDests ? `<div class="seg-tabs">
+        <button class="${r.mode === 'dest' ? 'active' : ''}" data-act="restore-mode" data-mode="dest">使用已保存目的地</button>
+        <button class="${r.mode === 'direct' ? 'active' : ''}" data-act="restore-mode" data-mode="direct">直接填写 CD2 连接（裸机恢复）</button>
+      </div>` : ''}
+      ${connBody}
+      <div class="row-actions" style="margin-top:14px">
+        <button class="primary" data-act="restore-inspect" ${S.busy.restoreInspect ? 'disabled' : ''}>${S.busy.restoreInspect ? '正在连接并扫描…' : '连接并扫描云端备份'}</button>
+        ${r.inspect ? `<button data-act="restore-browse-remote" ${S.busy.restoreBrowse ? 'disabled' : ''}>${r.remotePick ? '刷新云端目录' : '手动浏览云端目录'}</button>` : ''}
+      </div>
+      ${inspectBox}
+    </div>
+    ${r.inspect ? viewRestorePlan() : ''}
+    ${S.localPick && S.localPick.target === 'restore-item' ? viewLocalPicker() : ''}
+    ${viewRestoreRuns()}
+  `;
+}
+
+function viewRestoreInspectStatus(ins) {
+  const rep = ins.probe || {};
+  const miss = ins.missing_restore_permissions || [];
+  const m = ins.manifest;
+  return `
+    <div class="okbox" style="margin-top:12px">
+      已连接 ${esc(rep.product || 'CloudDrive')} ${esc(rep.version || '')}，根路径 <span class="mono">${esc(ins.root)}</span> 正常。
+    </div>
+    ${miss.length ? `<div class="warnbox" style="margin-top:8px">令牌缺少恢复所需权限：<strong>${esc(miss.join('、'))}</strong>。请先在 CD2 网页 → 令牌管理里勾选对应权限，否则下载会失败。</div>` : ''}
+    ${ins.manifest_found && m
+      ? `<div class="okbox" style="margin-top:8px">已发现云端配置清单（${esc(ins.manifest_path)}，更新时间 ${esc(fmtTime(m.updated_at))}，包含 ${(m.jobs || []).length} 个备份任务）。</div>`
+      : `<div class="warnbox" style="margin-top:8px">未在 <span class="mono">${esc(ins.manifest_path)}</span> 找到配置清单（旧备份或尚未同步过清单）。可点击上方「手动浏览云端目录」直接选择需要恢复的目录、归档包或 MySQL 转储。</div>`}
+  `;
+}
+
+function viewRestoreRemap(r) {
+  const fileJobs = r.jobRemap.filter((j) => j.fileBased);
+  const hasDump = r.jobRemap.some((j) => j.dump);
+  if (!fileJobs.length && !hasDump) return '';
+  const rows = r.jobRemap.map((j, i) => {
+    if (!j.fileBased) return '';
+    const value = remapSourceFor(r, j);
+    const strip = (s) => String(s || '').trim().replace(/\/+$/, '');
+    const changed = strip(value) !== strip(j.origSource);
+    return `<tr>
+      <td>${esc(j.name)}<div class="sortcell">${esc(j.kindLabel)}</div></td>
+      <td class="mono">${esc(j.origSource || '—')}</td>
+      <td>
+        <input id="rj-src-${i}" class="mono" value="${esc(value)}" ${r.remapSources ? '' : 'disabled'} placeholder="${esc(j.origSource)}">
+        ${changed ? '<div class="sortcell">恢复后改为这个位置</div>' : ''}
+        ${j.archiveStyle ? '<div class="sortcell">归档解压后带原目录名，默认指向「解压目录/原目录名」</div>' : ''}
+      </td>
+    </tr>`;
+  }).join('');
+  return `
+    <div class="sep"></div>
+    <h3>换机迁移：把还原后的任务指向新位置</h3>
+    <label class="check"><input type="checkbox" id="r-remap-src" ${r.remapSources ? 'checked' : ''} ${fileJobs.length ? '' : 'disabled'}>
+      文件类任务的源目录改为新位置（默认跟随各恢复项的目标目录，可手动改）</label>
+    ${fileJobs.length ? `<div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>任务</th><th>原源目录</th><th>新源目录</th></tr></thead><tbody>${rows}</tbody></table></div>` : ''}
+    ${hasDump ? `
+      <label class="check" style="margin-top:10px"><input type="checkbox" id="r-remap-mysql" ${r.remapMysql ? 'checked' : ''}>
+        「连库导出」任务改为连接下方填写的数据库（地址 / 端口 / 用户名）</label>
+      <label class="check"><input type="checkbox" id="r-save-mysql-pw" ${r.saveMysqlPassword ? 'checked' : ''} ${r.remapMysql ? '' : 'disabled'}>
+        把下方填写的数据库密码加密保存到这些任务（之后启用备份不用再填）</label>` : ''}
+    <p class="hint">只改本次新导入的任务，本地已有的同名任务保持不动。目录镜像的数据恢复到任务的新源目录后，会同步回填该任务的文件索引，启用备份时不必再读一遍云端目录做认领。</p>
+  `;
+}
+
+function viewRestorePlan() {
+  const r = S.restore;
+  const ins = r.inspect;
+  const selected = r.planItems.filter((it) => it.enabled);
+  const remapMysqlJobs = !!(ins.manifest_found && r.importConfig && r.remapMysql && r.jobRemap.some((j) => j.dump));
+  const needMysql = selected.some((it) => it.kind === 'mysql_dump') || remapMysqlJobs;
+  const needAge = selected.some((it) => it.encrypted || (it.remote_file && it.remote_file.endsWith('.age')));
+  const hasUnwritable = selected.some((it) => it.kind !== 'mysql_dump' && !it.writable);
+
+  const manifestCfg = ins.manifest_found ? `
+    <div style="margin-bottom:14px">
+      <label class="check"><input type="checkbox" id="r-import-cfg" ${r.importConfig ? 'checked' : ''}>
+        <strong>同时还原 QuantumArk 目的地与备份任务配置</strong>（还原后的任务默认停用定时调度，确认数据恢复完成再启用）</label>
+      <label class="check"><input type="checkbox" id="r-apply-policy" ${r.applyPolicy ? 'checked' : ''} ${r.importConfig ? '' : 'disabled'}>
+        同步还原云端清单中的限速与风控策略</label>
+    </div>
+    ${r.importConfig ? viewRestoreRemap(r) + '<div class="sep"></div>' : ''}
+  ` : '';
+
+  const listHtml = r.planItems.length
+    ? `<div class="restore-list">${r.planItems.map(viewRestoreItem).join('')}</div>`
+    : '<p class="hint">当前恢复清单为空。点击下方「手动浏览云端目录」添加要恢复的目录、归档或 MySQL 数据库。</p>';
+
+  const saveDbPw = remapMysqlJobs && r.saveMysqlPassword;
+  const mysqlPanel = needMysql ? `
+    <div class="sep"></div>
+    <h3>目标 MySQL / MariaDB 连接${remapMysqlJobs && !selected.some((it) => it.kind === 'mysql_dump') ? '（写入还原后的「连库导出」任务）' : '（用于导入逻辑转储）'}</h3>
+    <div class="grid2">
+      ${field('数据库地址', 'r-mysql-host', r.mysql.host, '127.0.0.1')}
+      ${field('端口', 'r-mysql-port', r.mysql.port, '3306', 'number')}
+      ${field('用户名', 'r-mysql-user', r.mysql.user, 'root')}
+      <div><label for="r-mysql-pass">数据库密码${saveDbPw ? '（将加密保存到还原后的任务）' : '（不保存）'}</label><input id="r-mysql-pass" type="password" value="${esc(S.restoreSecrets.mysql_password || '')}" autocomplete="new-password" placeholder="输入目标数据库密码"></div>
+    </div>
+    <div class="row-actions" style="margin-top:10px">
+      <button class="small" data-act="restore-test-mysql" ${S.busy.testMysql ? 'disabled' : ''}>${S.busy.testMysql ? '测试中…' : '测试 MySQL 连接'}</button>
+    </div>
+    ${r.mysql.testError ? `<div class="errbox" style="margin-top:8px">${esc(r.mysql.testError)}</div>` : ''}
+    ${r.mysql.testResult ? `<div class="okbox" style="margin-top:8px">已连通 MySQL ${esc(r.mysql.testResult.version)}。当前已有库：${esc((r.mysql.testResult.existing_databases || []).join(', ') || '（无业务库）')}</div>` : ''}
+  ` : '';
+
+  const agePanel = needAge ? `
+    <div class="sep"></div>
+    <h3>age 解密私钥（选中项包含 .age 加密文件）</h3>
+    <label for="r-age-key">粘贴私钥内容（含 AGE-SECRET-KEY-1... 行，仅本次解密使用，结束后立即清除）</label>
+    <textarea id="r-age-key" rows="3" class="mono" placeholder="AGE-SECRET-KEY-1...">${esc(S.restoreSecrets.age_identity || '')}</textarea>
+  ` : '';
+
+  const summaryParts = [];
+  if (ins.manifest_found && r.importConfig) summaryParts.push('还原任务配置');
+  if (selected.length) summaryParts.push(`恢复 ${selected.length} 个数据项`);
+
+  return `
+    <div class="panel">
+      <div class="inline" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <h2 style="margin:0">2. 选择恢复项与目标</h2>
+        <div class="row-actions">
+          ${r.planItems.length ? '<button class="small" data-act="restore-select-all">全选</button><button class="small" data-act="restore-select-none">全不选</button>' : ''}
+          <button class="small" data-act="restore-browse-remote" ${S.busy.restoreBrowse ? 'disabled' : ''}>${S.busy.restoreBrowse ? '加载中…' : (r.remotePick ? '收起云端浏览器' : '从云端手动添加路径…')}</button>
+        </div>
+      </div>
+      ${manifestCfg}
+      ${r.remotePick ? viewRemoteBrowser() : ''}
+      ${listHtml}
+      ${mysqlPanel}
+      ${agePanel}
+      <div class="sep"></div>
+      ${hasUnwritable ? '<div class="warnbox" style="margin-bottom:10px">有选中的文件恢复项指向不可写目录（如只读 /host），请先点「浏览」改选可写目录（如 /restore），或按需在 docker-compose.yml 挂载可写路径。</div>' : ''}
+      <div class="inline" style="justify-content:space-between;flex-wrap:wrap;gap:10px">
+        <div class="hint" style="margin:0">${summaryParts.length ? '即将执行：' + esc(summaryParts.join(' + ')) : '请至少勾选一项要恢复的内容'}</div>
+        <button class="primary" data-act="restore-start" ${S.busy.restoreStart || !summaryParts.length ? 'disabled' : ''}>${S.busy.restoreStart ? '正在启动…' : '开始灾难恢复'}</button>
+      </div>
+    </div>
+  `;
+}
+
+// 换机迁移设置：没勾的部分不发，后端只改本次新导入的任务。
+function buildImportRemap(r) {
+  const hasDump = r.jobRemap.some((j) => j.dump);
+  const useDb = r.remapMysql && hasDump;
+  return {
+    sources: r.remapSources
+      ? r.jobRemap
+        .filter((j) => j.fileBased)
+        .map((j) => ({ name: j.name, source: remapSourceFor(r, j).trim() }))
+        .filter((s) => s.source)
+      : [],
+    mysql_host: useDb ? ((r.mysql.host || '').trim() || null) : null,
+    mysql_port: useDb ? Number(r.mysql.port || 3306) : null,
+    mysql_user: useDb ? ((r.mysql.user || '').trim() || null) : null,
+    save_mysql_password: !!(useDb && r.saveMysqlPassword),
+  };
+}
+
+function viewRestoreItem(it) {
+  const encBadge = it.encrypted ? '<span class="badge warn">加密 .age</span>' : '';
+  const typeBadge = `<span class="badge">${esc(restoreKindLabel(it.kind))}</span>`;
+  const removeBtn = it.fromManifest ? '' : `<button class="small danger" data-act="restore-remove-item" data-id="${it.id}">移除</button>`;
+  let body = '';
+
+  if (it.enabled) {
+    if (it.kind === 'mirror' || it.kind === 'mysql_mirror') {
+      const wBadge = it.writable
+        ? '<span class="badge ok">目录可写</span>'
+        : '<span class="badge bad">不可写</span>';
+      body = `<div class="restore-item__body">
+        <div class="hint" style="margin-top:0">云端目录：<span class="mono">${esc(it.remote_dir)}</span>${it.remote_exists === false ? ' <span class="badge warn">云端未检测到该目录</span>' : ''}</div>
+        <label for="ri-target-${it.id}">本地恢复目标目录 ${wBadge}</label>
+        <div class="path-row">
+          <input id="ri-target-${it.id}" class="mono" value="${esc(it.target_dir || '')}" placeholder="/restore/目录名">
+          <button class="small" data-act="restore-pick-local" data-id="${it.id}">浏览</button>
+          <button class="small" data-act="restore-check-item" data-id="${it.id}">检测可写</button>
+        </div>
+        ${!it.writable && it.writable_reason ? `<div class="hint" style="color:var(--bad)">${esc(it.writable_reason)}</div>` : ''}
+        ${it.target_note ? `<div class="hint">${esc(it.target_note)}</div>` : ''}
+        <div class="grid2" style="margin-top:8px">
+          <div><label for="ri-sub-${it.id}">仅恢复子目录（留空为全部）</label><input id="ri-sub-${it.id}" class="mono" value="${esc(it.subdir || '')}" placeholder="例如 Mac/stm32"></div>
+          <div style="display:flex;align-items:flex-end">
+            <label class="check"><input type="checkbox" id="ri-ow-${it.id}" ${it.overwrite_same_size ? 'checked' : ''}>强制覆盖本地同大小文件（默认跳过以支持断点续跑）</label>
+          </div>
+        </div>
+        ${it.kind === 'mysql_mirror' ? '<div class="hint">MySQL 数据目录恢复前请先停止目标数据库，建议恢复到空目录。</div>' : ''}
+        ${it.fromManifest && it.jobName ? `<div class="hint">数据落到这个目录后，会回填任务「${esc(it.jobName)}」的文件索引（下方迁移设置里该任务的源目录需与这里一致）。</div>` : ''}
+      </div>`;
+    } else if (it.kind === 'archive' || it.kind === 'mysql_archive') {
+      const wBadge = it.writable
+        ? '<span class="badge ok">目录可写</span>'
+        : '<span class="badge bad">不可写</span>';
+      const verOpts = (it.versions || []).map((v) =>
+        `<option value="${esc(v.path)}" ${v.path === it.remote_file ? 'selected' : ''}>${esc(v.name)} (${fmtBytes(v.size)}${v.encrypted ? ' · 加密' : ''})</option>`
+      ).join('');
+      body = `<div class="restore-item__body">
+        <label for="ri-ver-${it.id}">选择云端归档版本</label>
+        ${verOpts ? `<select id="ri-ver-${it.id}">${verOpts}</select>` : `<div class="mono hint">${esc(it.remote_file || '未找到归档文件')}</div>`}
+        <label for="ri-target-${it.id}">解压目标目录 ${wBadge}</label>
+        <div class="path-row">
+          <input id="ri-target-${it.id}" class="mono" value="${esc(it.target_dir || '')}" placeholder="/restore/目录名">
+          <button class="small" data-act="restore-pick-local" data-id="${it.id}">浏览</button>
+          <button class="small" data-act="restore-check-item" data-id="${it.id}">检测可写</button>
+        </div>
+        ${!it.writable && it.writable_reason ? `<div class="hint" style="color:var(--bad)">${esc(it.writable_reason)}</div>` : ''}
+        ${it.target_note ? `<div class="hint">${esc(it.target_note)}</div>` : ''}
+        <div class="hint">${it.kind === 'mysql_archive' ? 'MySQL 数据目录请先停库并解压到空目录。' : '归档包内自带原顶层目录名，将直接流式解压到该目录下。'}</div>
+      </div>`;
+    } else if (it.kind === 'mysql_dump') {
+      const verOpts = (it.versions || []).map((v) =>
+        `<option value="${esc(v.path)}" ${v.path === it.remote_file ? 'selected' : ''}>${esc(v.name)} (${fmtBytes(v.size)}${v.encrypted ? ' · 加密' : ''})</option>`
+      ).join('');
+      body = `<div class="restore-item__body">
+        <label for="ri-ver-${it.id}">选择转储版本</label>
+        ${verOpts ? `<select id="ri-ver-${it.id}">${verOpts}</select>` : `<div class="mono hint">${esc(it.remote_file)}</div>`}
+        <div class="grid2" style="margin-top:8px">
+          <div><label for="ri-db-${it.id}">导入目标库名（可改名导入新库避免覆盖）</label><input id="ri-db-${it.id}" class="mono" value="${esc(it.database || '')}"></div>
+          <div style="display:flex;align-items:flex-end">
+            <label class="check"><input type="checkbox" id="ri-cdb-${it.id}" ${it.create_database ? 'checked' : ''}>目标库不存在时自动建库（utf8mb4）</label>
+          </div>
+        </div>
+      </div>`;
+    }
+  }
+
+  return `<div class="restore-item ${it.enabled ? 'selected' : ''}">
+    <div class="restore-item__head">
+      <label class="restore-item__title">
+        <input type="checkbox" id="ri-en-${it.id}" data-restore-toggle="${it.id}" ${it.enabled ? 'checked' : ''}>
+        ${typeBadge}
+        <span>${esc(it.label)}</span>
+        ${encBadge}
+      </label>
+      <div class="row-actions">${removeBtn}</div>
+    </div>
+    ${body}
+  </div>`;
+}
+
+function viewRemoteBrowser() {
+  const rp = S.restore.remotePick;
+  if (!rp) return '';
+  const dirs = (rp.dirs || []).map((d) => `
+    <div class="remote-entry">
+      <a href="#" data-act="remote-enter" data-path="${esc(d.path)}">📁 ${esc(d.name)}</a>
+      <button class="small" data-act="remote-add-mirror" data-path="${esc(d.path)}" data-name="${esc(d.name)}">作为镜像加入</button>
+    </div>`).join('');
+  const files = (rp.files || []).map((f) => {
+    let btn = '';
+    if (f.kind === 'archive') {
+      btn = `<button class="small" data-act="remote-add-archive" data-path="${esc(f.path)}" data-name="${esc(f.name)}" data-enc="${f.encrypted ? '1' : ''}">作为归档加入</button>`;
+    } else if (f.kind === 'mysql_dump') {
+      btn = `<button class="small" data-act="remote-add-sql" data-path="${esc(f.path)}" data-name="${esc(f.name)}" data-db="${esc(f.inferred_db || '')}" data-enc="${f.encrypted ? '1' : ''}">作为 MySQL 加入</button>`;
+    }
+    return `<div class="remote-entry">
+      <span class="mono">${esc(f.name)} <span class="hint">(${fmtBytes(f.size)})</span></span>
+      <div>${btn}</div>
+    </div>`;
+  }).join('');
+
+  return `<div class="remote-browser">
+    <div class="inline" style="justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+      <div><strong>云端目录：</strong><span class="mono">${esc(rp.path)}</span></div>
+      <div class="row-actions">
+        ${rp.parent ? `<button class="small" data-act="remote-enter" data-path="${esc(rp.parent)}">上一级</button>` : ''}
+        <button class="small" data-act="remote-add-mirror" data-path="${esc(rp.path)}" data-name="${esc(rp.path.split('/').pop() || 'restored')}">整个当前目录作为镜像加入</button>
+        <button class="small" data-act="remote-scan-mysql" data-path="${esc(rp.path)}" ${S.busy.scanMysql ? 'disabled' : ''}>${S.busy.scanMysql ? '扫描中…' : '按 MySQL 多库扫描此目录'}</button>
+        <button class="small" data-act="remote-close">关闭</button>
+      </div>
+    </div>
+    ${dirs || files ? dirs + files : '<p class="hint">该目录下没有文件或子目录。</p>'}
+  </div>`;
+}
+
+function viewRestoreRuns() {
+  const runs = S.restore.runs || [];
+  const rows = runs.map((r) => {
+    const st = r.stats || {};
+    const sum = r.summary || {};
+    const count = (sum.items || []).length;
+    const progress = st.items_total
+      ? `${st.items_done || 0}/${st.items_total} 项 · ${st.files_restored || 0} 文件 (${fmtBytes(st.bytes_restored)})${st.files_indexed ? ` · 回填索引 ${st.files_indexed}` : ''}`
+      : '—';
+    return `<tr>
+      <td class="mono">#${r.id}</td>
+      <td>${statusBadge(r.status, r.active && r.status === 'running')}</td>
+      <td class="mono">${esc(sum.root || '')}<div class="sortcell">${esc(sum.address || '')} · ${count} 项${sum.import_config ? ' + 配置' : ''}</div></td>
+      <td>${esc(progress)}</td>
+      <td>${esc(r.started_at_text || '')}</td>
+      <td class="error-cell" title="${esc(r.error || '')}">${esc(r.error ? truncateText(r.error, 40) : '—')}</td>
+      <td><div class="row-actions">
+        <button class="small" data-act="open-restore-log" data-id="${r.id}">日志</button>
+        ${r.active ? `<button class="small danger" data-act="stop-restore" data-id="${r.id}">停止</button>` : ''}
+      </div></td>
+    </tr>`;
+  }).join('');
+
+  const logBox = S.restore.log.restoreId ? `<div class="panel">
+    <div class="inline" style="justify-content:space-between">
+      <h2 style="margin:0">恢复 #${S.restore.log.restoreId} 实时日志</h2>
+      <div class="row-actions">
+        <button class="small" data-act="reload-restore-log">刷新</button>
+        <button class="small" data-act="close-restore-log">关闭</button>
+      </div>
+    </div>
+    <div class="log" id="restore-log-box">${esc(S.restore.log.text || '')}</div>
+  </div>` : '';
+
+  return `<div class="panel">
+    <div class="inline" style="justify-content:space-between;margin-bottom:10px">
+      <h2 style="margin:0">恢复记录</h2>
+      <button class="small" data-act="reload-restore-runs">刷新</button>
+    </div>
+    ${runs.length
+      ? `<div class="table-wrap"><table><thead><tr><th>#</th><th>状态</th><th>来源</th><th>进度</th><th>开始时间</th><th>说明</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
+      : '<p class="hint">还没有恢复记录。</p>'}
+  </div>${logBox}`;
+}
+
+async function loadRestoreRuns() {
+  try {
+    const res = await api('/restore/runs?limit=30');
+    S.restore.runs = res.items || [];
+  } catch (e) { /* 保留旧列表 */ }
+}
+
+async function openRestoreLog(id) {
+  snapshotForms();
+  clearInterval(S.restore.log.timer);
+  S.restore.log = { restoreId: id, offset: 0, timer: null, text: '' };
+  await loadRestoreRuns();
+  await pollRestoreLog();
+  render();
+  if (S.restore.log.restoreId && S.csrf) {
+    S.restore.log.timer = setInterval(pollRestoreLog, 2500);
+  }
+}
+
+async function pollRestoreLog() {
+  const id = S.restore.log.restoreId;
+  if (!id) return;
+  try {
+    const [logRes, runRes] = await Promise.all([
+      api(`/restore/runs/${id}/log?offset=${S.restore.log.offset}`),
+      api(`/restore/runs/${id}`),
+    ]);
+    if (S.restore.log.restoreId !== id) return;
+    S.restore.log.offset = logRes.offset;
+    if (logRes.text) S.restore.log.text += logRes.text;
+    const box = document.getElementById('restore-log-box');
+    if (box) {
+      const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 32;
+      box.textContent = S.restore.log.text;
+      if (atBottom) box.scrollTop = box.scrollHeight;
+    }
+    // 更新该条恢复记录的进度，并在进入终态时刷新配置列表
+    const idx = S.restore.runs.findIndex((x) => x.id === id);
+    const prevActive = idx >= 0 ? S.restore.runs[idx].active : true;
+    if (idx >= 0) S.restore.runs[idx] = runRes;
+    else S.restore.runs.unshift(runRes);
+    if (!runRes.active && prevActive) {
+      clearInterval(S.restore.log.timer);
+      S.restore.log.timer = null;
+      await loadAll();
+      render();
+    }
+  } catch (e) { /* 忽略短暂网络波动 */ }
+}
+
+function defaultWritableTarget(name) {
+  const shortcuts = (S.restore.inspect && S.restore.inspect.shortcuts) || [];
+  const w = shortcuts.find((s) => s.writable);
+  const safe = String(name || 'restored').replace(/[^\w一-龥.-]+/g, '_') || 'restored';
+  return w ? `${w.path.replace(/\/$/, '')}/${safe}` : `/restore/${safe}`;
+}
+
+async function checkSingleRestorePath(item) {
+  try {
+    const res = await api('/restore/check-path', 'POST', { paths: [item.target_dir || ''] });
+    const c = (res.checks || [])[0];
+    if (c) {
+      item.writable = !!c.writable;
+      item.writable_reason = c.reason || '';
+    }
+  } catch (e) {
+    item.writable = false;
+    item.writable_reason = e.message;
+  }
 }
 
 // ---------- 设置 ----------
@@ -1313,9 +2016,17 @@ const actions = {
     syncUrl(S.view);
     S.error = null;
     if (S.view === 'runs') await loadRuns();
+    if (S.view === 'restore') {
+      initRestoreDefaultMode();
+      await loadRestoreRuns();
+    }
     if (S.view !== 'runs' && S.log.timer) {
       clearInterval(S.log.timer);
       S.log = { runId: null, offset: 0, timer: null, text: '' };
+    }
+    if (S.view !== 'restore' && S.restore.log.timer) {
+      clearInterval(S.restore.log.timer);
+      S.restore.log.timer = null;
     }
     render();
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1328,6 +2039,7 @@ const actions = {
     try {
       await loadAll();
       if (S.view === 'runs') await loadRuns();
+      if (S.view === 'restore') await loadRestoreRuns();
       render();
       toast('数据已刷新');
     } catch (e) { toast(e.message, true); }
@@ -1604,6 +2316,355 @@ const actions = {
 
   'close-selftest'() { snapshotForms(); S.selftest = null; render(); },
 
+  async 'sync-manifest'(elm) {
+    const id = Number(elm.dataset.id);
+    const key = 'sync-' + id;
+    if (S.busy[key]) return;
+    S.busy[key] = true;
+    snapshotForms();
+    render();
+    try {
+      const res = await api(`/destinations/${id}/sync-manifest`, 'POST');
+      await loadAll();
+      toast(`配置清单已同步到 ${res.remote_path}`);
+    } catch (e) { toast(e.message, true); }
+    finally { S.busy[key] = false; render(); }
+  },
+
+  'restore-mode'(elm) {
+    snapshotRestoreForm();
+    S.restore.mode = elm.dataset.mode;
+    S.restore.inspect = null;
+    S.restore.inspectError = null;
+    S.restore.remotePick = null;
+    render();
+  },
+
+  async 'restore-inspect'() {
+    if (S.busy.restoreInspect) return;
+    snapshotRestoreForm();
+    S.busy.restoreInspect = true;
+    S.restore.inspectError = null;
+    render();
+    try {
+      const res = await api('/restore/inspect', 'POST', restoreConnPayload());
+      S.restore.inspect = res;
+      S.restore.remotePick = null;
+      buildPlanFromInspect(res);
+      toast(res.manifest_found ? '已读取云端配置清单' : '云盘已连通，请浏览目录选择要恢复的数据');
+    } catch (e) {
+      S.restore.inspect = null;
+      S.restore.inspectError = e.message;
+    } finally {
+      S.busy.restoreInspect = false;
+      render();
+    }
+  },
+
+  async 'restore-browse-remote'() {
+    if (S.busy.restoreBrowse) return;
+    snapshotRestoreForm();
+    if (S.restore.remotePick) {
+      S.restore.remotePick = null;
+      render();
+      return;
+    }
+    S.busy.restoreBrowse = true;
+    render();
+    try {
+      const res = await api('/restore/browse-remote', 'POST', Object.assign(restoreConnPayload(), {
+        path: S.restore.inspect ? S.restore.inspect.root : S.restore.root,
+      }));
+      S.restore.remotePick = res;
+    } catch (e) { toast(e.message, true); }
+    finally { S.busy.restoreBrowse = false; render(); }
+  },
+
+  async 'remote-enter'(elm) {
+    if (S.busy.restoreBrowse) return;
+    snapshotRestoreForm();
+    S.busy.restoreBrowse = true;
+    render();
+    try {
+      S.restore.remotePick = await api('/restore/browse-remote', 'POST', Object.assign(restoreConnPayload(), {
+        path: elm.dataset.path,
+      }));
+    } catch (e) { toast(e.message, true); }
+    finally { S.busy.restoreBrowse = false; render(); }
+  },
+
+  'remote-close'() {
+    snapshotRestoreForm();
+    S.restore.remotePick = null;
+    render();
+  },
+
+  async 'remote-add-mirror'(elm) {
+    snapshotRestoreForm();
+    const target = defaultWritableTarget(elm.dataset.name);
+    const item = {
+      id: S.restore.nextItemId++,
+      enabled: true,
+      kind: 'mirror',
+      label: elm.dataset.name || '目录镜像',
+      remote_dir: elm.dataset.path,
+      subdir: '',
+      target_dir: target,
+      writable: false,
+      writable_reason: '',
+      target_note: '',
+      overwrite_same_size: false,
+      remote_exists: true,
+      encrypted: false,
+      fromManifest: false,
+    };
+    await checkSingleRestorePath(item);
+    S.restore.planItems.push(item);
+    toast(`已添加目录镜像：${elm.dataset.path}`);
+    render();
+  },
+
+  async 'remote-add-archive'(elm) {
+    snapshotRestoreForm();
+    const name = elm.dataset.name || '归档';
+    const path = elm.dataset.path;
+    const enc = elm.dataset.enc === '1';
+    const target = defaultWritableTarget(name.replace(/\.tar\.zst(\.age)?$/, ''));
+    const item = {
+      id: S.restore.nextItemId++,
+      enabled: true,
+      kind: 'archive',
+      label: name,
+      remote_file: path,
+      versions: [{ name, path, size: 0, encrypted: enc }],
+      target_dir: target,
+      writable: false,
+      writable_reason: '',
+      target_note: '',
+      remote_exists: true,
+      encrypted: enc,
+      fromManifest: false,
+    };
+    await checkSingleRestorePath(item);
+    S.restore.planItems.push(item);
+    toast(`已添加归档：${name}`);
+    render();
+  },
+
+  'remote-add-sql'(elm) {
+    snapshotRestoreForm();
+    const name = elm.dataset.name || 'MySQL';
+    const path = elm.dataset.path;
+    const db = elm.dataset.db || 'restored_db';
+    const enc = elm.dataset.enc === '1';
+    S.restore.planItems.push({
+      id: S.restore.nextItemId++,
+      enabled: true,
+      kind: 'mysql_dump',
+      label: `MySQL / ${db}`,
+      sourceDb: db,
+      database: db,
+      create_database: true,
+      remote_file: path,
+      versions: [{ name, path, size: 0, encrypted: enc }],
+      remote_exists: true,
+      encrypted: enc,
+      fromManifest: false,
+    });
+    toast(`已添加 MySQL 转储：${db}`);
+    render();
+  },
+
+  async 'remote-scan-mysql'(elm) {
+    if (S.busy.scanMysql) return;
+    snapshotRestoreForm();
+    S.busy.scanMysql = true;
+    render();
+    try {
+      const res = await api('/restore/browse-remote', 'POST', Object.assign(restoreConnPayload(), {
+        path: elm.dataset.path,
+        detect_mysql: true,
+      }));
+      const dbs = res.databases || [];
+      if (!dbs.length) {
+        toast('该目录下未发现 .sql.zst[.age] 转储文件', true);
+      } else {
+        dbs.forEach((db) => {
+          const first = (db.versions || [])[0];
+          if (!first) return;
+          S.restore.planItems.push({
+            id: S.restore.nextItemId++,
+            enabled: true,
+            kind: 'mysql_dump',
+            label: `MySQL / ${db.database}`,
+            sourceDb: db.database,
+            database: db.database,
+            create_database: true,
+            remote_file: first.path,
+            versions: db.versions,
+            remote_exists: true,
+            encrypted: !!first.encrypted,
+            fromManifest: false,
+          });
+        });
+        toast(`已发现并加入 ${dbs.length} 个 MySQL 库`);
+      }
+    } catch (e) { toast(e.message, true); }
+    finally { S.busy.scanMysql = false; render(); }
+  },
+
+  'restore-remove-item'(elm) {
+    snapshotRestoreForm();
+    const id = Number(elm.dataset.id);
+    S.restore.planItems = S.restore.planItems.filter((it) => it.id !== id);
+    render();
+  },
+
+  'restore-select-all'() {
+    snapshotRestoreForm();
+    S.restore.planItems.forEach((it) => { it.enabled = true; });
+    render();
+  },
+
+  'restore-select-none'() {
+    snapshotRestoreForm();
+    S.restore.planItems.forEach((it) => { it.enabled = false; });
+    render();
+  },
+
+  async 'restore-check-item'(elm) {
+    snapshotRestoreForm();
+    const id = Number(elm.dataset.id);
+    const it = S.restore.planItems.find((x) => x.id === id);
+    if (!it) return;
+    await checkSingleRestorePath(it);
+    toast(it.writable ? '目标目录可写' : (it.writable_reason || '目标目录不可写'), !it.writable);
+    render();
+  },
+
+  async 'restore-pick-local'(elm) {
+    snapshotRestoreForm();
+    const id = Number(elm.dataset.id);
+    const it = S.restore.planItems.find((x) => x.id === id);
+    await loadLocalPicker((it && it.target_dir) || '', {
+      target: 'restore-item',
+      itemId: id,
+      preferWritable: true,
+    });
+  },
+
+  async 'restore-test-mysql'() {
+    if (S.busy.testMysql) return;
+    snapshotRestoreForm();
+    S.busy.testMysql = true;
+    S.restore.mysql.testResult = null;
+    S.restore.mysql.testError = null;
+    render();
+    try {
+      S.restore.mysql.testResult = await api('/restore/test-mysql', 'POST', {
+        host: S.restore.mysql.host,
+        port: Number(S.restore.mysql.port || 3306),
+        user: S.restore.mysql.user,
+        password: S.restoreSecrets.mysql_password || '',
+      });
+      toast('MySQL 连接正常');
+    } catch (e) {
+      S.restore.mysql.testError = e.message;
+    } finally {
+      S.busy.testMysql = false;
+      render();
+    }
+  },
+
+  async 'restore-start'() {
+    if (S.busy.restoreStart) return;
+    snapshotRestoreForm();
+    const r = S.restore;
+    const selected = r.planItems.filter((it) => it.enabled);
+    const importCfg = r.inspect && r.inspect.manifest_found && r.importConfig ? {
+      manifest: r.inspect.manifest,
+      job_names: null,
+      apply_policy: !!r.applyPolicy,
+      remap: buildImportRemap(r),
+    } : null;
+
+    const items = selected.map((it) => {
+      if (it.kind === 'mirror' || it.kind === 'mysql_mirror') {
+        return {
+          kind: 'mirror',
+          label: it.label,
+          remote_dir: it.remote_dir,
+          subdir: (it.subdir || '').trim() || null,
+          target_dir: (it.target_dir || '').trim(),
+          overwrite_same_size: !!it.overwrite_same_size,
+          job_name: it.fromManifest && it.jobName ? it.jobName : undefined,
+        };
+      }
+      if (it.kind === 'archive' || it.kind === 'mysql_archive') {
+        return {
+          kind: 'archive',
+          label: it.label,
+          remote_file: it.remote_file,
+          target_dir: (it.target_dir || '').trim(),
+          is_mysql_datadir: it.kind === 'mysql_archive',
+        };
+      }
+      return {
+        kind: 'mysql_dump',
+        label: it.label,
+        remote_file: it.remote_file,
+        host: (r.mysql.host || '').trim(),
+        port: Number(r.mysql.port || 3306),
+        user: (r.mysql.user || '').trim(),
+        database: (it.database || '').trim(),
+        create_database: !!it.create_database,
+      };
+    });
+
+    if (!importCfg && !items.length) {
+      toast('请至少勾选一项要恢复的内容', true);
+      return;
+    }
+
+    S.busy.restoreStart = true;
+    render();
+    try {
+      const payload = Object.assign(restoreConnPayload(), {
+        import_config: importCfg,
+        items,
+        mysql_password: S.restoreSecrets.mysql_password || undefined,
+        age_identity: (S.restoreSecrets.age_identity || '').trim() || undefined,
+      });
+      const res = await api('/restore/start', 'POST', payload);
+      toast(`恢复任务 #${res.id} 已启动`);
+      await openRestoreLog(res.id);
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      S.busy.restoreStart = false;
+      render();
+    }
+  },
+
+  'open-restore-log'(elm) { return openRestoreLog(Number(elm.dataset.id)); },
+  'close-restore-log'() {
+    snapshotRestoreForm();
+    clearInterval(S.restore.log.timer);
+    S.restore.log = { restoreId: null, offset: 0, timer: null, text: '' };
+    render();
+  },
+  async 'reload-restore-log'() { await pollRestoreLog(); render(); },
+  async 'reload-restore-runs'() { await loadRestoreRuns(); render(); },
+  async 'stop-restore'(elm) {
+    const id = Number(elm.dataset.id);
+    try {
+      await api(`/restore/runs/${id}/stop`, 'POST');
+      toast('已请求停止恢复任务');
+      await loadRestoreRuns();
+      render();
+    } catch (e) { toast(e.message, true); }
+  },
+
   'make-token'() {
     if (S.busy.makeToken) return;
     snapshotForms();
@@ -1757,29 +2818,72 @@ async function resetIndex(id) {
   finally { S.busy[key] = false; render(); }
 }
 
-async function loadLocalPicker(path) {
+async function loadLocalPicker(path, opts) {
   snapshotForms();
+  const prev = S.localPick || {};
+  const target = (opts && opts.target) || prev.target || 'job-source';
+  const itemId = opts && opts.itemId != null ? opts.itemId : prev.itemId;
+  const preferWritable = opts && opts.preferWritable != null ? opts.preferWritable : !!prev.preferWritable;
+  const q = new URLSearchParams();
+  if (path) q.set('path', path);
+  if (preferWritable) q.set('prefer_writable', '1');
   try {
-    const res = await api('/browse?path=' + encodeURIComponent(path));
-    S.localPick = { path: res.path, parent: res.parent, dirs: res.dirs || [] };
+    const res = await api('/browse?' + q.toString());
+    S.localPick = {
+      target,
+      itemId,
+      preferWritable,
+      path: res.path,
+      parent: res.parent,
+      dirs: res.dirs || [],
+      writable: !!res.writable,
+      writable_reason: res.writable_reason || '',
+      shortcuts: res.shortcuts || [],
+    };
     render();
-  } catch (e) { toast(e.message, true); }
+  } catch (e) {
+    // 若用户填的嵌套子目录尚不存在，退回探测默认可写目录
+    if (path && preferWritable) {
+      try {
+        const res = await api('/browse?prefer_writable=1');
+        S.localPick = {
+          target,
+          itemId,
+          preferWritable,
+          path: res.path,
+          parent: res.parent,
+          dirs: res.dirs || [],
+          writable: !!res.writable,
+          writable_reason: res.writable_reason || '',
+          shortcuts: res.shortcuts || [],
+        };
+        render();
+        return;
+      } catch (_) { /* 交给下方报错 */ }
+    }
+    toast(e.message, true);
+  }
 }
 
 function viewLocalPicker() {
   const p = S.localPick;
+  const isRestore = p.target === 'restore-item';
   const dirs = (p.dirs || []).map((d) =>
     `<div style="margin:4px 0"><a href="#" data-act="local-enter" data-path="${esc(d.path)}"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-2px;margin-right:4px"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>${esc(d.name)}</a></div>`
   ).join('') || '<p class="hint">没有子目录</p>';
+  const shortcutBtns = (p.shortcuts || []).map((sc) =>
+    `<button class="small" data-act="local-enter" data-path="${esc(sc.path)}">${esc(sc.label)}${sc.writable ? ' · 可写' : ' · 只读'}</button>`
+  ).join('');
   return `<div class="panel">
     <div class="inline" style="justify-content:space-between">
-      <h2 style="margin:0">选择源目录</h2>
+      <h2 style="margin:0">${isRestore ? '选择本地恢复目录' : '选择源目录'}</h2>
       <button class="small" data-act="local-close">关闭</button>
     </div>
-    <p class="hint mono">${esc(p.path)}</p>
+    <p class="hint mono">${esc(p.path)} ${p.writable ? '<span class="badge ok">可写</span>' : '<span class="badge warn">只读</span>'}</p>
+    ${isRestore && !p.writable && p.writable_reason ? `<div class="warnbox" style="margin-bottom:8px">${esc(p.writable_reason)}</div>` : ''}
     <div class="row-actions" style="margin-bottom:8px">
       ${p.parent ? `<button class="small" data-act="local-enter" data-path="${esc(p.parent)}">上一级</button>` : ''}
-      <button class="small" data-act="local-enter" data-path="/upload">投递目录 /upload</button>
+      ${shortcutBtns || '<button class="small" data-act="local-enter" data-path="/upload">投递目录 /upload</button>'}
       <button class="small primary" data-act="local-use" data-path="${esc(p.path)}">用这个目录</button>
     </div>
     ${dirs}
@@ -1800,9 +2904,18 @@ document.addEventListener('click', async (ev) => {
   if (act === 'local-use') {
     ev.preventDefault();
     snapshotForms();
-    if (S.jobForm) S.jobForm.options.source = elm.dataset.path;
-    const input = document.getElementById('f-source');
-    if (input) input.value = elm.dataset.path;
+    if (S.localPick && S.localPick.target === 'restore-item') {
+      const it = S.restore.planItems.find((x) => x.id === S.localPick.itemId);
+      if (it) {
+        it.target_dir = elm.dataset.path;
+        it.writable = !!S.localPick.writable;
+        it.writable_reason = S.localPick.writable_reason || '';
+      }
+    } else {
+      if (S.jobForm) S.jobForm.options.source = elm.dataset.path;
+      const input = document.getElementById('f-source');
+      if (input) input.value = elm.dataset.path;
+    }
     S.localPick = null;
     render();
     return;
@@ -1865,7 +2978,7 @@ document.addEventListener('change', async (ev) => {
     snapshotForms();
     const body = readJobForm();
     // 切换类型时保留基本信息和已有源目录；MySQL 的连库参数与普通目录参数互相独立。
-    const defaultExclude = ['@eaDir', '#recycle', '.DS_Store', 'Thumbs.db', '._*', '*.tmp', '*.part', '*.bmpart', 'qm_push.py', 'qm_push.ps1', 'qm_push.command', 'qm_push.cmd', '.qm-delete', '.stfolder', '.Trash*'];
+    const defaultExclude = ['@eaDir', '#recycle', '.DS_Store', 'Thumbs.db', '._*', '*.tmp', '*.part', '*.bmpart', '*.qmpart', 'qm_push.py', 'qm_push.ps1', 'qm_push.command', 'qm_push.cmd', '.qm-delete', '.stfolder', '.Trash*'];
     S.jobForm = Object.assign({}, S.jobForm, {
       name: body.name,
       destination_id: body.destination_id,
@@ -1901,6 +3014,10 @@ document.addEventListener('change', async (ev) => {
     snapshotForms();
     render();
   }
+  if (ev.target && (ev.target.dataset.restoreToggle || ['r-import-cfg', 'r-remap-src', 'r-remap-mysql'].includes(ev.target.id) || (ev.target.id && ev.target.id.startsWith('ri-ver-')))) {
+    snapshotRestoreForm();
+    render();
+  }
 });
 
 window.addEventListener('hashchange', async () => {
@@ -1909,9 +3026,17 @@ window.addEventListener('hashchange', async () => {
   snapshotForms();
   S.view = view;
   if (view === 'runs') await loadRuns();
+  if (view === 'restore') {
+    initRestoreDefaultMode();
+    await loadRestoreRuns();
+  }
   if (view !== 'runs' && S.log.timer) {
     clearInterval(S.log.timer);
     S.log = { runId: null, offset: 0, timer: null, text: '' };
+  }
+  if (view !== 'restore' && S.restore.log.timer) {
+    clearInterval(S.restore.log.timer);
+    S.restore.log.timer = null;
   }
   render();
 });
@@ -1932,6 +3057,10 @@ document.addEventListener('input', (ev) => {
     if (ev.target.value) S.destDraftSecrets.password = ev.target.value;
     else delete S.destDraftSecrets.password;
   }
+  if (ev.target && ev.target.id === 'r-token') S.restoreSecrets.token = ev.target.value;
+  if (ev.target && ev.target.id === 'r-pass') S.restoreSecrets.password = ev.target.value;
+  if (ev.target && ev.target.id === 'r-mysql-pass') S.restoreSecrets.mysql_password = ev.target.value;
+  if (ev.target && ev.target.id === 'r-age-key') S.restoreSecrets.age_identity = ev.target.value;
 });
 
 document.addEventListener('keydown', (ev) => {

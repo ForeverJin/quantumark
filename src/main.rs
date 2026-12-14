@@ -7,6 +7,7 @@ mod cd2;
 mod config;
 mod destination;
 mod jobs;
+mod manifest;
 mod model;
 mod runner;
 mod scheduler;
@@ -67,6 +68,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(n) => tracing::warn!("清理了 {n} 条上次被中断的运行记录"),
         Err(e) => tracing::error!("清理中断记录失败: {e}"),
     }
+    match store.fail_stale_restores() {
+        Ok(0) => {}
+        Ok(n) => tracing::warn!("清理了 {n} 条上次被中断的恢复记录"),
+        Err(e) => tracing::error!("清理中断恢复记录失败: {e}"),
+    }
 
     let sealer = Arc::new(Sealer::load_or_create(&cfg.key_path())?);
     let setup_code = ensure_admin(&store, &cfg)?;
@@ -113,7 +119,9 @@ async fn cd2_check(address: &str) -> Result<(), Box<dyn std::error::Error>> {
     let policy = model::Policy::default();
     let client = cd2::Cd2Client::new(
         address,
-        model::DestSecret::Token { token: String::new() },
+        model::DestSecret::Token {
+            token: String::new(),
+        },
         &policy,
     )?;
     let sys = client.system_info().await?;
@@ -137,7 +145,9 @@ async fn cd2_check(address: &str) -> Result<(), Box<dyn std::error::Error>> {
 ///   - 配了 QM_ADMIN_PASSWORD → 用它
 ///   - 否则生成一次性设置码打到日志里，首次进网页时输入
 fn ensure_admin(store: &Store, cfg: &Config) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    let existing = store.get_setting("admin_password_hash")?.unwrap_or_default();
+    let existing = store
+        .get_setting("admin_password_hash")?
+        .unwrap_or_default();
     if !existing.trim().is_empty() {
         return Ok(None);
     }
@@ -183,7 +193,9 @@ fn sweep_old_logs(cfg: &Config) {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
-        let Ok(modified) = meta.modified() else { continue };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
         if modified < cutoff && std::fs::remove_file(&path).is_ok() {
             removed += 1;
         }
