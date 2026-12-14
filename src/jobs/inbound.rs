@@ -245,6 +245,286 @@ pub fn now_secs() -> i64 {
     now()
 }
 
+// ---------- 多根目录转移脚本（“转移计划”） ----------
+//
+// 一台设备上常有多棵互不相干的目录树（例如 /user/file1/file2/file3 与 /user/code），
+// 而 qm_push.py 默认只按源目录名摊平到共享里，层级就丢了。这里不预建目录（入站队列每轮
+// 都会被 prune_empty_dirs 清空），也不生成可执行文件——只把“每个源映射到哪个 --subdir”
+// 算清楚，渲染成一段可以复制到客户端执行的 sh。客户端路径不落库、不进 options、不上云端
+// 清单（manifest 会把 options 原样写进 115）。
+
+/// 一次计划最多接受多少个源目录。
+pub const MAX_PLAN_SOURCES: usize = 20;
+/// 单个源路径的最大字节数。
+pub const MAX_PLAN_PATH_BYTES: usize = 1024;
+/// 单个路径段的最大字节数。
+pub const MAX_PLAN_SEGMENT_BYTES: usize = 255;
+/// 一次计划里所有源路径合计的最大字节数。
+pub const MAX_PLAN_TOTAL_BYTES: usize = 8 * 1024;
+/// 客户端共享挂载点的默认值（服务端不知道真实挂载点，界面里可改）。
+pub const DEFAULT_PLAN_MOUNT: &str = "/mnt/quantumark-inbox";
+
+/// 设备名必须能被 `qm_push.py` 接受（`CLIENT_RE = ^[A-Za-z0-9._-]+$`）。
+///
+/// **不 sanitize**：静默改名会改变设备身份（首段目录名），删除归属也随之改变。
+pub fn validate_device_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("设备名不能为空".into());
+    }
+    if name.len() > 64 {
+        return Err("设备名不能超过 64 字节".into());
+    }
+    if name == "." || name == ".." {
+        return Err("设备名不能是 . 或 ..".into());
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("设备名只能包含字母、数字、点、下划线、短横线（与 qm_push.py 一致）".into());
+    }
+    Ok(())
+}
+
+/// 把一行输入规范成 POSIX 绝对路径。`label` 只用于错误信息。
+fn normalize_abs_input(line: &str, label: &str) -> Result<String, String> {
+    // 先去掉首尾空白/CRLF/BOM，再剥成对的双引号（资源管理器“复制为路径”会带）。
+    // 类型判断（~、盘符、相对路径）在清理之后做，避免 `"D:\x"` 这种带引号形式漏过。
+    let mut text = line.trim().trim_matches('\u{feff}').trim();
+    if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
+        text = text[1..text.len() - 1].trim();
+    }
+    if text.is_empty() {
+        return Err(format!("{label}为空"));
+    }
+    // 内部的换行/制表符不能留：它们会打断一行命令。
+    if text.chars().any(char::is_control) {
+        return Err(format!("{label}含控制字符（换行、制表符等）"));
+    }
+    if text.contains('\\') {
+        return Err(format!(
+            "{label}必须是 POSIX 路径（不能含反斜杠）；Windows 请用 qm_push.ps1"
+        ));
+    }
+    if text.starts_with('~') {
+        return Err(format!("{label}不能用 ~，请写绝对路径"));
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!("{label}必须是 POSIX 绝对路径（不能是盘符路径）"));
+    }
+    if !text.starts_with('/') {
+        return Err(format!("{label}要以 / 开头的绝对路径"));
+    }
+    // 去重斜杠同时完成“末尾斜杠 / 双斜杠”的规范化。
+    let segments: Vec<&str> = text.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return Err(format!("{label}不能是根目录"));
+    }
+    for seg in &segments {
+        if *seg == "." || *seg == ".." {
+            return Err(format!("{label}不能包含 . 或 .. 路径段"));
+        }
+        if seg.len() > MAX_PLAN_SEGMENT_BYTES {
+            return Err(format!("{label}有一段超过 {MAX_PLAN_SEGMENT_BYTES} 字节"));
+        }
+    }
+    let normalized = format!("/{}", segments.join("/"));
+    if normalized.len() > MAX_PLAN_PATH_BYTES {
+        return Err(format!("{label}超过 {MAX_PLAN_PATH_BYTES} 字节"));
+    }
+    Ok(normalized)
+}
+
+/// 源目录输入 → 规范化的 POSIX 绝对路径。
+pub fn normalize_source_input(line: &str) -> Result<String, String> {
+    normalize_abs_input(line, "源目录")
+}
+
+/// 客户端共享挂载点 → 规范化的 POSIX 绝对路径。
+pub fn normalize_mount_input(line: &str) -> Result<String, String> {
+    normalize_abs_input(line, "客户端共享挂载点")
+}
+
+/// 源路径 → 共享里的 `--subdir`：去掉开头 `/`，逐段校验。
+///
+/// `--subdir` 只能由源路径派生，不接受用户自由文本——这样“云端层级 = 源端层级”由构造
+/// 保证，而不是靠用户填对。
+pub fn derive_subdir(source: &str) -> Result<String, String> {
+    if !source.starts_with('/') {
+        return Err("源目录要以 / 开头".into());
+    }
+    // `is_safe_rel` 本身不拒控制字符，这里单独拦一次。
+    if source.chars().any(char::is_control) {
+        return Err("源目录含控制字符".into());
+    }
+    let subdir = source.trim_start_matches('/');
+    if subdir.is_empty() {
+        return Err("源目录不能是根目录".into());
+    }
+    if subdir
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err("源目录不能包含空段、. 或 ..".into());
+    }
+    if subdir.split('/').next() == Some(super::TOMBSTONE_NAME) {
+        return Err(format!("源目录首段不能是 {}", super::TOMBSTONE_NAME));
+    }
+    if !super::mirror::is_safe_rel(subdir) {
+        return Err("源目录不是合法的共享内相对路径".into());
+    }
+    Ok(subdir.to_string())
+}
+
+/// 校验源目录列表并给出每个源对应的 `--subdir`。
+///
+/// 入参是 `(行号, 规范化后的绝对路径)`；行号只用于报错定位，**错误信息不回显路径**。
+/// 同一份清单键 `dest::client/subdir`（见 `qm_push.py`）对应一个源，所以两个源映射到
+/// 同一子目录（或互为上下级）必须拒绝——否则它们会把对方的文件判成“已删除”。
+pub fn check_sources(sources: &[(usize, String)]) -> Result<Vec<String>, String> {
+    if sources.len() > MAX_PLAN_SOURCES {
+        return Err(format!("一次最多 {MAX_PLAN_SOURCES} 个源目录"));
+    }
+    let mut out: Vec<String> = Vec::with_capacity(sources.len());
+    let mut seen: Vec<(usize, String)> = Vec::with_capacity(sources.len());
+    let mut total: usize = 0;
+    for (line, source) in sources {
+        total += source.len();
+        let subdir = derive_subdir(source)?;
+        let lower = subdir.to_lowercase();
+        for (prev_line, prev_lower) in &seen {
+            if *prev_lower == lower {
+                return Err(format!(
+                    "第 {line} 行与第 {prev_line} 行映射到同一目录，请为每个源保留不同的层级"
+                ));
+            }
+            if lower.starts_with(&format!("{prev_lower}/"))
+                || prev_lower.starts_with(&format!("{lower}/"))
+            {
+                return Err(format!(
+                    "第 {line} 行与第 {prev_line} 行互为上级/下级目录，只保留其中一个源"
+                ));
+            }
+        }
+        seen.push((*line, lower));
+        out.push(subdir);
+    }
+    if total > MAX_PLAN_TOTAL_BYTES {
+        return Err(format!("所有源目录合计超过 {MAX_PLAN_TOTAL_BYTES} 字节"));
+    }
+    Ok(out)
+}
+
+/// POSIX 单引号转义。
+///
+/// 用转义而不是字符白名单：单引号里的 `$`、反引号、`'` 本身都安全，白名单反而会误伤
+/// 合法的路径字符。控制字符无法安全地放进一行脚本，直接拒绝。
+pub fn sh_quote(text: &str) -> Result<String, String> {
+    if text.chars().any(char::is_control) {
+        return Err("路径含控制字符，拒绝生成脚本".into());
+    }
+    Ok(format!("'{}'", text.replace('\'', "'\\''")))
+}
+
+/// 渲染客户端转移脚本。
+///
+/// 故意**不用 `set -e`**：一台设备有多棵树时，第一棵失败不应挡住后面的树。每个源独立
+/// 执行，最终退出码取最大值（2 > 1 > 0），保留 `qm_push.py` 的失败语义。
+pub fn render_script(
+    queue_subdir: &str,
+    device: &str,
+    mount: &str,
+    sources: &[String],
+    when: &str,
+) -> Result<String, String> {
+    validate_device_name(device)?;
+    if !super::mirror::is_safe_rel(queue_subdir) {
+        return Err("队列子目录不合法".into());
+    }
+    let dest = format!(
+        "{}/{}",
+        mount.trim_end_matches('/'),
+        queue_subdir.trim_matches('/')
+    );
+
+    let mut out = String::new();
+    out.push_str("#!/bin/sh\n");
+    out.push_str(&format!(
+        "# 由 quantumark 生成：队列 {queue_subdir} / 设备 {device} / {when}\n"
+    ));
+    out.push_str("# 退出码 0 只表示文件写进了共享队列，不代表已到 115。\n");
+    out.push_str("# 先看会传什么：给任一命令加 --dry-run；小文件多时可加 --jobs 16。\n");
+    out.push_str("set -u\n");
+    out.push_str(&format!("DEST={}\n", sh_quote(&dest)?));
+    out.push_str(&format!("CLIENT={}\n", sh_quote(device)?));
+    out.push_str("QM_PUSH=\"${QM_PUSH:-./qm_push.py}\"\n");
+    out.push_str("if [ ! -d \"$DEST\" ]; then echo \"投递目录不存在：$DEST\" >&2; exit 2; fi\n");
+    out.push_str(
+        "if [ ! -f \"$QM_PUSH\" ]; then echo \"找不到 qm_push.py（可用 QM_PUSH 指定）\" >&2; exit 2; fi\n",
+    );
+    out.push_str("# 一个源失败不挡住后面的源；退出码取最大值（2 > 1 > 0）。\n");
+    out.push_str("rc=0\n");
+    for source in sources {
+        let subdir = derive_subdir(source)?;
+        out.push_str(&format!("echo {}\n", sh_quote(&format!("==> {source}"))?));
+        out.push_str(&format!(
+            "python3 \"$QM_PUSH\" --src {} --dest \"$DEST\" --client \"$CLIENT\" --subdir {}; s=$?; [ \"$s\" -gt \"$rc\" ] && rc=$s\n",
+            sh_quote(source)?,
+            sh_quote(&subdir)?
+        ));
+    }
+    out.push_str("exit $rc\n");
+    Ok(out)
+}
+
+/// 云端路径前缀：`<远端目录>/<设备>/<源绝对路径>/`，用于页面预览。
+pub fn planned_prefix(remote_dir: &str, device: &str, subdir: &str) -> String {
+    format!(
+        "{}/{}/{}/",
+        remote_dir.trim_end_matches('/'),
+        device,
+        subdir.trim_matches('/')
+    )
+}
+
+/// 队列在共享里的子目录：`<全局投递目录>/<队列子目录>` 中的那一段。
+///
+/// 推导不出来时回退到源目录的 basename（与 `build_inbound_options` 的派生规则一致）。
+pub fn queue_subdir_of(source: &str, global_path: &str) -> String {
+    let src = source.trim_end_matches('/');
+    let base = global_path.trim_end_matches('/');
+    if !base.is_empty() {
+        if let Some(rest) = src.strip_prefix(&format!("{base}/")) {
+            let rest = rest.trim_matches('/');
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    src.rsplit('/').next().unwrap_or_default().to_string()
+}
+
+/// 源路径的各段里，哪些命中排除规则（`*.part`、`@eaDir` 这类）。
+///
+/// 只是提示：这些名字的真实文件本来就会被服务端排除，用户需要知道“这棵树不会完整备份”。
+pub fn excluded_segments(subdir: &str, excludes: &[String]) -> Vec<String> {
+    let mut builder = globset::GlobSetBuilder::new();
+    for pattern in excludes {
+        if let Ok(glob) = globset::Glob::new(pattern) {
+            builder.add(glob);
+        }
+    }
+    let Ok(set) = builder.build() else {
+        return Vec::new();
+    };
+    subdir
+        .split('/')
+        .filter(|seg| !seg.is_empty() && set.is_match(*seg))
+        .map(str::to_string)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,5 +680,190 @@ mod tests {
         let c = encode_cursor(-15, "a/b:c.txt");
         assert_eq!(decode_cursor(&c), Some((-15, "a/b:c.txt".to_string())));
         assert_eq!(decode_cursor("坏游标"), None);
+    }
+
+    // ---------- 多根目录转移脚本 ----------
+
+    #[test]
+    fn 设备名只接受_push脚本允许的字符() {
+        for ok in ["armbian", "PC-01", "laptop_jin", "a.b", "x"] {
+            assert!(validate_device_name(ok).is_ok(), "{ok} 应该被接受");
+        }
+        for bad in ["", ".", "..", "a b", "中文", "a/b", "a\\b", "a:b", "a$b"] {
+            assert!(validate_device_name(bad).is_err(), "{bad:?} 应该被拒绝");
+        }
+        assert!(validate_device_name(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn 源路径规范化并拒绝非_posix_输入() {
+        // 末尾斜杠、双斜杠、空白、成对双引号都规范化掉
+        assert_eq!(normalize_source_input("/user/code/").unwrap(), "/user/code");
+        assert_eq!(
+            normalize_source_input("  /user//code  ").unwrap(),
+            "/user/code"
+        );
+        assert_eq!(
+            normalize_source_input("\"/user/file1\"").unwrap(),
+            "/user/file1"
+        );
+        assert_eq!(
+            normalize_source_input("/user/code\r\n").unwrap(),
+            "/user/code"
+        );
+
+        for bad in [
+            "~/x",
+            "./x",
+            "../x",
+            "D:\\x",
+            "D:x",
+            "/a\\b",
+            "user/code",
+            "/",
+            "/a/../b",
+            "/a/./b",
+            "/a\tb",
+            "/a\nb",
+        ] {
+            assert!(normalize_source_input(bad).is_err(), "{bad:?} 应该被拒绝");
+        }
+        assert!(normalize_source_input(&format!("/{}", "a".repeat(300))).is_err());
+    }
+
+    #[test]
+    fn 子目录只能由源路径派生() {
+        assert_eq!(derive_subdir("/user/code").unwrap(), "user/code");
+        assert_eq!(
+            derive_subdir("/user/file1/file2/file3").unwrap(),
+            "user/file1/file2/file3"
+        );
+        for bad in [
+            "/",
+            "user/code",
+            "/a//b",
+            "/a/../b",
+            "/a/./b",
+            "/.qm-delete/x",
+            "/a\tb",
+        ] {
+            assert!(derive_subdir(bad).is_err(), "{bad:?} 应该被拒绝");
+        }
+    }
+
+    #[test]
+    fn 源列表拒绝重复_前缀重叠与大小写冲突() {
+        let ok = check_sources(&[
+            (1, "/user/file1/file2/file3".into()),
+            (2, "/user/code".into()),
+        ])
+        .unwrap();
+        assert_eq!(ok, vec!["user/file1/file2/file3", "user/code"]);
+
+        for (label, list) in [
+            (
+                "完全重复",
+                vec![(1, "/user/code".into()), (2, "/user/code".into())],
+            ),
+            (
+                "大小写重复",
+                vec![(1, "/user/code".into()), (2, "/User/Code".into())],
+            ),
+            (
+                "互为上下级",
+                vec![(1, "/user".into()), (2, "/user/code".into())],
+            ),
+            (
+                "反过来的上下级",
+                vec![(1, "/user/code".into()), (2, "/user".into())],
+            ),
+        ] {
+            let err = check_sources(&list).unwrap_err();
+            assert!(!err.is_empty(), "{label} 应该被拒绝");
+        }
+    }
+
+    #[test]
+    fn 源数量与总长度有上限() {
+        let many: Vec<(usize, String)> = (0..=MAX_PLAN_SOURCES)
+            .map(|i| (i + 1, format!("/s{i}")))
+            .collect();
+        assert!(check_sources(&many).is_err());
+
+        let big: Vec<(usize, String)> = (0..10)
+            .map(|i| (i + 1, format!("/{}-{i}", "a".repeat(900))))
+            .collect();
+        assert!(check_sources(&big).is_err());
+    }
+
+    #[test]
+    fn 单引号转义覆盖所有特殊字符() {
+        assert_eq!(sh_quote("/user/code").unwrap(), "'/user/code'");
+        assert_eq!(sh_quote("a b").unwrap(), "'a b'");
+        assert_eq!(sh_quote("$(id)").unwrap(), "'$(id)'");
+        assert_eq!(sh_quote("`id`").unwrap(), "'`id`'");
+        assert_eq!(sh_quote("a;b").unwrap(), "'a;b'");
+        assert_eq!(sh_quote("it's").unwrap(), "'it'\\''s'");
+        // 控制字符没法安全放进一行脚本
+        for bad in ["a\nb", "a\rb", "a\tb", "a\0b"] {
+            assert!(sh_quote(bad).is_err(), "{bad:?} 应该被拒绝");
+        }
+    }
+
+    #[test]
+    fn 渲染的脚本逐源执行且不用_set_e() {
+        let mount = DEFAULT_PLAN_MOUNT;
+        let sources = vec![
+            "/user/file1/file2/file3".to_string(),
+            "/user/code".to_string(),
+        ];
+        let script = render_script("jin-nas", "armbian", mount, &sources, "2026-12-14").unwrap();
+
+        assert!(!script.contains("set -e"), "不能用 set -e 挡住后面的源");
+        assert!(script.contains("DEST='/mnt/quantumark-inbox/jin-nas'\n"));
+        assert!(script.contains("CLIENT='armbian'\n"));
+        assert!(script.contains("--subdir 'user/file1/file2/file3'"));
+        assert!(script.contains("--subdir 'user/code'"));
+        // 每个源一行 python3，退出码取最大值
+        let cmds: Vec<&str> = script
+            .lines()
+            .filter(|l| l.starts_with("python3 "))
+            .collect();
+        assert_eq!(cmds.len(), 2);
+        for line in &cmds {
+            assert!(line.contains("s=$?; [ \"$s\" -gt \"$rc\" ] && rc=$s"));
+        }
+        assert!(script.trim_end().ends_with("exit $rc"));
+        assert!(script.contains("不代表已到 115"));
+    }
+
+    #[test]
+    fn 渲染前再校验设备名与队列子目录() {
+        let src = vec!["/user/code".to_string()];
+        assert!(render_script("jin-nas", "a b", "/mnt/inbox", &src, "t").is_err());
+        assert!(render_script("../x", "armbian", "/mnt/inbox", &src, "t").is_err());
+        assert!(
+            render_script("jin-nas", "armbian", "/mnt/inbox", &["/a/../b".into()], "t").is_err()
+        );
+    }
+
+    #[test]
+    fn 云端前缀与队列子目录推导() {
+        assert_eq!(
+            planned_prefix("/115open/backup/inbox", "armbian", "user/file1"),
+            "/115open/backup/inbox/armbian/user/file1/"
+        );
+        assert_eq!(queue_subdir_of("/upload/jin-nas", "/upload"), "jin-nas");
+        assert_eq!(queue_subdir_of("/upload/jin-nas/", "/upload/"), "jin-nas");
+        // 不在全局投递目录下时回退到 basename
+        assert_eq!(queue_subdir_of("/other/q1", "/upload"), "q1");
+    }
+
+    #[test]
+    fn 源路径命中排除规则时给出提示() {
+        let excludes = crate::model::default_excludes();
+        let hits = excluded_segments("user/@eaDir/code", &excludes);
+        assert_eq!(hits, vec!["@eaDir".to_string()]);
+        assert!(excluded_segments("user/file1/code", &excludes).is_empty());
     }
 }

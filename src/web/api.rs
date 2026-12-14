@@ -23,14 +23,15 @@ use crate::jobs::restore::{
 };
 use crate::manifest::{self, Manifest};
 use crate::model::{
-    ArchiveOptions, DestConfig, DestSecret, DestinationRow, JobKind, JobSecret, MirrorOptions,
-    MysqlOptions, Policy, RestoreRow, RunRow,
+    ArchiveOptions, DestConfig, DestSecret, DestinationRow, InboundOptions, InboundSource, JobKind,
+    JobSecret, MirrorOptions, MysqlOptions, Policy, RestoreRow, RunRow,
 };
 use crate::runner::get_cooldown;
 use crate::store::now;
 
 // ---------- 错误 ----------
 
+#[derive(Debug)]
 pub struct ApiError(String);
 
 impl From<String> for ApiError {
@@ -729,36 +730,14 @@ fn normalize_options(kind: JobKind, value: &Value) -> ApiResult<String> {
                 ));
             }
             if let Some(inbound) = &opts.inbound {
-                // 入站任务必须能排空队列。这里只报错、不替用户改写：
-                // 静默打开「上传后删本地」会让一个字段把用户源目录变成删除目标。
-                if !opts.delete_local {
+                // 兜底校验：正常路径由「多设备入站」页构造（`build_inbound_options`），
+                // 这里的错误只会被旧客户端或手工构造的请求看到。
+                if !opts.delete_local || opts.sync_delete || opts.local_trash.is_some() {
                     return Err(ApiError(
-                        "多设备入站任务必须开启「上传后删除本地」（队列要能排空）".into(),
+                        "内部错误：入站任务参数不一致（请从「多设备入站」页编辑）".into(),
                     ));
                 }
-                if opts.sync_delete {
-                    return Err(ApiError(
-                        "多设备入站任务不能开启「同步删除云端」（队列不包含源端完整列表）"
-                            .into(),
-                    ));
-                }
-                if opts
-                    .local_trash
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some()
-                {
-                    return Err(ApiError(
-                        "多设备入站任务不支持「移到本地回收目录」（队列必须排空）".into(),
-                    ));
-                }
-                if inbound.isolate_after == 0 || inbound.isolate_after > 20 {
-                    return Err(ApiError("隔离阈值要在 1–20 之间".into()));
-                }
-                if inbound.pressure_batch == 0 || inbound.pressure_batch > 512 {
-                    return Err(ApiError("受压时的批量要在 1–512 之间".into()));
-                }
+                inbound.validate().map_err(ApiError)?;
             }
             if let Some(trash) = opts
                 .local_trash
@@ -1074,8 +1053,7 @@ pub async fn reset_index(
     state.store.clear_dirs(id)?;
     // 入站任务：失败隔离与单轮游标也一起清掉，否则重置后首轮会从队列中间开始、
     // 且被隔离的文件仍然传不了。删除账本不清——未终态请求是客户端仍然有效的删除意图。
-    let _ = state.store.clear_inbound_failures(id);
-    let _ = state.store.delete_setting(&format!("inbound_cursor_{id}"));
+    reset_inbound_state(&state.store, id);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1124,6 +1102,246 @@ fn inbound_job(state: &AppState, id: i64) -> ApiResult<(crate::model::JobRow, Mi
     Ok((job, opts))
 }
 
+/// 源目录换过之后，相对路径的含义就变了：单轮游标和失败隔离都得清掉。
+/// 设备表**不**清——设备名是投递目录的第一层，和队列子目录无关。
+fn reset_inbound_state(store: &crate::store::Store, id: i64) {
+    let _ = store.clear_inbound_failures(id);
+    let _ = store.delete_setting(&format!("inbound_cursor_{id}"));
+}
+
+/// 队列在共享里的子目录：留空时按队列名派生。
+///
+/// 投递目录的第一层就是设备名，所以每个队列必须有自己的子目录——否则两个队列
+/// 共用一个源目录时会互相把对方的文件传走删掉。
+fn inbound_queue_subdir(subdir: Option<&str>, queue_name: &str) -> ApiResult<String> {
+    let raw = subdir.map(str::trim).filter(|s| !s.is_empty());
+    let seg = match raw {
+        Some(s) => s.trim_matches('/').to_string(),
+        None => crate::jobs::restore::sanitize_dir_segment(queue_name),
+    };
+    if !mirror::is_safe_rel(&seg) {
+        return Err(ApiError(
+            "队列子目录不能是绝对路径，也不能包含 .. 或空段".into(),
+        ));
+    }
+    Ok(seg)
+}
+
+/// 构造一个**自洽**的入站任务参数：删除相关的三个开关由这里写死，不接受调用方传入。
+///
+/// 存库形态仍是 `kind='mirror'` + `options.inbound`，执行路径（`jobs/mirror.rs` 的
+/// inbound 分支）完全不变；全局入站源只提供新建时的默认路径与默认参数。
+fn build_inbound_options(
+    global: &InboundSource,
+    subdir: Option<&str>,
+    queue_name: &str,
+    exclude: Option<Vec<String>>,
+    inbound: Option<InboundOptions>,
+) -> ApiResult<MirrorOptions> {
+    let base = global.path.trim().trim_end_matches('/');
+    if !base.starts_with('/') || base.len() < 2 {
+        return Err(ApiError(
+            "投递目录要写容器内的绝对路径，例如 /upload".into(),
+        ));
+    }
+    let seg = inbound_queue_subdir(subdir, queue_name)?;
+    let params = inbound.unwrap_or_else(|| global.defaults.clone());
+    params.validate().map_err(ApiError)?;
+    Ok(MirrorOptions {
+        source: format!("{base}/{seg}"),
+        include: Vec::new(),
+        exclude: exclude.unwrap_or_else(crate::model::default_excludes),
+        sync_delete: false,
+        skip_adopt: false,
+        delete_local: true,
+        local_trash: None,
+        inbound: Some(params),
+    })
+}
+
+pub async fn inbound_source_get(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let source = state.store.inbound_source();
+    let check = source
+        .as_ref()
+        .map(|s| check_dir_writable(&s.path))
+        .unwrap_or_else(|| check_dir_writable(""));
+    Ok(Json(json!({
+        "source": source,
+        "writable": check,
+        "shortcuts": detect_local_shortcuts(),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct InboundSourceInput {
+    path: String,
+    #[serde(default)]
+    defaults: Option<InboundOptions>,
+}
+
+pub async fn inbound_source_put(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<InboundSourceInput>,
+) -> ApiResult<Json<Value>> {
+    let path = input.path.trim().trim_end_matches('/').to_string();
+    if !path.starts_with('/') || path.len() < 2 {
+        return Err(ApiError(
+            "投递目录要写容器内的绝对路径，例如 /upload".into(),
+        ));
+    }
+    // 队列要能排空：目录必须存在且可写，否则上传成功后删不掉本地文件。
+    let check = check_dir_writable(&path);
+    if !check.writable {
+        return Err(ApiError(format!(
+            "投递目录不可写：{}",
+            check.reason.unwrap_or_else(|| "未知原因".into())
+        )));
+    }
+    let defaults = input.defaults.unwrap_or_default();
+    defaults.validate().map_err(ApiError)?;
+    state.store.set_inbound_source(&InboundSource {
+        path: path.clone(),
+        defaults,
+    })?;
+    Ok(Json(json!({ "ok": true, "path": path })))
+}
+
+pub async fn inbound_source_delete(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    // 队列编辑要用全局源（新队列的路径与默认参数都从它来）。留着队列却删掉源，
+    // 用户会发现队列能跑、点编辑却报「先配置投递目录」——不如直接说清楚。
+    let queues = state
+        .store
+        .list_jobs()?
+        .into_iter()
+        .filter(|j| inbound_options(j).is_ok())
+        .count();
+    if queues > 0 {
+        return Err(ApiError(format!(
+            "还有 {queues} 个队列在用这个投递目录，请先删除它们"
+        )));
+    }
+    state.store.clear_inbound_source()?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub struct InboundJobInput {
+    name: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    destination_id: i64,
+    remote_dir: String,
+    #[serde(default)]
+    cron: Option<String>,
+    /// 队列在共享里的子目录；留空 = 由队列名派生
+    #[serde(default)]
+    subdir: Option<String>,
+    #[serde(default)]
+    exclude: Option<Vec<String>>,
+    /// 覆盖全局默认参数；留空 = 用当前全局默认值
+    #[serde(default)]
+    inbound: Option<InboundOptions>,
+}
+
+fn prepare_inbound_job(
+    state: &AppState,
+    input: &InboundJobInput,
+) -> ApiResult<(PreparedJob, MirrorOptions)> {
+    let name = input.name.trim().to_string();
+    if name.is_empty() {
+        return Err(ApiError("队列名称不能为空".into()));
+    }
+    let global = state
+        .store
+        .inbound_source()
+        .ok_or_else(|| ApiError("请先在「多设备入站」页配置投递目录".into()))?;
+    let remote_dir = validate_remote_dir(state, input.destination_id, &input.remote_dir)?;
+    let cron = input
+        .cron
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(expr) = &cron {
+        crate::scheduler::parse(expr).map_err(|e| ApiError(format!("cron 表达式无效: {e}")))?;
+    }
+    let opts = build_inbound_options(
+        &global,
+        input.subdir.as_deref(),
+        &name,
+        input.exclude.clone(),
+        input.inbound.clone(),
+    )?;
+    let options_json = serde_json::to_string(&opts).map_err(|e| ApiError(e.to_string()))?;
+    Ok((
+        PreparedJob {
+            name,
+            enabled: input.enabled,
+            kind: JobKind::Mirror,
+            destination_id: input.destination_id,
+            remote_dir,
+            cron,
+            keep: None,
+            options_json,
+            secret_sealed: None,
+        },
+        opts,
+    ))
+}
+
+pub async fn create_inbound_job(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<InboundJobInput>,
+) -> ApiResult<Json<Value>> {
+    let (job, _) = prepare_inbound_job(&state, &input)?;
+    let id = state
+        .store
+        .insert_job(
+            &job.name,
+            job.enabled,
+            job.kind.as_str(),
+            job.destination_id,
+            &job.remote_dir,
+            job.cron.as_deref(),
+            job.keep,
+            &job.options_json,
+            job.secret_sealed.as_deref(),
+        )
+        .map_err(friendly_unique)?;
+    Ok(Json(json!({ "id": id })))
+}
+
+pub async fn update_inbound_job(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(input): Json<InboundJobInput>,
+) -> ApiResult<Json<Value>> {
+    if state.runner.is_active(id).await {
+        return Err(ApiError("任务正在运行，先停止再改".into()));
+    }
+    let (old_job, old_opts) = inbound_job(&state, id)?;
+    let (job, opts) = prepare_inbound_job(&state, &input)?;
+    // 队列名换了或子目录换了 → 源目录变了，游标与失败隔离作废
+    if old_job.name != job.name || old_opts.source != opts.source {
+        reset_inbound_state(&state.store, id);
+    }
+    state
+        .store
+        .update_job(
+            id,
+            &job.name,
+            job.enabled,
+            job.destination_id,
+            &job.remote_dir,
+            job.cron.as_deref(),
+            job.keep,
+            &job.options_json,
+            job.secret_sealed.as_deref(),
+        )
+        .map_err(friendly_unique)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
 fn fmt_ts_opt(ts: Option<i64>) -> Option<String> {
     ts.map(fmt_ts)
 }
@@ -1150,6 +1368,8 @@ pub async fn inbound_overview(State(state): State<Arc<AppState>>) -> ApiResult<J
             "enabled": job.enabled,
             "source": opts.source,
             "remote_dir": job.remote_dir,
+            "cron": job.cron,
+            "inbound": opts.inbound,
             "running": state.runner.is_active(job.id).await,
             "last_run": last.map(|r| run_view(&r, Some(&job.name))),
             "stats": stats,
@@ -1227,6 +1447,9 @@ pub async fn inbound_detail(
             "enabled": job.enabled,
             "source": opts.source,
             "remote_dir": job.remote_dir,
+            "cron": job.cron,
+            "destination_id": job.destination_id,
+            "exclude": opts.exclude,
             "options": opts.inbound.map(|i| json!({
                 "isolate_after": i.isolate_after,
                 "budget_bytes": i.budget_bytes,
@@ -1357,6 +1580,153 @@ pub async fn inbound_trust_devices(
         changed += 1;
     }
     Ok(Json(json!({ "ok": true, "changed": changed })))
+}
+
+// ---------- 多根目录：客户端转移脚本 ----------
+
+#[derive(Deserialize)]
+pub struct InboundPlanInput {
+    /// 设备名（共享队列下的第一层目录）
+    device: String,
+    /// 客户端上队列子目录的挂载点，例如 /mnt/quantumark-inbox
+    #[serde(default)]
+    mount: Option<String>,
+    /// 一行一个源目录的绝对路径
+    #[serde(default)]
+    sources: Vec<String>,
+}
+
+/// 生成“把多棵源目录按原层级推进入站队列”的客户端 sh 脚本。
+///
+/// 只读 Store 与纯函数：**绝不调用 `Destination`**（入站页面的硬约束），也不落库——
+/// 客户端路径进 options 后会被 manifest 原样同步到云端。返回的 `script` 由界面放进只读
+/// 文本域，用户复制到客户端执行。
+pub async fn inbound_plan(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(input): Json<InboundPlanInput>,
+) -> ApiResult<Json<Value>> {
+    use crate::jobs::inbound as plan;
+
+    let (job, opts) = inbound_job(&state, id)?;
+    let device = input.device.trim().to_string();
+    plan::validate_device_name(&device).map_err(ApiError)?;
+
+    let mount = match input
+        .mount
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(m) => plan::normalize_mount_input(m).map_err(ApiError)?,
+        None => plan::DEFAULT_PLAN_MOUNT.to_string(),
+    };
+
+    // 按行号报错，错误信息不回显路径本身（客户端绝对路径不进日志、不回显）。
+    let mut parsed: Vec<(usize, String)> = Vec::with_capacity(input.sources.len());
+    for (idx, raw) in input.sources.iter().enumerate() {
+        let line = idx + 1;
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let normalized = plan::normalize_source_input(raw)
+            .map_err(|e| ApiError(format!("第 {line} 行：{e}")))?;
+        parsed.push((line, normalized));
+    }
+    if parsed.is_empty() {
+        return Err(ApiError("至少填一个源目录".into()));
+    }
+    let subdirs = plan::check_sources(&parsed).map_err(ApiError)?;
+
+    // 队列子目录：<全局投递目录>/<队列子目录> 里的那一段，取不到时回退到 basename。
+    let global_path = state
+        .store
+        .inbound_source()
+        .map(|s| s.path)
+        .unwrap_or_default();
+    let queue_subdir = plan::queue_subdir_of(&opts.source, &global_path);
+
+    let commands: Vec<Value> = parsed
+        .iter()
+        .zip(subdirs.iter())
+        .map(|((_, src), subdir)| {
+            json!({
+                "src": src,
+                "subdir": subdir,
+                "local_dest": format!("{}/{}", mount.trim_end_matches('/'), subdir),
+                "remote_prefix": plan::planned_prefix(&job.remote_dir, &device, subdir),
+            })
+        })
+        .collect();
+
+    let mut warnings: Vec<String> = Vec::new();
+    let devices = state.store.list_inbound_devices(id)?;
+    match devices
+        .iter()
+        .find(|d| d.name.eq_ignore_ascii_case(&device))
+    {
+        Some(d) if d.name != device => {
+            warnings.push(format!(
+                "设备名大小写不一致：已登记的是「{}」。继续用「{device}」会当成另一台设备。",
+                d.name
+            ));
+        }
+        Some(d) if d.trusted => {}
+        Some(_) => warnings
+            .push("这台设备还没有确认：它写的 .qm-delete 会进「待确认」，需要人工放行。".into()),
+        None => warnings.push(
+            "这台设备还没有登记：首次推送会自动登记，但删除标记需要人工确认后才生效。".into(),
+        ),
+    }
+
+    // 旧布局迁移提示：索引里若有不属于 <设备>/<子目录> 前缀的路径，说明之前用过别的布局。
+    // 入站任务不做同步删除、也不认领，旧云端对象会一直留着；更危险的是同 rel 的新文件可能
+    // 被当成「已在云端」而跳过上传，同时本地副本被删。
+    let new_prefixes: Vec<String> = subdirs.iter().map(|s| format!("{device}/{s}/")).collect();
+    let index = state.store.load_files(id)?;
+    let stale = index.iter().any(|row| {
+        row.rel.starts_with(&format!("{device}/"))
+            && !new_prefixes.iter().any(|p| row.rel.starts_with(p))
+    });
+    if stale {
+        warnings.push(
+            "这个设备之前用过别的目录布局。旧布局的云端路径不会自动删除；确认清理后请点\
+             「重置索引」，否则同 rel 同大小同 mtime 的新文件会被当成已在云端而跳过上传，\
+             本地副本随后被删掉。"
+                .into(),
+        );
+    }
+
+    if !opts.exclude.is_empty() {
+        for (subdir, (line, _)) in subdirs.iter().zip(parsed.iter()) {
+            let hits = plan::excluded_segments(subdir, &opts.exclude);
+            if !hits.is_empty() {
+                warnings.push(format!(
+                    "第 {line} 行的路径里有命中排除规则的名字（{}）：这些真实文件会被服务端跳过。",
+                    hits.join("、")
+                ));
+            }
+        }
+    }
+
+    let script = plan::render_script(
+        &queue_subdir,
+        &device,
+        &mount,
+        &parsed.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>(),
+        &chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+    )
+    .map_err(ApiError)?;
+
+    Ok(Json(json!({
+        "queue_subdir": queue_subdir,
+        "queue_source": opts.source,
+        "device": device,
+        "mount": mount,
+        "commands": commands,
+        "script": script,
+        "warnings": warnings,
+    })))
 }
 
 // ---------- 运行记录 ----------
@@ -2219,4 +2589,90 @@ pub async fn stop_restore(
 ) -> ApiResult<Json<Value>> {
     state.runner.stop_restore(id).await.map_err(ApiError)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(path: &str) -> InboundSource {
+        InboundSource {
+            path: path.to_string(),
+            defaults: InboundOptions {
+                isolate_after: 4,
+                budget_bytes: 4096,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn 入站队列参数自洽() {
+        let opts = build_inbound_options(&source("/upload"), None, "jin-nas", None, None).unwrap();
+        // 这三个由模式写死：队列必须能排空，界面上不给选
+        assert!(opts.delete_local);
+        assert!(!opts.sync_delete);
+        assert!(opts.local_trash.is_none());
+        assert!(!opts.skip_adopt);
+        assert!(opts.include.is_empty());
+        // 没指定参数就用全局默认
+        let ib = opts.inbound.expect("必须是入站任务");
+        assert_eq!(ib.isolate_after, 4);
+        assert_eq!(ib.budget_bytes, 4096);
+        // 没指定排除规则就用默认表
+        assert_eq!(opts.exclude, crate::model::default_excludes());
+    }
+
+    #[test]
+    fn 入站队列按名称派生子目录() {
+        let opts = build_inbound_options(&source("/upload/"), None, "jin nas", None, None).unwrap();
+        // 投递目录第一层是设备名，队列必须有自己的子目录，否则两个队列会互相吞文件
+        assert_eq!(opts.source, "/upload/jin_nas");
+
+        let opts =
+            build_inbound_options(&source("/upload"), Some("/photos/"), "jin-nas", None, None)
+                .unwrap();
+        assert_eq!(opts.source, "/upload/photos");
+    }
+
+    #[test]
+    fn 入站队列子目录不许越界() {
+        for bad in ["../x", "a/../b", "a//b", "a\\b"] {
+            let err =
+                build_inbound_options(&source("/upload"), Some(bad), "q", None, None).unwrap_err();
+            assert!(!err.0.is_empty(), "{bad} 应该被拒绝");
+        }
+        // 前导斜杠只是书写习惯，规范化掉即可（不是越界）
+        let opts =
+            build_inbound_options(&source("/upload"), Some("/abs"), "q", None, None).unwrap();
+        assert_eq!(opts.source, "/upload/abs");
+    }
+
+    #[test]
+    fn 入站队列参数越界报错() {
+        let bad = InboundOptions {
+            isolate_after: 0,
+            ..Default::default()
+        };
+        assert!(build_inbound_options(&source("/upload"), None, "q", None, Some(bad)).is_err());
+        let bad = InboundOptions {
+            pressure_batch: 999,
+            ..Default::default()
+        };
+        assert!(build_inbound_options(&source("/upload"), None, "q", None, Some(bad)).is_err());
+        // 队列自己指定的参数优先于全局默认
+        let ok = InboundOptions {
+            isolate_after: 9,
+            ..Default::default()
+        };
+        let opts = build_inbound_options(&source("/upload"), None, "q", None, Some(ok)).unwrap();
+        assert_eq!(opts.inbound.unwrap().isolate_after, 9);
+    }
+
+    #[test]
+    fn 入站源路径必须是绝对路径() {
+        for bad in ["upload", "", "/"] {
+            assert!(build_inbound_options(&source(bad), None, "q", None, None).is_err());
+        }
+    }
 }

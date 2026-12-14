@@ -533,7 +533,7 @@ pub fn source_of(options: &serde_json::Value) -> Option<String> {
     (!source.is_empty()).then(|| source.to_string())
 }
 
-fn sanitize_dir_segment(name: &str) -> String {
+pub(crate) fn sanitize_dir_segment(name: &str) -> String {
     let s: String = name
         .trim()
         .chars()

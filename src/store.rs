@@ -267,6 +267,25 @@ impl Store {
         self.set_setting("policy", &json)
     }
 
+    /// 全局入站源（投递目录 + 默认参数）。没配过或 JSON 损坏都按 `None` 处理：
+    /// 它只是新建队列时的默认值，缺了不该让整个入站页报错。
+    pub fn inbound_source(&self) -> Option<crate::model::InboundSource> {
+        let raw = self
+            .get_setting(crate::model::InboundSource::SETTING_KEY)
+            .ok()
+            .flatten()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn set_inbound_source(&self, source: &crate::model::InboundSource) -> Result<(), String> {
+        let json = serde_json::to_string(source).map_err(|e| format!("入站源序列化失败: {e}"))?;
+        self.set_setting(crate::model::InboundSource::SETTING_KEY, &json)
+    }
+
+    pub fn clear_inbound_source(&self) -> Result<(), String> {
+        self.delete_setting(crate::model::InboundSource::SETTING_KEY)
+    }
+
     // ---------- 目的地 ----------
 
     pub fn list_destinations(&self) -> Result<Vec<DestinationRow>, String> {
@@ -1356,6 +1375,39 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("t.db")).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn 入站源读写与清除() {
+        let (_dir, store) = temp_store();
+        assert!(store.inbound_source().is_none());
+
+        let src = crate::model::InboundSource {
+            path: "/upload".into(),
+            defaults: crate::model::InboundOptions {
+                isolate_after: 5,
+                budget_bytes: 1024,
+                ..Default::default()
+            },
+        };
+        store.set_inbound_source(&src).unwrap();
+        let back = store.inbound_source().unwrap();
+        assert_eq!(back.path, "/upload");
+        assert_eq!(back.defaults.isolate_after, 5);
+        assert_eq!(back.defaults.budget_bytes, 1024);
+
+        store.clear_inbound_source().unwrap();
+        assert!(store.inbound_source().is_none());
+    }
+
+    #[test]
+    fn 入站源损坏按未配置处理() {
+        // 这个设置只提供新建队列的默认值，坏掉不该让入站页整个报错
+        let (_dir, store) = temp_store();
+        store
+            .set_setting(crate::model::InboundSource::SETTING_KEY, "not json")
+            .unwrap();
+        assert!(store.inbound_source().is_none());
     }
 
     #[test]

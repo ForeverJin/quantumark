@@ -6,6 +6,9 @@
 Rust 单二进制 + 内嵌单页界面，部署成一个 Docker 容器。
 
 - 任务类型：目录镜像、目录归档（tar+zstd[+age]）、MySQL 备份（mode=dump 连库导出（默认）/ archive 打包数据目录 / mirror 同步数据目录）
+- 多设备入站（投递队列）是**独立入口**：从「多设备入站」页创建，存库仍是 `kind='mirror'` +
+  `options.inbound`。全局投递目录与默认参数在 `settings.inbound_source`（不建表），
+  队列把路径与参数拷进自己的 options，执行期只读任务自身配置。通用镜像表单不提供入站开关
 - 目的地：首版只有 CD2（通过它的 gRPC API）
 - 存储：SQLite（任务、运行记录、文件索引）+ 一个加密密钥文件
 - 灾难恢复：用户在网页上发起，按需读云端目录，把镜像 / 归档 / MySQL 转储恢复到本地；
@@ -29,6 +32,10 @@ Rust 单二进制 + 内嵌单页界面，部署成一个 Docker 容器。
 5. 令牌/密码：只加密存库（`secret` 列），不进日志、不在接口里回显明文、界面只显示末 4 位。
 6. **入站页面的接口不得调用 `Destination` 的任何方法**：队列的真相在 SQLite（三张
    `inbound_*` 表 + `runs.stats`），在 Web 层读云端目录会变成第二个事实来源并吃配额。
+7. **入站页面不落库客户端路径**：多根目录的转移脚本（`POST /api/inbound/{id}/plan`）只做
+   校验与渲染，源目录来自请求体、只在该请求的内存里。原因：`options` 会被
+   `manifest.rs` 原样同步到云端，而客户端的本地路径与服务器无关、存了也保证不了一致。
+   同样不要为它预建共享目录——入站队列每轮都会被 `prune_empty_dirs` 清空。
 
 ## 目录与分层
 
@@ -44,6 +51,7 @@ src/cd2/destination.rs CD2 目的地实现：上传（临时名→校验→改�
 src/manifest.rs        云端脱敏配置清单：增量同步、读取、导入（换机迁移时改写任务位置）
 src/jobs/mod.rs        运行上下文（日志/统计/取消）、本地扫描、远端目录缓存
 src/jobs/mirror.rs     目录镜像
+src/jobs/inbound.rs    多设备入站的纯逻辑（候选/预算/游标）+ 多根目录转移脚本的校验与渲染
 src/jobs/archive.rs    目录归档
 src/jobs/mysql.rs      MySQL 转储
 src/jobs/pipeline.rs   子进程流水线（tar/mysqldump → zstd → age，以及恢复用的反向流水线）

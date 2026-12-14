@@ -154,6 +154,46 @@ impl InboundOptions {
     pub fn isolate_threshold(&self) -> u32 {
         self.isolate_after.max(1)
     }
+
+    /// 入站页保存与队列任务构造共用的范围校验。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.isolate_after == 0 || self.isolate_after > 20 {
+            return Err("隔离阈值要在 1–20 之间".into());
+        }
+        if self.pressure_batch == 0 || self.pressure_batch > 512 {
+            return Err("受压时的批量要在 1–512 之间".into());
+        }
+        Ok(())
+    }
+}
+
+impl Default for InboundOptions {
+    fn default() -> Self {
+        InboundOptions {
+            isolate_after: 3,
+            budget_bytes: 0,
+            reserve_bytes: d_reserve(),
+            pressure_batch: d_pressure_batch(),
+        }
+    }
+}
+
+/// 全局入站源：所有「多设备入站」队列共享的投递目录与默认参数。
+///
+/// 存在 `settings` 表（键 `inbound_source`），不建表不加列。它只是**新建队列时的
+/// 默认值**：队列把当时的路径与参数拷进自己的 `options`，执行期只读任务自身配置。
+/// 这样改全局默认值不会把正在跑的队列指到别处，也能安全地删掉这个设置。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InboundSource {
+    /// 容器内的投递目录（必须可写，例如 /upload）
+    pub path: String,
+    /// 队列没单独指定时用它
+    #[serde(default)]
+    pub defaults: InboundOptions,
+}
+
+impl InboundSource {
+    pub const SETTING_KEY: &'static str = "inbound_source";
 }
 
 pub fn default_excludes() -> Vec<String> {
@@ -636,5 +676,46 @@ mod tests {
     #[test]
     fn 默认排除表非空() {
         assert!(default_excludes().contains(&"@eaDir".to_string()));
+    }
+
+    #[test]
+    fn 入站参数默认值与校验() {
+        let d = InboundOptions::default();
+        assert_eq!(d.isolate_after, 3);
+        assert_eq!(d.budget_bytes, 0);
+        assert_eq!(d.reserve_bytes, 5 * 1024 * 1024 * 1024);
+        assert_eq!(d.pressure_batch, 8);
+        assert!(d.validate().is_ok());
+
+        // 0 轮隔离等于「立刻隔离一切」，不许
+        let bad = InboundOptions {
+            isolate_after: 0,
+            ..InboundOptions::default()
+        };
+        assert!(bad.validate().is_err());
+        let bad = InboundOptions {
+            isolate_after: 21,
+            ..InboundOptions::default()
+        };
+        assert!(bad.validate().is_err());
+        let bad = InboundOptions {
+            pressure_batch: 0,
+            ..InboundOptions::default()
+        };
+        assert!(bad.validate().is_err());
+        let bad = InboundOptions {
+            pressure_batch: 513,
+            ..InboundOptions::default()
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn 入站源缺省参数走默认值() {
+        // 旧版本只存了 path，读回来 defaults 必须能补全
+        let s: InboundSource = serde_json::from_str(r#"{"path":"/upload"}"#).unwrap();
+        assert_eq!(s.path, "/upload");
+        assert_eq!(s.defaults.isolate_after, 3);
+        assert_eq!(s.defaults.reserve_bytes, 5 * 1024 * 1024 * 1024);
     }
 }

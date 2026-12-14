@@ -225,7 +225,8 @@ docker compose exec quantumark /usr/local/bin/quantumark --set-password 新密�
   之后按标记删除 115 上**索引里记录过、且位于本任务远端目录下**的文件，并清掉索引行；
   标记处理完自动删除。见「多设备推送（SMB 中转）」。
 - 多台设备汇总备份（客户端经 SMB 投递到 Armbian，再由一个镜像任务上传）见
-  「[多设备推送（SMB 中转）](#多设备推送smb-中转)」。
+  「[多设备推送（SMB 中转）](#多设备推送smb-中转)」。这类任务从「多设备入站」页创建，
+  存库仍是目录镜像；在「备份任务」列表里只读，「编辑」会跳回入站页。
 
 ### 目录归档
 
@@ -304,20 +305,23 @@ Linux / macOS / Windows ──SMB 推送──> Armbian:/srv/smb/quantumark-inbo
    docker compose config | grep -A1 upload   # 复核挂载
    ```
 
-4. 新建**目录镜像**任务，并打开「多设备入站」：
+4. 打开网页「多设备入站」页，先配**投递目录**，再**新建队列**：
 
-   - 源目录填**可写挂载点**（不是 `/host/...`，那边只读，删不掉文件）。本仓库 compose 默认是
-     `/upload`；已有部署可能额外挂成 `/backuphub` 之类，用 `docker inspect` 看实际挂载名
-   - 远端目录例如 `/backup/inbox`
-   - 勾选「多设备入站」后必须同时打开「上传后删除本地」，且不能开「同步删除」或回收目录
-     （队列要能排空）；保存时若不符合会直接报错，不会替你改配置。存量任务不勾选时行为与
-     旧版本完全一致
+   - **投递目录**：填**可写挂载点**（不是 `/host/...`，那边只读，删不掉文件）。本仓库 compose
+     默认是 `/upload`；已有部署可能额外挂成 `/backuphub` 之类，用 `docker inspect` 看实际挂载名。
+     保存时会试写一次，不可写直接报错并说明原因
+   - 同一页还能设**默认参数**（隔离轮数、单轮预算、磁盘保留空间、受压批量），新建队列时用它预填
+   - **队列**：一个队列对应一组设备。填名称（例如 `jin-nas`）、目的地、远端目录
+     （例如 `/backup/inbox`）、调度；共享里的子目录默认按队列名派生（`/upload/jin-nas`），
+     也可以自己填。多个队列共用一个投递目录时，各自占一个子目录，互不干扰
+   - 队列固定「上传成功后删本地」，不支持同步删除与回收目录——这几个开关由模式决定，
+     界面上不出现，也不需要人工判断
    - 保留默认排除规则（含 `*.part`/`*.tmp`）；如果客户端脚本或日志放在源目录里，把名字补进排除
    - 调度建议 1–2 小时一次或凌晨多次：投递目录为空时任务几秒就结束，多跑没有额外开销
 
    「多设备入站」模式做的事：
 
-   - **设备**：投递目录第一层子目录名就是设备名。首次出现会自动登记，但要到「多设备入站」
+   - **设备**：队列子目录下第一层目录名就是设备名。首次出现会自动登记，但要到「多设备入站」
      页点 **确认设备** 之后，这台设备写的删除标记才会被执行（否则一律等人确认）
    - **删除**：客户端的 `.qm-delete` 先落库成账本再执行；只删「索引里有 + 在本任务目录下 +
      本地本轮已不存在」的路径。**一台设备的标记只能删它自己目录下的文件**，跨设备请求需要
@@ -332,6 +336,9 @@ Linux / macOS / Windows ──SMB 推送──> Armbian:/srv/smb/quantumark-inbo
 
    > 客户端退出码 0 只表示文件已写进共享队列，**不代表已到 115**。以「多设备入站」页队列
    > 清零和运行记录成功为准。
+
+   > 入站队列在「备份任务」列表里是只读的：能看到运行/停止/日志，但「编辑」会跳到
+   > 「多设备入站」页，避免从通用镜像表单改出不合法的组合。删掉所有队列之前不能清除投递目录。
 
 ### 客户端
 
@@ -350,12 +357,46 @@ rename 成正式名，并保留源文件 mtime。**脚本、日志、SMB 凭据�
 同一客户端可以推多个目录，清单按“布局”（客户端 + 子目录）分别记录；改了 `--src` 的目录名
 或 `--subdir` 会被当成新布局，重新全量发送一次。
 
-Linux / macOS（需要 Python 3，无第三方依赖）：
+#### 多个根目录：保留源端的完整层级
+
+一台设备上常有多棵互不相干的目录树，例如 `/user/file1/file2/file3` 和 `/user/code`。默认
+布局只取源目录名，它们会挨在同一层（`<设备>/file3`、`<设备>/code`），`/user/file1/file2/`
+这段层级就丢了。要用 `--subdir` 显式保留：
 
 ```bash
-python3 qm_push.py --src /data/photos --dest /mnt/quantumark-inbox --client laptop-jin
-python3 qm_push.py --src /data/photos --dest /mnt/quantumark-inbox --client laptop-jin --dry-run
-python3 qm_push.py --src /data/photos --dest /mnt/quantumark-inbox --client laptop-jin --flat
+python3 qm_push.py --src /user/file1/file2/file3 --dest /mnt/quantumark-inbox/jin-nas \
+  --client armbian --subdir user/file1/file2/file3
+python3 qm_push.py --src /user/code --dest /mnt/quantumark-inbox/jin-nas \
+  --client armbian --subdir user/code
+```
+
+`--subdir` 就是源绝对路径去掉开头 `/`。云端路径随之变成
+`<远端目录>/<设备>/user/file1/file2/file3/...` 与 `<远端目录>/<设备>/user/code/...`。
+
+- **一源一 `--subdir`**：同一份清单键（`<共享>::<设备>/<子目录>`）只能对应一个源。两个源
+  用同一个 `--subdir`，会互相把对方的文件判成“已删除”，删掉共享副本并写删除标记。
+- **两个源不能互为上级/下级**（如 `/user` 与 `/user/code`）：它们会映射到重叠的云端路径。
+- `--dest` 必须是 `<共享>/<队列子目录>`，不是共享根，也不是别的队列。
+- `--subdir` 不能含 `.` / `..`、空段、反斜杠；Windows 路径用 `qm_push.ps1 -Subdir`。
+- 服务端**不会**预建这些目录：入站队列每轮上传成功后都会清空、删掉空目录，客户端脚本每次
+  写入前会自己重建。
+
+**旧布局不会自动清理**：改用 `--subdir` 之前推送过的文件在云端是另一条路径
+（`<设备>/<目录名>/...`），入站任务不做同步删除，也不会自动认领。确认清理掉旧路径后，
+在入站页对这台设备点一次 **重置索引**；否则同 rel、同大小同 mtime 的新文件可能被当成
+“已在云端”而跳过上传，本地副本随后被删掉。
+
+「多设备入站」页的队列详情里有 **生成转移脚本**：填入设备名、客户端共享挂载点和多行源目录，
+就会生成上面这种逐源调用的 `sh` 脚本（不用 `set -e`，某一棵失败不挡住后面的树，退出码取
+最大值）。脚本只是网页里的文本，复制到客户端即可；服务端不保存这些源路径，也不生成文件。
+
+Linux / macOS（需要 Python 3，无第三方依赖）。`--dest` 指向**队列自己的子目录**
+（默认 `/upload/<队列名>`，`docker inspect` 或入站页能看到确切路径）：
+
+```bash
+python3 qm_push.py --src /data/photos --dest /mnt/quantumark-inbox/jin-nas --client laptop-jin
+python3 qm_push.py --src /data/photos --dest /mnt/quantumark-inbox/jin-nas --client laptop-jin --dry-run
+python3 qm_push.py --src /data/photos --dest /mnt/quantumark-inbox/jin-nas --client laptop-jin --flat
 ```
 
 已发送清单默认在 `~/.local/state/quantumark-push/<client>.json`，可用 `--state-dir` 改；
@@ -381,7 +422,8 @@ Windows：
   启动器会先在已挂载的 SMB 卷里找 `BackupHub`，找不到就自动打开 `smb://` 连接窗口。
 - **Windows**：复制 `qm_push.ps1` + `qm_push.cmd`，双击 `qm_push.cmd`。
 - 启动器里已经写好了共享路径和客户端名（`Mac` / `PC`）；换机器或挂载点不同时，改文件开头
-  的 `DEST` / `CLIENT`（macOS）或 `QM_DEST` / `QM_CLIENT`（Windows）。
+  的 `DEST` / `CLIENT`（macOS）或 `QM_DEST` / `QM_CLIENT`（Windows）。`DEST` 要指向
+  **队列子目录**（`<共享>/<队列名>`），不是共享根目录——否则文件会落到队列外面，服务端看不到。
 
 也可以继续用命令行（`--src .` 会保留当前目录名）：
 
@@ -389,7 +431,7 @@ Windows：
 # macOS
 cp /Volumes/BackupHub/Mac/qm_push.py /Users/mrqiang/stm32/
 cd /Users/mrqiang/stm32
-python3 qm_push.py --src . --dest /Volumes/BackupHub --client Mac
+python3 qm_push.py --src . --dest /Volumes/BackupHub/jin-nas --client Mac
 ```
 
 脚本放在源目录里没关系：客户端会直接跳过 `qm_push.py` / `qm_push.ps1` / `qm_push.command` /
@@ -412,12 +454,14 @@ python3 qm_push.py --src . --dest /Volumes/BackupHub --client Mac
 定时任务示例（客户端先推，服务端任务晚一点跑；两者重叠也不会传半截文件）：
 
 ```cron
-10 2 * * * /usr/bin/python3 /opt/quantumark/qm_push.py --src /data/photos --dest /mnt/inbox --client laptop-jin
+10 2 * * * /usr/bin/python3 /opt/quantumark/qm_push.py --src /data/photos --dest /mnt/inbox/jin-nas --client laptop-jin
 ```
 
 ### 注意
 
 - **投递目录是队列，不是存储**：上传成功就会被删，不要手工清理或搬动；客户端源目录才是权威。
+- 每个队列只扫自己的子目录（`<投递目录>/<队列名>`），往共享根目录或别的队列子目录里放文件，
+  那个队列看不到。
 - **删除会同步到云端**：客户端脚本检测到源端删除了“清单里已发送过”的文件时，会在共享里
   写 `.qm-delete` 标记；服务端下一轮删除 115 对应文件并清索引。第一次全量 / `--full`
   不产生删除。
@@ -608,8 +652,9 @@ arm64 的编译阶段在构建机上交叉完成，但 runtime 阶段安装 `mar
 - **目录镜像恢复出来的文件，修改时间是该版本上传到云端的时间，不是原文件的修改时间**：CD2 的上传接口不传源文件时间，115 上只记了上传时间（归档包解压出来的文件不受影响，tar 里带着原时间）。恢复到客户端后，按大小 + mtime 判断变化的推送脚本（`qm_push`）会把这些文件当成有变化而重传一遍
 - 目录归档需要在本机临时读一遍源目录，源目录很大时耗时较长
 - 首次认领最多读 5000 个远端目录，超过就停止认领（其余按需要上传处理）
-- **多设备入站模式没有设备级凭据**：设备身份就是投递目录的第一层目录名，能写共享的人也能
+- **多设备入站模式没有设备级凭据**：设备身份就是队列子目录下的第一层目录名，能写共享的人也能
   冒充别人。防线是「设备确认」与「标记只能删自己目录下的文件」，不是身份认证
+- 改队列的**名称或子目录**等于换了一个投递目录：本轮的续传游标与失败隔离记录会清空（设备确认保留）
 - 多设备入站模式下设备侧看不到上传结果：客户端退出码 0 只代表写进了共享队列。要看是否真的
   到了 115，只能看网页「多设备入站」页的积压与运行记录
 - 多设备入站的任务不做首次认领：队列里的文件是瞬态副本，按大小认领可能把旧版本当成本轮结果

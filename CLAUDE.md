@@ -18,7 +18,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 cargo build --release --locked
-cargo test --locked                                   # 单元测试，不联网（当前 102 个）
+cargo test --locked                                   # 单元测试，不联网（当前 111 个）
 cargo test --locked mirror                            # 按名字过滤，只跑镜像相关
 cargo test --locked 删除标记                           # 测试名是中文，直接按子串过滤
 cargo fmt --check                                     # 格式检查（见下方说明）
@@ -116,7 +116,7 @@ web (axum)  ──enqueue──>  Runner（单工作协程，全局串行）
 | `src/cd2/client.rs` | 鉴权（Token 直用 / 账号密码换 JWT 并自动重取）、`Gate` 限速、错误分类、流式写入 |
 | `src/cd2/destination.rs` | 上传流程编排、等待 CD2 传完（读 CD2 本地任务列表，不走 115）、`probe` / 自检读回 |
 | `src/manifest.rs` | 云端脱敏配置清单（`<root>/_quantumark/manifest.json`）增量同步、读取与安全导入（新任务默认停用；换机迁移时可改写新导入任务的源目录 / 数据库地址） |
-| `src/jobs/` | `mod.rs` 公共设施（扫描、`RunCtx`、目录缓存、保留份数）+ 各任务与灾难恢复引擎（`restore.rs`、`SinkPipeline`）+ `fake.rs` |
+| `src/jobs/` | `mod.rs` 公共设施（扫描、`RunCtx`、目录缓存、保留份数）+ 各任务与灾难恢复引擎（`restore.rs`、`SinkPipeline`）+ 入站纯逻辑与多根目录脚本渲染（`inbound.rs`）+ `fake.rs` |
 | `src/web/` | axum 路由、Cookie 会话 + CSRF 头校验、JSON 接口、内嵌界面（`ui/`） |
 | `proto/clouddrive.proto` | CD2 官方 proto，升级时整份替换并用 `--cd2-check` + 自检确认兼容 |
 
@@ -134,6 +134,14 @@ web (axum)  ──enqueue──>  Runner（单工作协程，全局串行）
   失败按 `(job_id, rel)` 跨轮隔离、单轮预算用 `settings.inbound_cursor_<job_id>` 续取。
   新语义**只挂在 inbound 分支**：普通镜像任务仍走 `process_tombstones`，存量 SMB 用户零变化。
   新增任何入站行为时，先确认 `inbound.is_none()` 的路径没有被波及。
+  「生成转移脚本」（`POST /api/inbound/{id}/plan`）只是同一条入站规则的另一入口：纯函数校验
+  + 渲染 sh，源目录来自请求体、不落库（`options` 会被 manifest 同步到云端），也不预建任何
+  共享目录（每轮 `prune_empty_dirs` 会清空）。
+  入站任务只能从「多设备入站」页创建/编辑（`POST/PUT /api/inbound`）：全局投递目录与默认参数
+  存 `settings.inbound_source`，`build_inbound_options` 把 `delete_local=true`、`sync_delete=false`、
+  `local_trash=None` 写死并拼出队列自己的子目录（`<投递目录>/<队列名或 subdir>`）。
+  **全局源只是新建默认值**，执行期只读任务自身的 options；所以 `normalize_options` 里的入站分支
+  降级成了兜底校验。改队列名或子目录会清游标与失败隔离（设备确认保留）。
 - gRPC 细节（流式写入、等待 CD2 传到 115、大小校验、读回）无法单测，只能在实机验证：
   网页「目的地 → 测试连接 / 自检」（自检上传 64 KiB 随机文件、读回比对再删）。
 - 手动验证远程机器上的服务要用**该机器自己的地址**（如 `http://192.168.8.114:8790`），

@@ -123,9 +123,22 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/jobs/{id}/stop", post(api::stop_job))
         .route("/api/jobs/{id}/dry-run", post(api::dry_run_job))
         .route("/api/jobs/{id}/reset-index", post(api::reset_index))
-        // 多设备入站（投递队列）
-        .route("/api/inbound", get(api::inbound_overview))
-        .route("/api/inbound/{id}", get(api::inbound_detail))
+        // 多设备入站（投递队列）。静态段 /source 必须注册在 {id} 之前，
+        // 否则 "source" 会先被当成 id 解析（解析失败返回 400 而不是入站源）。
+        .route(
+            "/api/inbound/source",
+            get(api::inbound_source_get)
+                .put(api::inbound_source_put)
+                .delete(api::inbound_source_delete),
+        )
+        .route(
+            "/api/inbound",
+            get(api::inbound_overview).post(api::create_inbound_job),
+        )
+        .route(
+            "/api/inbound/{id}",
+            get(api::inbound_detail).put(api::update_inbound_job),
+        )
         .route(
             "/api/inbound/{id}/failures/release",
             post(api::inbound_release_failures),
@@ -142,6 +155,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/inbound/{id}/devices/trust",
             post(api::inbound_trust_devices),
         )
+        // 多根目录转移脚本：只读 Store + 纯函数，绝不调用 Destination。
+        .route("/api/inbound/{id}/plan", post(api::inbound_plan))
         // 运行记录
         .route("/api/runs", get(api::list_runs))
         .route("/api/runs/{id}", get(api::get_run))
