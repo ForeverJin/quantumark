@@ -8,3 +8,9 @@
 
 # 交叉编译导出的产物
 /out
+
+# 数据目录的整目录备份（cp -a data data.backup-YYYYmmdd-HHMMSS）
+/data.backup-*
+
+# 工具生成的计划草稿
+/.zcode/
