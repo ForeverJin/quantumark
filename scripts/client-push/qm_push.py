@@ -20,6 +20,17 @@
   python3 qm_push.py --src /data/photos --dest /mnt/inbox --client nas --flat
   python3 qm_push.py --src /data/photos --dest /mnt/inbox --client nas --adopt
 
+新写法（共享根与队列分开，可选设备回执与常驻）：
+  python3 qm_push.py --src /data/photos --dest /mnt/inbox --queue jin-nas --client nas
+  python3 qm_push.py --src /data/photos --dest /mnt/inbox --queue jin-nas --client nas \
+      --receipt-config ~/.config/quantumark/nas.qm-receipt.json
+  python3 qm_push.py --src /data/photos --dest /mnt/inbox --queue jin-nas --client nas --interval 300
+
+  --receipt-config 指向网页「启用回执」时下载的配置文件，里面是明文设备密钥：
+  放在本机私有目录（chmod 600），不要提交 Git、不要放进被备份的源目录。
+  回执只查询自己文件的状态（confirmed / pending / retrying / quarantined），
+  不改变退出码语义：0 仍只表示本次写进共享成功。
+
 第一次想用 Finder 粘贴省时间：先把整棵树粘到 <dest>/<client>/<目录名>/，再跑
 一次脚本（首次运行会自动认领，也可以显式加 --adopt）。大小 + mtime（1 秒容差）
 一致的文件直接记入清单，不会重抄；之后正常增量。

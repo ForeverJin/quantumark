@@ -100,7 +100,13 @@ pub async fn run(
         // 入站任务必须走账本那条路（越权校验、信任检查都在里面），否则队列一空，
         // 客户端后续写的删除标记就会被无校验地执行。
         let local_rels: HashSet<&str> = HashSet::new();
-        if opts.inbound.is_some() {
+        if opts.inbound.is_some() && scan.unreadable > 0 {
+            // 读不出来的目录里可能还有文件：空队列 + 扫描不完整同样不能删。
+            ctx.warn(format!(
+                "扫描有 {} 处无法读取，本轮跳过删除标记的处理（标记保留，下一轮重新校验）",
+                scan.unreadable
+            ));
+        } else if opts.inbound.is_some() {
             apply_inbound_tombstones(
                 ctx,
                 dest.as_ref(),
@@ -155,19 +161,31 @@ pub async fn run(
 
     // 入站任务的删除请求先于候选计算落地：否则同一个路径可能「本轮先上传、再删除」，
     // 白传一次还多一次风控面。普通镜像任务不走到这里。
+    //
+    // 扫描不完整时**不执行任何云端删除**：`local_rels` 缺了读不出来的目录，账本里
+    // 「本地已不存在」的判断就不可信。标记文件原样保留，下一轮扫描完整后重新校验，
+    // 已拒绝/待确认的条目也不受影响。
     let mut deleted_here: HashSet<String> = HashSet::new();
     if opts.inbound.is_some() {
-        let local_rels: HashSet<&str> = scan.files.iter().map(|f| f.rel.as_str()).collect();
-        deleted_here = apply_inbound_tombstones(
-            ctx,
-            dest.as_ref(),
-            store,
-            job_id,
-            remote_dir,
-            &scan.tombstones,
-            &local_rels,
-        )
-        .await?;
+        if scan.unreadable > 0 {
+            ctx.warn(format!(
+                "扫描有 {} 处无法读取，本轮跳过删除标记的处理（标记保留，下一轮重新校验）",
+                scan.unreadable
+            ));
+            ctx.with_stats(|s| s.scan_incomplete = true);
+        } else {
+            let local_rels: HashSet<&str> = scan.files.iter().map(|f| f.rel.as_str()).collect();
+            deleted_here = apply_inbound_tombstones(
+                ctx,
+                dest.as_ref(),
+                store,
+                job_id,
+                remote_dir,
+                &scan.tombstones,
+                &local_rels,
+            )
+            .await?;
+        }
     }
 
     let mut candidates: Vec<LocalFile> = Vec::new();
@@ -2089,6 +2107,194 @@ mod tests {
             dest.exists("/115open/inbox/laptop/a.txt"),
             "本地仍存在时不能删云端（可能是新版本）"
         );
+    }
+
+    #[tokio::test]
+    async fn 标记竞争_撤回_重建_与部分失败都不会执行旧请求() {
+        let src = inbox_with(&[("pc/a", b"a"), ("pc/b", b"b"), ("pc/c", b"c")]);
+        let (_sd, store, job_id) = store_with_job().await;
+        let dest = std::sync::Arc::new(FakeDest::new());
+        let opts = inbound_opts(src.path().to_str().unwrap());
+        let dyn_dest: std::sync::Arc<dyn Destination> = dest.clone();
+        let round = || async {
+            let (ctx, _log) = test_ctx(fast_policy());
+            run(&ctx, &dyn_dest, &store, job_id, "/115open/inbox", &opts)
+                .await
+                .unwrap();
+        };
+        round().await;
+        store.set_inbound_device_trusted(job_id, "pc", true).unwrap();
+
+        let marker = src.path().join("pc/.qm-delete");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+
+        let marker_str = marker.to_string_lossy().to_string();
+
+        // 1) 客户端撤回整份标记（写空数组）：请求作废，云端不动，标记被清理。
+        std::fs::write(&marker, r#"["a"]"#).unwrap();
+        std::fs::write(&marker, "[]").unwrap();
+        round().await;
+        assert!(dest.exists("/115open/inbox/pc/a"), "撤回的请求不得执行");
+        assert!(
+            store.list_tombstones(job_id, None, 50).unwrap().is_empty(),
+            "空标记里没有路径，不该入账"
+        );
+
+        // 2) 正常删除一条，标记处理完被服务端删掉、账本置为已消费。
+        std::fs::write(&marker, r#"["b"]"#).unwrap();
+        round().await;
+        assert!(!dest.exists("/115open/inbox/pc/b"));
+        assert!(!marker.exists(), "处理完的标记应被删除");
+        let b_first = store
+            .list_tombstones(job_id, None, 50)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.rel == "pc/b")
+            .unwrap()
+            .id;
+        assert_eq!(store.list_open_tombstones(job_id).unwrap().len(), 0);
+
+        // 3) 同名标记重建同一路径：旧账本已消费，必须另起一行新请求，
+        //    不能复用旧行的 id（否则旧审批会作用到新请求上）。
+        //    这里 b 已在云端被删，先把索引和状态还原成「云端还有」。
+        dest.put("/115open/inbox/pc/b", b"b");
+        store
+            .upsert_file(&crate::jobs::index_row(job_id, "pc/b", 1, 1, "/115open/inbox/pc/b"))
+            .unwrap();
+        std::fs::write(&marker, r#"["b"]"#).unwrap();
+        round().await;
+        let b_second = store
+            .list_tombstones(job_id, None, 50)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.rel == "pc/b")
+            .max_by_key(|r| r.id)
+            .unwrap()
+            .id;
+        assert!(b_second > b_first, "重建的标记是一次新请求");
+        assert!(!dest.exists("/115open/inbox/pc/b"), "新请求正常执行");
+
+        // 4) 已拒绝项不重放：写一条待确认请求并拒绝，下一轮不得执行。
+        dest.put("/115open/inbox/pc/c", b"c");
+        store
+            .upsert_file(&crate::jobs::index_row(job_id, "pc/c", 1, 1, "/115open/inbox/pc/c"))
+            .unwrap();
+        store
+            .ingest_tombstone(
+                job_id,
+                &marker_str,
+                "pc/c",
+                Some("pc"),
+                "marker",
+                crate::model::tombstone_status::PENDING_CONFIRM,
+                Some("测试"),
+            )
+            .unwrap();
+        let c_id = store
+            .list_tombstones(job_id, None, 50)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.rel == "pc/c")
+            .max_by_key(|r| r.id)
+            .unwrap()
+            .id;
+        assert!(store.review_tombstone(job_id, c_id, false).unwrap());
+        round().await;
+        assert!(dest.exists("/115open/inbox/pc/c"), "已拒绝的请求不能重放");
+
+        // 5) 标记删除后账本没来得及消费（模拟中断）：同名路径重复入账是幂等的，
+        //    不会凭空多出一行「待执行」。
+        let before = store
+            .list_tombstones(job_id, None, 50)
+            .unwrap()
+            .iter()
+            .filter(|r| r.rel == "pc/c")
+            .count();
+        store
+            .ingest_tombstone(
+                job_id,
+                &marker_str,
+                "pc/c",
+                Some("pc"),
+                "marker",
+                crate::model::tombstone_status::REJECTED,
+                Some("已人工拒绝"),
+            )
+            .unwrap();
+        let after = store
+            .list_tombstones(job_id, None, 50)
+            .unwrap()
+            .iter()
+            .filter(|r| r.rel == "pc/c")
+            .count();
+        assert_eq!(after, before, "未消费的同标记同路径入账应幂等");
+    }
+
+    #[tokio::test]
+    async fn 扫描不完整时不执行云端删除() {
+        let src = inbox_with(&[("pc/a.txt", b"aaa")]);
+        let (_sd, store, job_id) = store_with_job().await;
+        let dest = std::sync::Arc::new(FakeDest::new());
+        let o = inbound_opts(src.path().to_str().unwrap());
+        let (ctx, _log) = test_ctx(fast_policy());
+        run(&ctx, &(as_dyn(&dest)), &store, job_id, "/115open/inbox", &o)
+            .await
+            .unwrap();
+        store.set_inbound_device_trusted(job_id, "pc", true).unwrap();
+        assert!(dest.exists("/115open/inbox/pc/a.txt"));
+
+        // 建一个读不出来的子目录 + 一份要求删除 a.txt 的标记。
+        // a.txt 确实不在本地了，但扫描不完整时不能据此认定「本地已不存在」。
+        let blocked = src.path().join("pc/blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("hidden.txt"), b"zzz").unwrap();
+        std::fs::write(src.path().join("pc/.qm-delete"), r#"["a.txt"]"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        let (ctx2, _log2) = test_ctx(fast_policy());
+        run(&ctx2, &(as_dyn(&dest)), &store, job_id, "/115open/inbox", &o)
+            .await
+            .unwrap();
+
+        #[cfg(unix)]
+        {
+            assert!(
+                ctx2.stats_snapshot().scan_incomplete,
+                "不完整扫描要记进统计"
+            );
+            assert!(
+                dest.exists("/115open/inbox/pc/a.txt"),
+                "扫描不完整时不得删云端"
+            );
+            // 标记保留，下一轮扫描完整后重新校验（这里先恢复权限再跑一轮）。
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::remove_dir_all(&blocked).unwrap();
+            let (ctx3, _log3) = test_ctx(fast_policy());
+            run(&ctx3, &(as_dyn(&dest)), &store, job_id, "/115open/inbox", &o)
+                .await
+                .unwrap();
+            assert!(
+                !dest.exists("/115open/inbox/pc/a.txt"),
+                "扫描恢复后删除请求应正常执行"
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            // 非 Unix 上 root 也能读 0o000 目录，这条用例只在权限生效的平台上有意义。
+            let _ = (ctx2, &dest);
+        }
+        // 保持 root 运行时也能清理现场
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::remove_dir_all(&blocked);
+        }
     }
 
     #[tokio::test]

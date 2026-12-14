@@ -1483,6 +1483,110 @@ mod tests {
     }
 
     #[test]
+    fn 旧库从_v2_和_v3_升级到_v4_保留数据() {
+        // 两个旧版本的表结构：v2 没有 marker_consumed / secret / last_success_at，
+        // v3 有 marker_consumed 但设备表还没有回执密钥与最近成功时间。
+        // 升级必须幂等、不丢数据，终态账本要补成「已消费」，旧设备信任保持原样。
+        for v3 in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("t.db");
+            {
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                conn.execute_batch(
+                    r#"
+                    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    CREATE TABLE destinations (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+                        kind TEXT NOT NULL, config TEXT NOT NULL, secret TEXT,
+                        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                    CREATE TABLE jobs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+                        enabled INTEGER NOT NULL, kind TEXT NOT NULL, destination_id INTEGER NOT NULL,
+                        remote_dir TEXT NOT NULL, cron TEXT, keep INTEGER, options TEXT NOT NULL,
+                        secret TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                    CREATE TABLE files (
+                        job_id INTEGER NOT NULL, rel TEXT NOT NULL, size INTEGER NOT NULL,
+                        mtime_ns INTEGER NOT NULL, sha1 TEXT, remote_path TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL, PRIMARY KEY (job_id, rel));
+                    CREATE TABLE inbound_devices (
+                        job_id INTEGER NOT NULL, name TEXT NOT NULL, note TEXT,
+                        created_at INTEGER NOT NULL, last_seen_at INTEGER,
+                        trusted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (job_id, name));
+                    CREATE TABLE inbound_tombstones (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL,
+                        rel TEXT NOT NULL, device TEXT, marker_path TEXT NOT NULL,
+                        source TEXT NOT NULL, status TEXT NOT NULL, reason TEXT,
+                        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                    INSERT INTO destinations(name,kind,config,created_at,updated_at)
+                        VALUES('d','clouddrive2','{}',1,1);
+                    INSERT INTO jobs(name,enabled,kind,destination_id,remote_dir,options,created_at,updated_at)
+                        VALUES('j',1,'mirror',1,'/115open/inbox','{}',1,1);
+                    INSERT INTO files(job_id,rel,size,mtime_ns,remote_path,updated_at)
+                        VALUES(1,'pc/a.txt',3,111,'/115open/inbox/pc/a.txt',1);
+                    INSERT INTO inbound_devices(job_id,name,created_at,trusted)
+                        VALUES(1,'pc',1,1),(1,'phone',1,0);
+                    INSERT INTO inbound_tombstones(job_id,rel,marker_path,source,status,created_at,updated_at)
+                        VALUES(1,'pc/a.txt','m','marker','deleted',1,1),
+                              (1,'pc/b.txt','m','marker','pending',1,1);
+                    "#,
+                )
+                .unwrap();
+                if v3 {
+                    conn.execute_batch(
+                        "ALTER TABLE inbound_tombstones ADD COLUMN marker_consumed INTEGER NOT NULL DEFAULT 0;
+                         UPDATE inbound_tombstones SET marker_consumed=1 WHERE status IN ('deleted','skipped');",
+                    )
+                    .unwrap();
+                }
+                conn.pragma_update(None, "user_version", if v3 { 3 } else { 2 })
+                    .unwrap();
+            }
+
+            let store = Store::open(&path).unwrap();
+            let version: i32 = {
+                let conn = store.lock();
+                conn.pragma_query_value(None, "user_version", |r| r.get(0))
+                    .unwrap()
+            };
+            assert_eq!(version, 4);
+
+            // 原有数据都在
+            assert_eq!(store.load_files(1).unwrap().len(), 1);
+            let devices = store.list_inbound_devices(1).unwrap();
+            assert_eq!(devices.len(), 2);
+            assert!(devices.iter().find(|d| d.name == "pc").unwrap().trusted);
+            assert!(!devices.iter().find(|d| d.name == "phone").unwrap().trusted);
+
+            // 终态账本补成已消费，pending 仍是待处理
+            let rows = store.list_tombstones(1, None, 50).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(
+                store.list_open_tombstones(1).unwrap().len(),
+                1,
+                "只有 pending 是未终态"
+            );
+
+            // 新列可用：设备回执密钥
+            store.set_receipt_secret(1, "pc", Some("sealed")).unwrap();
+            assert_eq!(
+                store.receipt_secret(1, "pc").unwrap().as_deref(),
+                Some("sealed")
+            );
+
+            // 再打开一次仍是 v4（幂等）
+            drop(store);
+            let store = Store::open(&path).unwrap();
+            let version: i32 = {
+                let conn = store.lock();
+                conn.pragma_query_value(None, "user_version", |r| r.get(0))
+                    .unwrap()
+            };
+            assert_eq!(version, 4);
+            assert_eq!(store.receipt_secret(1, "pc").unwrap().as_deref(), Some("sealed"));
+        }
+    }
+
+    #[test]
     fn 入站源读写与清除() {
         let (_dir, store) = temp_store();
         assert!(store.inbound_source().is_none());

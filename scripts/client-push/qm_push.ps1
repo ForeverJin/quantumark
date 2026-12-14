@@ -42,6 +42,16 @@
 .EXAMPLE
   .\qm_push.ps1 -Source D:\photos -Dest Z:\ -Client mypc -Adopt
 
+.EXAMPLE
+  # 共享根与队列分开；可选设备回执与常驻
+  .\qm_push.ps1 -Source D:\photos -Dest Z:\ -Queue jin-nas -Client mypc
+  .\qm_push.ps1 -Source D:\photos -Dest Z:\ -Queue jin-nas -Client mypc `
+    -ReceiptConfig "$HOME\.config\quantumark\mypc.qm-receipt.json"
+  .\qm_push.ps1 -Source D:\photos -Dest Z:\ -Queue jin-nas -Client mypc -IntervalSeconds 300
+
+  -ReceiptConfig 指向网页「启用回执」时下载的配置文件，里面是明文设备密钥：
+  放在本机私有目录，不要提交 Git、不要放进被备份的源目录。回执不改变退出码语义。
+
 .NOTES
   定时推送（任务计划程序，每天 02:10；SYSTEM 运行时用 ProgramData 存清单）：
     schtasks /Create /TN "quantumark-push" /SC DAILY /ST 02:10 /RU SYSTEM /RL HIGHEST `

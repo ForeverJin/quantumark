@@ -224,11 +224,22 @@ pub fn scan_local(
             }
         };
         out.dirs += 1;
-        for entry in entries.flatten() {
+        // 不能只用 `entries.flatten()`：它在迭代途中跳过 IO 错误，而这些错误恰好发生在
+        // 目录项读不出来时——那一项会不会被算进「本地已不存在」直接决定删除是否越权。
+        // 完整计入 unreadable，调用方（入站任务）据此拒绝用不完整的集合执行云端删除。
+        for entry in entries {
             tick += 1;
             if tick % 500 == 0 && cancel.load(Ordering::Relaxed) {
                 return Ok(out);
             }
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    out.unreadable += 1;
+                    let _ = e;
+                    continue;
+                }
+            };
             let name = entry.file_name().to_string_lossy().to_string();
             let rel = if rel_dir.is_empty() {
                 name.clone()
