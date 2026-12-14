@@ -28,6 +28,7 @@ QM_DATA_DIR=./data QM_BIND=127.0.0.1:8790 cargo run
 
 docker compose build && docker compose up -d && docker compose logs -f
 docker compose exec quantumark /usr/local/bin/quantumark --cd2-check http://192.168.8.114:19798
+docker compose exec quantumark /usr/local/bin/quantumark --cd2-rm http://192.168.8.114:19798 /115open/_test
 docker compose exec quantumark /usr/local/bin/quantumark --set-password 新密码
 ```
 
@@ -107,7 +108,7 @@ web (axum)  ──enqueue──>  Runner（单工作协程，全局串行）
 
 | 位置 | 职责 |
 | --- | --- |
-| `src/main.rs` | 入口、运维子命令（`--cd2-check` / `--set-password`）、管理员初始化、日志清理 |
+| `src/main.rs` | 入口、运维子命令（`--cd2-check` / `--cd2-rm` / `--set-password`）、管理员初始化、日志清理 |
 | `src/config.rs` | **唯一**读取环境变量的地方（`QM_*`）；新增配置项要同步 `.env.example` 和 README |
 | `src/model.rs` | 任务/目的地/运行记录/`Policy` 数据结构；`*_row` 带密文，对外结构不带 |
 | `src/store.rs` | SQLite（WAL，单连接 + `Mutex`）：建表即迁移，CRUD，索引、待清理临时文件、归档、会话 |

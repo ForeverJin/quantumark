@@ -39,6 +39,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return cd2_check(&args[2]).await;
     }
 
+    // 运维子命令：清理云端测试/残留（仍需初始化日志与数据库，令牌从目的地读）
+    let cd2_rm = if args.len() >= 4 && args[1] == "--cd2-rm" {
+        Some((args[2].clone(), args[3].clone()))
+    } else {
+        None
+    };
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::new(&cfg.log_level))
         .with_writer(std::io::stderr)
@@ -49,6 +56,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(cfg.log_dir())?;
 
     let store = Arc::new(Store::open(&cfg.db_path())?);
+
+    if let Some((address, path)) = cd2_rm {
+        return cd2_rm_path(&store, &cfg, &address, &path).await;
+    }
 
     // 运维子命令：重置管理员密码（忘记密码时用，容器里执行）
     if args.len() >= 3 && args[1] == "--set-password" {
@@ -106,6 +117,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     tracing::info!("已退出");
+    Ok(())
+}
+
+/// 经 CD2 删除一个远端文件或目录（清理测试残留、误传文件用）。
+///
+/// 约束与备份一致：只走 CD2 的 gRPC，不碰 115 直连，也不碰挂载盘。
+/// 凭据取自「地址等于第一个参数」的那个已配置目的地。
+async fn cd2_rm_path(
+    store: &Store,
+    cfg: &Config,
+    address: &str,
+    path: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // tracing 在 main 里已经初始化过，这里不能再 init（会 panic）。
+    let sealer = Sealer::load_or_create(&cfg.data_dir.join("secret.key"))?;
+    let rows = store.list_destinations()?;
+    let row = rows
+        .iter()
+        .find(|d| d.config().map(|c| c.address == address).unwrap_or(false))
+        .ok_or_else(|| format!("没有地址为 {address} 的目的地配置，无法取得凭据"))?;
+    let sealed = row
+        .secret_sealed
+        .as_deref()
+        .ok_or("该目的地还没有配置凭据")?;
+    let secret: model::DestSecret = serde_json::from_str(&sealer.open(sealed)?)?;
+    let policy = store.policy();
+    let client = cd2::Cd2Client::new(address, secret, &policy)?;
+
+    println!("删除远端 {path} …");
+    client.delete(path).await?;
+    println!("已删除 {path}");
     Ok(())
 }
 
