@@ -3200,7 +3200,12 @@ const actions = {
 
   'inbound-pick'() {
     snapshotForms();
-    loadLocalPicker('/upload', { preferWritable: true, target: 'inbound-source' });
+    // 从当前的投递目录起跳（默认同路径映射下就是宿主真实路径）；
+    // 还没配过时退到快捷入口里的可写目录，不再写死 /upload。
+    const current = (S.inbound.source && S.inbound.source.source && S.inbound.source.source.path) || '';
+    const writable = ((S.inbound.source && S.inbound.source.shortcuts) || [])
+      .find((s) => s.writable && s.path);
+    loadLocalPicker(current || (writable && writable.path) || '/', { preferWritable: true, target: 'inbound-source' });
   },
 
   async 'inbound-save-source'() {

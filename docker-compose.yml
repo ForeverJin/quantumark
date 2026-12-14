@@ -40,9 +40,11 @@ services:
       # 宿主机根目录以只读方式挂到 /host：任务里的路径在网页里浏览选择，
       # 不用再改 .env 重启（容器内无法动态挂载，所以这里挂大一点）。
       - ${QM_HOST_ROOT:-/}:/host:ro
-      # 可写的“收件箱”：要给任务开“上传后删除本地”时，源目录必须可写，
-      # 把这类目录挂到这里（默认指向项目下的空目录，没用到时无副作用）。
-      - ${QM_UPLOAD_DIR:-./data/empty-upload}:/upload:rw
+      # 可写的“收件箱”：要给任务开“上传后删除本地”时，源目录必须可写。
+      # 默认「同路径映射」：宿主上的 QM_UPLOAD_DIR 原样挂到容器内同名路径，网页里看到的
+      # 路径和宿主一致（例如 /vol1/1000/test/quantumark-inbox）。设 QM_UPLOAD_DIR_MOUNT
+      # 可以改挂载点；只想挂到 /upload 时把它设成 /upload。
+      - ${QM_UPLOAD_DIR:-./data/empty-upload}:${QM_UPLOAD_DIR_MOUNT:-${QM_UPLOAD_DIR:-/upload}}:rw
       # 可选：灾难恢复时的默认可写恢复目录（保持 /host 只读的同时，方便直接恢复文件；
       # 也可以按任务需要额外挂载具体目标目录为 :rw）。
       - ${QM_RESTORE_DIR:-./data/restore}:/restore:rw

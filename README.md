@@ -218,7 +218,7 @@ docker compose exec quantumark /usr/local/bin/quantumark --set-password 新密�
 - **上传后删除本地**（移动式备份）默认关闭。开启后：上传成功的文件会被删掉（或移到本地回收目录），
   本地不留存；本次跳过但索引里已记录的旧文件也会一并清理。和"同步删除"互斥。
   删除本地只以索引记录为准，**不做内容校验**；开启前请确认索引可信。
-  删除本地要求源目录是**可写挂载**（`docker-compose.yml` 里的 `QM_UPLOAD_DIR` → `/upload`），
+  删除本地要求源目录是**可写挂载**（`docker-compose.yml` 里的 `QM_UPLOAD_DIR`，默认同路径映射），
   只读挂载下删除会失败并在日志里告警，不会假装成功。
 - 源目录为空时**不会**执行同步删除（防止挂载失败把云端清空）。
 - 客户端可以写 `.qm-delete` 删除标记（JSON 数组，路径相对标记所在目录）。任务会在上传
@@ -307,9 +307,10 @@ Linux / macOS / Windows ──SMB 推送──> Armbian:/srv/smb/quantumark-inbo
 
 4. 打开网页「多设备入站」页，先配**投递目录**，再**新建队列**：
 
-   - **投递目录**：填**可写挂载点**（不是 `/host/...`，那边只读，删不掉文件）。本仓库 compose
-     默认是 `/upload`；已有部署可能额外挂成 `/backuphub` 之类，用 `docker inspect` 看实际挂载名。
-     保存时会试写一次，不可写直接报错并说明原因
+   - **投递目录**：填**可写挂载点**（不是 `/host/...`，那边只读，删不掉文件）。默认「同路径
+     映射」下就是宿主上的真实路径（例如 `/vol1/1000/test/quantumark-inbox`），网页和宿主
+     一致、最不容易混淆；设了 `QM_UPLOAD_DIR_MOUNT=/upload` 的旧部署则填 `/upload`，用
+     `docker inspect` 看实际挂载名。保存时会试写一次，不可写直接报错并说明原因
    - 同一页还能设**默认参数**（隔离轮数、单轮预算、磁盘保留空间、受压批量），新建队列时用它预填
    - **队列**：一个队列对应一组设备。填名称（例如 `jin-nas`）、目的地、远端目录
      （例如 `/backup/inbox`）、调度；共享里的子目录默认按队列名派生（`/upload/jin-nas`），
@@ -572,7 +573,8 @@ age -d -i key.txt media-20261125-030000.tar.zst.age | zstd -d | tar -xf - -C /pa
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `QM_HOST_ROOT` | `/` | 宿主机上挂到 `/host`（只读）的路径，决定网页里能选到哪些目录 |
-| `QM_UPLOAD_DIR` | `./data/empty-upload` | 宿主机上挂到 `/upload`（可写）的路径，“上传后删除本地”要用它 |
+| `QM_UPLOAD_DIR` | `./data/empty-upload` | 宿主机上的可写投递目录（“上传后删除本地”要用它）；默认**同路径**挂进容器 |
+| `QM_UPLOAD_DIR_MOUNT` | 同 `QM_UPLOAD_DIR` | 容器内挂载点；默认跟随宿主机路径，想沿用旧的 `/upload` 就设成 `/upload` |
 | `QM_RESTORE_DIR` | `./data/restore` | 宿主机上挂到 `/restore`（可写）的路径，灾难恢复的默认落盘目录 |
 | `QM_UID` / `QM_GID` | `1000` | 容器用户；`./data` 必须归它所有 |
 | `QM_PORT` / `QM_PUBLISH` | `8790` / `0.0.0.0` | 网页端口与绑定地址 |
