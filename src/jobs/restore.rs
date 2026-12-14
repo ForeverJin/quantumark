@@ -441,20 +441,29 @@ pub fn detect_local_shortcuts() -> Vec<LocalShortcut> {
 }
 
 /// 为某个清单任务推算最合适的默认恢复目录（「看任务需要」：原路径可写就保留，只读则建议可写挂载目录）。
+///
+/// `avoid` 是「开启上传后删本地」的任务源目录：恢复出来的文件落进去，下一轮就会被
+/// 传上云端再删掉，等于刚恢复又丢一份。这里只影响**推荐**，硬拦截在 `restore_start`。
 pub fn suggest_target_dir(
     original_source: &str,
     job_name: &str,
+    avoid: &[String],
 ) -> (String, PathWritableCheck, Option<String>) {
     let orig = original_source.trim();
     if !orig.is_empty() && orig.starts_with('/') {
         let orig_check = check_dir_writable(orig);
-        if orig_check.writable {
+        if orig_check.writable && !is_inside_any(orig, avoid) {
             return (orig.to_string(), orig_check, None);
         }
     }
 
     let safe_name = sanitize_dir_segment(job_name);
-    for base in ["/restore", "/upload", "/backuphub"] {
+    // /upload 常是「上传后删本地」任务的源目录（投递队列），不能作为恢复落点
+    // 推荐给这类任务；先试 /restore，再试其余。
+    for base in ["/restore", "/backuphub", "/upload"] {
+        if is_inside_any(base, avoid) {
+            continue;
+        }
         if Path::new(base).is_dir() && check_dir_writable(base).writable {
             let suggested = format!("{base}/{safe_name}");
             let check = check_dir_writable(&suggested);
@@ -469,16 +478,59 @@ pub fn suggest_target_dir(
         }
     }
 
-    let fallback = if !orig.is_empty() {
+    const MOUNT_HINT: &str =
+        "当前容器未发现可写恢复目录，请在 docker-compose.yml 挂载可写目录（如 /restore:rw）或手动指定可写路径";
+
+    // 兜底也不能给「上传后删本地」任务的源目录：那是投递队列，恢复进去会被搬走。
+    let fallback = if !orig.is_empty() && !is_inside_any(orig, avoid) {
         orig.to_string()
     } else {
-        format!("/restore/{safe_name}")
+        let candidate = format!("/restore/{safe_name}");
+        if is_inside_any(&candidate, avoid) {
+            // 连 /restore 都被占作队列源目录：不猜，交给用户指定。
+            let check = PathWritableCheck {
+                path: String::new(),
+                exists: false,
+                writable: false,
+                reason: Some("没有可安全使用的默认恢复目录".to_string()),
+                existing_ancestor: None,
+            };
+            return (
+                String::new(),
+                check,
+                Some(format!(
+                    "{MOUNT_HINT}；原路径在「上传后删本地」任务的源目录内，不能作为恢复落点"
+                )),
+            );
+        }
+        candidate
     };
+    let mut note = MOUNT_HINT.to_string();
+    if !orig.is_empty() && is_inside_any(orig, avoid) {
+        note = format!(
+            "{MOUNT_HINT}；原路径 {orig} 在「上传后删本地」任务的源目录内，恢复进去会被下一轮任务传走并删除"
+        );
+    }
     let check = check_dir_writable(&fallback);
-    let note = Some(
-        "当前容器未发现可写恢复目录，请在 docker-compose.yml 挂载可写目录（如 /restore:rw）或手动指定可写路径".to_string(),
-    );
-    (fallback, check, note)
+    (fallback, check, Some(note))
+}
+
+/// `path` 是否等于 `roots` 中的某一项，或位于其下。
+pub fn is_inside_any(path: &str, roots: &[String]) -> bool {
+    let p = path.trim().trim_end_matches('/');
+    if p.is_empty() {
+        return false;
+    }
+    roots.iter().any(|root| {
+        let r = root.trim().trim_end_matches('/');
+        !r.is_empty() && (p == r || p.starts_with(&format!("{r}/")))
+    })
+}
+
+/// 从任务配置里取出源目录（只有文件类任务有）。取不到返回 `None`。
+pub fn source_of(options: &serde_json::Value) -> Option<String> {
+    let source = options.get("source")?.as_str()?.trim();
+    (!source.is_empty()).then(|| source.to_string())
 }
 
 fn sanitize_dir_segment(name: &str) -> String {
@@ -1839,6 +1891,44 @@ mod tests {
         let file = dir.path().join("a.txt");
         std::fs::write(&file, b"hi").unwrap();
         assert!(!check_dir_writable(&file.to_string_lossy()).writable);
+    }
+
+    #[test]
+    fn 路径相交判断覆盖同路径_子目录_前缀相似() {
+        let roots = vec!["/upload".to_string(), "/srv/inbox/".to_string()];
+        assert!(is_inside_any("/upload", &roots));
+        assert!(is_inside_any("/upload/", &roots));
+        assert!(is_inside_any("/upload/a/b", &roots));
+        assert!(is_inside_any("/srv/inbox/x", &roots));
+        assert!(!is_inside_any("/upload2", &roots));
+        assert!(!is_inside_any("/upload2/a", &roots));
+        assert!(!is_inside_any("/restore", &roots));
+        assert!(!is_inside_any("", &roots));
+    }
+
+    #[test]
+    fn 恢复目录推荐避开上传后删本地的源目录() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let queue = format!("{root}/upload");
+        std::fs::create_dir_all(&queue).unwrap();
+        let avoid = vec![queue.clone()];
+
+        // 原路径在队列内：不能直接沿用，即便可写
+        let inside = format!("{queue}/photos");
+        let (target, _check, note) = suggest_target_dir(&inside, "任务", &avoid);
+        assert!(!is_inside_any(&target, &avoid), "推荐路径落进了队列: {target}");
+        assert!(
+            note.unwrap_or_default().contains("上传后删本地"),
+            "note 应解释原因"
+        );
+
+        // 原路径不在队列内且可写：直接沿用，不给提示
+        let outside = format!("{root}/photos");
+        std::fs::create_dir_all(&outside).unwrap();
+        let (target, _, note) = suggest_target_dir(&outside, "任务", &avoid);
+        assert_eq!(target, outside);
+        assert!(note.is_none());
     }
 
     #[tokio::test]

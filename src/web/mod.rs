@@ -123,6 +123,25 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/jobs/{id}/stop", post(api::stop_job))
         .route("/api/jobs/{id}/dry-run", post(api::dry_run_job))
         .route("/api/jobs/{id}/reset-index", post(api::reset_index))
+        // 多设备入站（投递队列）
+        .route("/api/inbound", get(api::inbound_overview))
+        .route("/api/inbound/{id}", get(api::inbound_detail))
+        .route(
+            "/api/inbound/{id}/failures/release",
+            post(api::inbound_release_failures),
+        )
+        .route(
+            "/api/inbound/{id}/deletions/confirm",
+            post(api::inbound_confirm_deletions),
+        )
+        .route(
+            "/api/inbound/{id}/deletions/reject",
+            post(api::inbound_reject_deletions),
+        )
+        .route(
+            "/api/inbound/{id}/devices/trust",
+            post(api::inbound_trust_devices),
+        )
         // 运行记录
         .route("/api/runs", get(api::list_runs))
         .route("/api/runs/{id}", get(api::get_run))

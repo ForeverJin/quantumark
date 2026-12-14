@@ -728,6 +728,38 @@ fn normalize_options(kind: JobKind, value: &Value) -> ApiResult<String> {
                     "「上传后删除本地」和「同步删除云端」不能同时开启".into(),
                 ));
             }
+            if let Some(inbound) = &opts.inbound {
+                // 入站任务必须能排空队列。这里只报错、不替用户改写：
+                // 静默打开「上传后删本地」会让一个字段把用户源目录变成删除目标。
+                if !opts.delete_local {
+                    return Err(ApiError(
+                        "多设备入站任务必须开启「上传后删除本地」（队列要能排空）".into(),
+                    ));
+                }
+                if opts.sync_delete {
+                    return Err(ApiError(
+                        "多设备入站任务不能开启「同步删除云端」（队列不包含源端完整列表）"
+                            .into(),
+                    ));
+                }
+                if opts
+                    .local_trash
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some()
+                {
+                    return Err(ApiError(
+                        "多设备入站任务不支持「移到本地回收目录」（队列必须排空）".into(),
+                    ));
+                }
+                if inbound.isolate_after == 0 || inbound.isolate_after > 20 {
+                    return Err(ApiError("隔离阈值要在 1–20 之间".into()));
+                }
+                if inbound.pressure_batch == 0 || inbound.pressure_batch > 512 {
+                    return Err(ApiError("受压时的批量要在 1–512 之间".into()));
+                }
+            }
             if let Some(trash) = opts
                 .local_trash
                 .as_deref()
@@ -1040,6 +1072,10 @@ pub async fn reset_index(
     }
     state.store.clear_files(id)?;
     state.store.clear_dirs(id)?;
+    // 入站任务：失败隔离与单轮游标也一起清掉，否则重置后首轮会从队列中间开始、
+    // 且被隔离的文件仍然传不了。删除账本不清——未终态请求是客户端仍然有效的删除意图。
+    let _ = state.store.clear_inbound_failures(id);
+    let _ = state.store.delete_setting(&format!("inbound_cursor_{id}"));
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1062,6 +1098,265 @@ pub async fn dry_run_job(
         .await
         .map_err(|e| ApiError(format!("{e:?}")))?;
     Ok(Json(json!(preview)))
+}
+
+// ---------- 多设备入站（投递队列） ----------
+//
+// 这些接口只读本地库与运行统计，**绝不调用 Destination 的任何方法**。
+// 云端目录的每一次列取都计配额，而入站队列的真相在 store 里。
+
+/// 把 `MirrorOptions.inbound` 解析出来（不是入站任务返回错误）。
+fn inbound_options(job: &crate::model::JobRow) -> ApiResult<MirrorOptions> {
+    let opts: MirrorOptions = serde_json::from_str(&job.options_json)
+        .map_err(|e| ApiError(format!("任务参数损坏: {e}")))?;
+    if opts.inbound.is_none() {
+        return Err(ApiError("这个任务不是多设备入站任务".into()));
+    }
+    Ok(opts)
+}
+
+fn inbound_job(state: &AppState, id: i64) -> ApiResult<(crate::model::JobRow, MirrorOptions)> {
+    let job = state
+        .store
+        .get_job(id)?
+        .ok_or_else(|| ApiError("任务不存在".into()))?;
+    let opts = inbound_options(&job)?;
+    Ok((job, opts))
+}
+
+fn fmt_ts_opt(ts: Option<i64>) -> Option<String> {
+    ts.map(fmt_ts)
+}
+
+pub async fn inbound_overview(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let mut items = Vec::new();
+    for job in state.store.list_jobs()? {
+        let Ok(opts) = inbound_options(&job) else {
+            continue;
+        };
+        let last = state.store.list_runs(Some(job.id), 1)?.into_iter().next();
+        let stats = last
+            .as_ref()
+            .and_then(|r| r.stats_json.as_deref())
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let failures = state.store.list_inbound_failures(job.id, true)?.len();
+        let pending = state
+            .store
+            .list_tombstones(job.id, Some(crate::model::tombstone_status::PENDING_CONFIRM), 500)?
+            .len();
+        items.push(json!({
+            "job_id": job.id,
+            "name": job.name,
+            "enabled": job.enabled,
+            "source": opts.source,
+            "remote_dir": job.remote_dir,
+            "running": state.runner.is_active(job.id).await,
+            "last_run": last.map(|r| run_view(&r, Some(&job.name))),
+            "stats": stats,
+            "backlog_files": stats.as_ref().and_then(|s| s["backlog_files"].as_u64()).unwrap_or(0),
+            "backlog_bytes": stats.as_ref().and_then(|s| s["backlog_bytes"].as_u64()).unwrap_or(0),
+            "pressure": stats.as_ref().and_then(|s| s["pressure"].as_bool()).unwrap_or(false),
+            "quarantined": failures,
+            "pending_deletions": pending,
+        }));
+    }
+    Ok(Json(json!({ "items": items })))
+}
+
+pub async fn inbound_detail(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let (job, opts) = inbound_job(&state, id)?;
+    let devices = state.store.list_inbound_devices(id)?;
+    let failures = state.store.list_inbound_failures(id, false)?;
+    let deletions = state.store.list_tombstones(id, None, 200)?;
+    let last = state.store.list_runs(Some(id), 1)?.into_iter().next();
+    let stats = last
+        .as_ref()
+        .and_then(|r| r.stats_json.as_deref())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+
+    let device_views: Vec<Value> = devices
+        .iter()
+        .map(|d| {
+            json!({
+                "name": d.name,
+                "trusted": d.trusted,
+                "note": d.note,
+                "first_seen": fmt_ts(d.created_at),
+                "last_seen": fmt_ts_opt(d.last_seen_at),
+            })
+        })
+        .collect();
+    let failure_views: Vec<Value> = failures
+        .iter()
+        .map(|f| {
+            json!({
+                "rel": f.rel,
+                "device": crate::model::device_of(&f.rel),
+                "attempts": f.attempts,
+                "quarantined": f.quarantined,
+                "size": f.last_size,
+                "last_error": f.last_error,
+                "first_failed": fmt_ts(f.first_failed_at),
+                "last_failed": fmt_ts(f.last_failed_at),
+            })
+        })
+        .collect();
+    let deletion_views: Vec<Value> = deletions
+        .iter()
+        .map(|d| {
+            json!({
+                "id": d.id,
+                "rel": d.rel,
+                "device": d.device,
+                "source": d.source,
+                "status": d.status,
+                "reason": d.reason,
+                "created": fmt_ts(d.created_at),
+                "updated": fmt_ts(d.updated_at),
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "job": {
+            "id": job.id,
+            "name": job.name,
+            "enabled": job.enabled,
+            "source": opts.source,
+            "remote_dir": job.remote_dir,
+            "options": opts.inbound.map(|i| json!({
+                "isolate_after": i.isolate_after,
+                "budget_bytes": i.budget_bytes,
+                "reserve_bytes": i.reserve_bytes,
+                "pressure_batch": i.pressure_batch,
+            })),
+        },
+        "running": state.runner.is_active(job.id).await,
+        "last_run": last.map(|r| run_view(&r, Some(&job.name))),
+        "stats": stats,
+        "devices": device_views,
+        "failures": failure_views,
+        "deletions": deletion_views,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct RelsInput {
+    #[serde(default)]
+    rels: Vec<String>,
+}
+
+pub async fn inbound_release_failures(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(input): Json<RelsInput>,
+) -> ApiResult<Json<Value>> {
+    inbound_job(&state, id)?;
+    let mut released = 0usize;
+    for rel in &input.rels {
+        if !mirror::is_safe_rel(rel) {
+            return Err(ApiError(format!("路径不合法: {rel}")));
+        }
+        // 失败记录删掉就等于「从未失败过」：下一轮会重新尝试这个文件。
+        state.store.clear_inbound_failure(id, rel)?;
+        released += 1;
+    }
+    Ok(Json(json!({ "ok": true, "released": released })))
+}
+
+#[derive(Deserialize)]
+pub struct IdsInput {
+    #[serde(default)]
+    ids: Vec<i64>,
+}
+
+pub async fn inbound_confirm_deletions(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(input): Json<IdsInput>,
+) -> ApiResult<Json<Value>> {
+    inbound_job(&state, id)?;
+    let mut confirmed = 0usize;
+    for entry in state.store.list_open_tombstones(id)? {
+        if !input.ids.contains(&entry.id)
+            || entry.status != crate::model::tombstone_status::PENDING_CONFIRM
+        {
+            continue;
+        }
+        // 只改状态：真正的云端删除由下一轮任务在限速、索引范围与本地存在性
+        // 复核之后执行，不能绕过 Gate 和 delete_gap_ms。
+        state.store.mark_tombstone(
+            entry.id,
+            crate::model::tombstone_status::PENDING,
+            Some("已人工确认，下一轮执行"),
+        )?;
+        // 确认的同时把该设备标为可信：这是设备获得删除权的唯一途径
+        if let Some(device) = entry.device.as_deref() {
+            state.store.set_inbound_device_trusted(id, device, true)?;
+        }
+        confirmed += 1;
+    }
+    Ok(Json(json!({ "ok": true, "confirmed": confirmed })))
+}
+
+pub async fn inbound_reject_deletions(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(input): Json<IdsInput>,
+) -> ApiResult<Json<Value>> {
+    inbound_job(&state, id)?;
+    let mut rejected = 0usize;
+    for entry in state.store.list_open_tombstones(id)? {
+        if !input.ids.contains(&entry.id) {
+            continue;
+        }
+        state.store.mark_tombstone(
+            entry.id,
+            crate::model::tombstone_status::REJECTED,
+            Some("已人工拒绝"),
+        )?;
+        rejected += 1;
+    }
+    Ok(Json(json!({ "ok": true, "rejected": rejected })))
+}
+
+#[derive(Deserialize)]
+pub struct DevicesInput {
+    #[serde(default)]
+    names: Vec<String>,
+    #[serde(default = "default_true_fn")]
+    trusted: bool,
+}
+
+fn default_true_fn() -> bool {
+    true
+}
+
+pub async fn inbound_trust_devices(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(input): Json<DevicesInput>,
+) -> ApiResult<Json<Value>> {
+    inbound_job(&state, id)?;
+    let mut changed = 0usize;
+    for name in &input.names {
+        let name = name.trim();
+        if name.is_empty() || name.contains('/') || name.contains("..") {
+            return Err(ApiError(format!("设备名不合法: {name}")));
+        }
+        if input.trusted {
+            state.store.set_inbound_device_trusted(id, name, true)?;
+        } else {
+            // 取消确认：连同登记一起删掉，下次在源目录里出现会重新按「未确认」登记。
+            // 这样撤销删除权是彻底的，不留一条「见过但不可信」的中间态。
+            state.store.delete_inbound_device(id, name)?;
+        }
+        changed += 1;
+    }
+    Ok(Json(json!({ "ok": true, "changed": changed })))
 }
 
 // ---------- 运行记录 ----------
@@ -1392,6 +1687,9 @@ pub async fn restore_inspect(
         .await
         .map_err(|e| ApiError(format!("读取云端配置清单失败: {e}")))?;
 
+    // 恢复落点推荐要避开「上传后删本地」任务的源目录（投递队列），否则恢复出来的
+    // 文件下一轮会被传走并删掉。
+    let local_avoid = restore_avoid_dirs(&state);
     let mut inspected_jobs = Vec::new();
     if let Some(m) = &manifest {
         let list_gap = policy.list_gap_ms.min(1000);
@@ -1399,7 +1697,7 @@ pub async fn restore_inspect(
             match job.kind.as_str() {
                 "mirror" => {
                     let orig = job.options["source"].as_str().unwrap_or("");
-                    let (suggested, wcheck, note) = suggest_target_dir(orig, &job.name);
+                    let (suggested, wcheck, note) = suggest_target_dir(orig, &job.name, &local_avoid);
                     let remote_exists = dest
                         .stat(&job.remote_dir)
                         .await
@@ -1418,7 +1716,7 @@ pub async fn restore_inspect(
                 }
                 "archive" => {
                     let orig = job.options["source"].as_str().unwrap_or("");
-                    let (suggested, wcheck, note) = suggest_target_dir(orig, &job.name);
+                    let (suggested, wcheck, note) = suggest_target_dir(orig, &job.name, &local_avoid);
                     let versions = scan_archive_versions(&dest, &job.remote_dir)
                         .await
                         .unwrap_or_default();
@@ -1446,7 +1744,7 @@ pub async fn restore_inspect(
                         }));
                     } else if mode == "archive" {
                         let orig = job.options["source"].as_str().unwrap_or("");
-                        let (suggested, wcheck, note) = suggest_target_dir(orig, &job.name);
+                        let (suggested, wcheck, note) = suggest_target_dir(orig, &job.name, &local_avoid);
                         let versions = scan_archive_versions(&dest, &job.remote_dir)
                             .await
                             .unwrap_or_default();
@@ -1461,7 +1759,7 @@ pub async fn restore_inspect(
                         }));
                     } else {
                         let orig = job.options["source"].as_str().unwrap_or("");
-                        let (suggested, wcheck, note) = suggest_target_dir(orig, &job.name);
+                        let (suggested, wcheck, note) = suggest_target_dir(orig, &job.name, &local_avoid);
                         let remote_exists = dest
                             .stat(&job.remote_dir)
                             .await
@@ -1668,6 +1966,25 @@ fn path_within_root(path: &str, root: &str) -> bool {
     p == r || p.starts_with(&format!("{r}/"))
 }
 
+/// 「上传后删本地」任务的源目录：恢复落进去会被下一轮任务传走并删除。
+///
+/// 只收 `delete_local` 为真的任务——普通的镜像/归档任务把数据恢复到自己的源目录
+/// 是灾恢的标准用法（恢复完回填索引，下次增量），不能拦。
+fn restore_avoid_dirs(state: &AppState) -> Vec<String> {
+    let Ok(jobs) = state.store.list_jobs() else {
+        return Vec::new();
+    };
+    jobs.iter()
+        .filter_map(|job| {
+            let options: serde_json::Value = serde_json::from_str(&job.options_json).ok()?;
+            if !options.get("delete_local")?.as_bool()? {
+                return None;
+            }
+            restore::source_of(&options)
+        })
+        .collect()
+}
+
 pub async fn restore_start(
     State(state): State<Arc<AppState>>,
     Json(req): Json<RestoreStartReq>,
@@ -1683,6 +2000,7 @@ pub async fn restore_start(
     }
 
     // 预检所有恢复项，尽早把路径越界、只读目录、缺失私钥、库名非法拦在入队前
+    let avoid_dirs = restore_avoid_dirs(&state);
     let mut needs_age = false;
     for item in &req.items {
         if item.needs_age_key() {
@@ -1706,6 +2024,12 @@ pub async fn restore_start(
                         return Err(ApiError(format!("{label}: 子目录 {sub} 不合法")));
                     }
                 }
+                if restore::is_inside_any(target_dir, &avoid_dirs) {
+                    return Err(ApiError(format!(
+                        "{label}: 目标目录 {target_dir} 位于「上传后删本地」任务的源目录内。\
+                         恢复出来的文件下一轮会被上传并从本地删除，请改选其它目录"
+                    )));
+                }
                 let w = check_dir_writable(target_dir);
                 if !w.writable {
                     return Err(ApiError(format!(
@@ -1725,6 +2049,12 @@ pub async fn restore_start(
                 if !path_within_root(remote_file, &root) {
                     return Err(ApiError(format!(
                         "{label}: 远端归档 {remote_file} 不在根路径 {root} 之下"
+                    )));
+                }
+                if restore::is_inside_any(target_dir, &avoid_dirs) {
+                    return Err(ApiError(format!(
+                        "{label}: 目标目录 {target_dir} 位于「上传后删本地」任务的源目录内。\
+                         解出来的文件下一轮会被上传并从本地删除，请改选其它目录"
                     )));
                 }
                 let w = check_dir_writable(target_dir);

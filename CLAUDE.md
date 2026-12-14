@@ -18,7 +18,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 cargo build --release --locked
-cargo test --locked                                   # 单元测试，不联网（当前 83 个）
+cargo test --locked                                   # 单元测试，不联网（当前 102 个）
 cargo test --locked mirror                            # 按名字过滤，只跑镜像相关
 cargo test --locked 删除标记                           # 测试名是中文，直接按子串过滤
 cargo fmt --check                                     # 格式检查（见下方说明）
@@ -128,6 +128,11 @@ web (axum)  ──enqueue──>  Runner（单工作协程，全局串行）
 - 单元测试全部离线，用 `src/jobs/fake.rs` 的内存 `FakeDest` 覆盖任务逻辑：首次全传、二次不
   重传且不读远端（`list_count`）、首次认领、改动重传、同步删除、空源目录保护、连续失败中止、
   风控中止、临时文件清理、删除标记与越界路径。`fast_policy()` 把所有间隔设为 0。
+- 多设备入站（`MirrorOptions.inbound`，默认关闭）另有独立规则：设备名取 `rel` 首段、
+  只有确认过的设备才能凭 `.qm-delete` 删云端、一台设备的标记只能删它自己目录下的路径、
+  失败按 `(job_id, rel)` 跨轮隔离、单轮预算用 `settings.inbound_cursor_<job_id>` 续取。
+  新语义**只挂在 inbound 分支**：普通镜像任务仍走 `process_tombstones`，存量 SMB 用户零变化。
+  新增任何入站行为时，先确认 `inbound.is_none()` 的路径没有被波及。
 - gRPC 细节（流式写入、等待 CD2 传到 115、大小校验、读回）无法单测，只能在实机验证：
   网页「目的地 → 测试连接 / 自检」（自检上传 64 KiB 随机文件、读回比对再删）。
 - 手动验证远程机器上的服务要用**该机器自己的地址**（如 `http://192.168.8.114:8790`），

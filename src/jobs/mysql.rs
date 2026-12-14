@@ -354,6 +354,8 @@ async fn run_files(
             skip_adopt: false,
             delete_local: false,
             local_trash: None,
+            // MySQL 数据目录按文件镜像，不是多设备投递队列
+            inbound: None,
         };
         mirror::run(ctx, dest, store, job_id, remote_dir, &mirror_opts).await
     }

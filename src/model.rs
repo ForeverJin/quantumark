@@ -118,6 +118,42 @@ pub struct MirrorOptions {
     /// 删本地时先移到这个目录（留空 = 直接删除）。必须在源目录之外。
     #[serde(default)]
     pub local_trash: Option<String>,
+    /// 多设备入站（投递队列）模式；`None` = 普通镜像，行为与旧版本完全一致。
+    #[serde(default)]
+    pub inbound: Option<InboundOptions>,
+}
+
+/// 多设备入站参数。开启后这个镜像任务被当作「投递队列」：
+/// 首段目录名是设备名，上传成功后删本地，删除请求先落库再执行。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InboundOptions {
+    /// 同一个文件连续失败多少轮就隔离（跳过，直到内容变化或人工放行）
+    #[serde(default = "d3")]
+    pub isolate_after: u32,
+    /// 单轮上传字节预算；0 = 不限
+    #[serde(default)]
+    pub budget_bytes: u64,
+    /// 本地空闲空间低于此值时进入「受压」：取消预算上限、减小批量
+    #[serde(default = "d_reserve")]
+    pub reserve_bytes: u64,
+    /// 受压时单批写入文件数（替代 policy.upload_batch）
+    #[serde(default = "d_pressure_batch")]
+    pub pressure_batch: u64,
+}
+
+fn d_reserve() -> u64 {
+    5 * 1024 * 1024 * 1024
+}
+
+fn d_pressure_batch() -> u64 {
+    8
+}
+
+impl InboundOptions {
+    /// 连续失败达到多少次进隔离（至少 1，防止配成 0 后立刻隔离一切）。
+    pub fn isolate_threshold(&self) -> u32 {
+        self.isolate_after.max(1)
+    }
 }
 
 pub fn default_excludes() -> Vec<String> {
@@ -261,6 +297,20 @@ pub struct RunStats {
     /// 上传后清理掉的本地文件数
     #[serde(default)]
     pub local_deleted: u64,
+    /// 上传途中被发现已变化、回滚临时名留到下一轮的个数（不算失败）
+    #[serde(default)]
+    pub deferred: u64,
+    /// 因连续失败被隔离而跳过的个数
+    #[serde(default)]
+    pub quarantined: u64,
+    /// 本轮扫描到的队列积压文件数与字节数（入站模式）
+    #[serde(default)]
+    pub backlog_files: u64,
+    #[serde(default)]
+    pub backlog_bytes: u64,
+    /// 磁盘余量低于保留值、本轮按受压策略执行
+    #[serde(default)]
+    pub pressure: bool,
 }
 
 impl RunStats {
@@ -334,6 +384,65 @@ pub struct FileRow {
     pub sha1: Option<String>,
     pub remote_path: String,
     pub updated_at: i64,
+}
+
+/// 入站设备（`rel` 首段），只用于展示与审计。
+#[derive(Clone, Debug, Serialize)]
+pub struct InboundDeviceRow {
+    pub job_id: i64,
+    pub name: String,
+    pub note: Option<String>,
+    pub created_at: i64,
+    pub last_seen_at: Option<i64>,
+    /// 是否已确认（只有确认过的设备才能凭 `.qm-delete` 删云端文件）
+    pub trusted: bool,
+}
+
+/// 单文件失败记录（隔离状态）。
+#[derive(Clone, Debug, Serialize)]
+pub struct InboundFailureRow {
+    pub job_id: i64,
+    pub rel: String,
+    pub attempts: u32,
+    pub quarantined: bool,
+    pub last_size: i64,
+    pub last_mtime_ns: i64,
+    pub last_run_id: Option<i64>,
+    pub first_failed_at: i64,
+    pub last_failed_at: i64,
+    pub last_error: Option<String>,
+}
+
+/// 删除账本的一行：请求与审计合一，终态行保留不清。
+#[derive(Clone, Debug, Serialize)]
+pub struct InboundTombstoneRow {
+    pub id: i64,
+    pub job_id: i64,
+    pub rel: String,
+    pub device: Option<String>,
+    pub marker_path: String,
+    /// `marker`（客户端写了 .qm-delete）或 `local_absent`（本地已不存在的清理）
+    pub source: String,
+    /// `pending` / `pending_confirm` / `deleted` / `failed` / `skipped` / `rejected`
+    pub status: String,
+    pub reason: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// 删除账本的状态取值。
+pub mod tombstone_status {
+    pub const PENDING: &str = "pending";
+    pub const PENDING_CONFIRM: &str = "pending_confirm";
+    pub const DELETED: &str = "deleted";
+    pub const FAILED: &str = "failed";
+    pub const SKIPPED: &str = "skipped";
+    pub const REJECTED: &str = "rejected";
+}
+
+/// 从相对路径推出设备名（首段）。没有子目录的根文件返回 `None`。
+pub fn device_of(rel: &str) -> Option<&str> {
+    rel.split_once('/').map(|(d, _)| d)
 }
 
 /// 待清理的临时上传（失败中断的 .bmpart）。

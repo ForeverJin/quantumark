@@ -27,6 +27,7 @@ const S = {
   // 只留在内存里，绝不写入 sessionStorage / 日志。
   jobDraftSecrets: Object.create(null),
   destDraftSecrets: Object.create(null),
+  inbound: { items: [], detail: null, focusJob: null, timer: null },
   restore: createDefaultRestoreState(),
   restoreSecrets: createDefaultRestoreSecrets(),
   restoreTimer: null,
@@ -275,6 +276,7 @@ async function boot() {
       S.view = readHashView() || 'dashboard';
       syncHash();
       if (S.view === 'runs') await loadRuns();
+      if (S.view === 'inbound') await loadInbound();
       if (S.view === 'restore') await loadRestoreRuns();
       initRestoreDefaultMode();
       render();
@@ -348,6 +350,7 @@ async function doLogin() {
     S.view = readHashView() || 'dashboard';
     syncHash();
     if (S.view === 'runs') await loadRuns();
+    if (S.view === 'inbound') await loadInbound();
     if (S.view === 'restore') await loadRestoreRuns();
     initRestoreDefaultMode();
     render();
@@ -374,6 +377,7 @@ async function doSetup() {
     S.view = readHashView() || 'dashboard';
     syncHash();
     if (S.view === 'runs') await loadRuns();
+    if (S.view === 'inbound') await loadInbound();
     if (S.view === 'restore') await loadRestoreRuns();
     initRestoreDefaultMode();
     render();
@@ -390,6 +394,7 @@ const TABS = [
   ['dashboard', '仪表盘', '运行概览', '查看备份运行状态与最近任务'],
   ['jobs', '备份任务', '备份任务', '配置目录、归档与 MySQL 备份策略'],
   ['runs', '运行记录', '运行记录', '追踪每次备份的结果与详细日志'],
+  ['inbound', '多设备入站', '多设备入站', '查看投递队列的积压、设备与需确认的删除请求'],
   ['dests', '目的地', '目的地', '管理 CD2 连接与云端备份根路径'],
   ['restore', '灾难恢复', '灾难恢复', '本地数据丢失后，从云盘快速还原配置、目录、归档与 MySQL'],
   ['settings', '设置', '系统设置', '调整限速策略、管理员密码与运行参数'],
@@ -399,6 +404,7 @@ const NAV_ICONS = {
   dashboard: '<rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/>',
   jobs: '<path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
   runs: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
+  inbound: '<path d="M3 12h6"/><path d="M15 12h6"/><path d="m9 8-4 4 4 4"/><path d="m15 8 4 4-4 4"/>',
   dests: '<rect width="18" height="8" x="3" y="3" rx="2"/><rect width="18" height="8" x="3" y="13" rx="2"/><path d="M7 7h.01"/><path d="M7 17h.01"/>',
   restore: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
   settings: '<path d="M4 21v-7"/><path d="M4 10V3"/><path d="M12 21v-9"/><path d="M12 8V3"/><path d="M20 21v-5"/><path d="M20 12V3"/><path d="M1 14h6"/><path d="M9 8h6"/><path d="M17 16h6"/>',
@@ -459,6 +465,24 @@ function snapshotJobForm() {
     if (deleteLocal != null) opts.delete_local = deleteLocal;
     const trash = val('f-trash');
     if (trash != null) opts.local_trash = trash.trim() || null;
+    const inboundOn = checked('f-inbound');
+    if (inboundOn != null) {
+      if (inboundOn) {
+        const num = (id, fallback) => {
+          const raw = val(id);
+          const n = Number(raw);
+          return raw == null || raw === '' || Number.isNaN(n) ? fallback : n;
+        };
+        opts.inbound = {
+          isolate_after: num('f-inbound-isolate', 3),
+          budget_bytes: num('f-inbound-budget', 0),
+          reserve_bytes: num('f-inbound-reserve', 5368709120),
+          pressure_batch: num('f-inbound-batch', 8),
+        };
+      } else {
+        opts.inbound = null;
+      }
+    }
     S.jobForm.options = opts;
   }
   const pw = val('f-dbpass');
@@ -597,6 +621,7 @@ function render() {
   if (S.view === 'dashboard') inner = viewDashboard();
   else if (S.view === 'jobs') inner = viewJobs();
   else if (S.view === 'runs') inner = viewRuns();
+  else if (S.view === 'inbound') inner = viewInbound();
   else if (S.view === 'dests') inner = viewDests();
   else if (S.view === 'restore') inner = viewRestore();
   else inner = viewSettings();
@@ -724,6 +749,9 @@ function viewDashboard() {
 function optionSummary(job) {
   const o = job.options || {};
   if (job.kind === 'mirror') {
+    if (o.inbound) {
+      return [`源 ${esc(o.source || '')}`, '多设备入站（队列）', '上传后清空本地'].join(' · ');
+    }
     const parts = [`源 ${esc(o.source || '')}`, o.sync_delete ? '同步删除云端' : '只增不删'];
     if (o.delete_local) parts.push(o.local_trash ? '上传后移到回收目录' : '上传后删本地');
     return parts.join(' · ');
@@ -937,7 +965,30 @@ function viewJobForm() {
         上传校验通过后删除本地文件（本地不留存；源目录必须以可写方式挂载，例如 /upload）</label>
       ${f.options.delete_local ? `<div class="warnbox">投递队列模式：共享目录只作为待传队列，成功上传后会被清空。请关闭「同步删除」，并确认源目录才是权威副本。</div>` : ''}
       <label for="f-trash">删本地时先移到（可选，留空=直接删除；必须在源目录之外）</label>
-      <input id="f-trash" value="${esc(f.options.local_trash || '')}" placeholder="/upload/.trash">`;
+      <input id="f-trash" value="${esc(f.options.local_trash || '')}" placeholder="/upload/.trash">
+      ${(() => {
+        const inbound = f.options.inbound || null;
+        const on = !!inbound;
+        return `
+        <label class="check" style="margin-top:12px"><input type="checkbox" id="f-inbound" ${on ? 'checked' : ''}>
+          多设备入站（把共享当作多台设备的投递队列）</label>
+        ${on ? `
+          <div class="warnbox">客户端退出码 0 只表示文件已写进共享队列，不代表已到 115；以「多设备入站」页队列清零和运行记录成功为准。入站任务固定「上传成功后删本地」，不支持同步删除与回收目录。</div>
+          <div class="grid2">
+            <div><label for="f-inbound-isolate">连续失败几轮后隔离</label>
+              <input id="f-inbound-isolate" type="number" min="1" max="20" value="${esc(inbound.isolate_after == null ? 3 : inbound.isolate_after)}"></div>
+            <div><label for="f-inbound-budget">单轮上传预算（字节，0=不限）</label>
+              <input id="f-inbound-budget" type="number" min="0" value="${esc(inbound.budget_bytes == null ? 0 : inbound.budget_bytes)}"></div>
+          </div>
+          <div class="grid2">
+            <div><label for="f-inbound-reserve">磁盘保留空间（字节）</label>
+              <input id="f-inbound-reserve" type="number" min="0" value="${esc(inbound.reserve_bytes == null ? 5368709120 : inbound.reserve_bytes)}"></div>
+            <div><label for="f-inbound-batch">受压时单批文件数</label>
+              <input id="f-inbound-batch" type="number" min="1" max="512" value="${esc(inbound.pressure_batch == null ? 8 : inbound.pressure_batch)}"></div>
+          </div>
+          <p class="hint">刚粘贴进来的文件会留到下一轮再传（固定 120 秒安全垫）。设备名取投递目录的第一层子目录。</p>
+        ` : ''}`;
+      })()}`;
   } else if (f.kind === 'archive') {
     kindFields = `
       <div class="grid2">
@@ -1072,6 +1123,12 @@ function readJobForm() {
   const kind = val('f-kind') || f.kind;
   let options = {};
   if (kind === 'mirror') {
+    const inboundOn = checked('f-inbound');
+    const num = (id, fallback) => {
+      const raw = val(id);
+      const n = Number(raw);
+      return raw === '' || Number.isNaN(n) ? fallback : n;
+    };
     options = {
       source: val('f-source'),
       include: list('f-include'),
@@ -1080,6 +1137,14 @@ function readJobForm() {
       skip_adopt: false,
       delete_local: checked('f-del-local'),
       local_trash: val('f-trash').trim() || null,
+      inbound: inboundOn
+        ? {
+            isolate_after: num('f-inbound-isolate', 3),
+            budget_bytes: num('f-inbound-budget', 0),
+            reserve_bytes: num('f-inbound-reserve', 5368709120),
+            pressure_batch: num('f-inbound-batch', 8),
+          }
+        : null,
     };
   } else if (kind === 'archive') {
     options = {
@@ -1256,6 +1321,132 @@ function startRunsPolling() {
 }
 
 // ---------- 目的地 ----------
+
+async function loadInbound() {
+  if (S.busy.loadInbound) return;
+  S.busy.loadInbound = true;
+  try {
+    const data = await api('/inbound');
+    S.inbound.items = data.items || [];
+    if (S.inbound.focusJob) {
+      try {
+        S.inbound.detail = await api('/inbound/' + S.inbound.focusJob);
+      } catch (e) {
+        S.inbound.detail = null;
+      }
+    }
+  } catch (e) {
+    S.inbound.items = [];
+  } finally {
+    S.busy.loadInbound = false;
+  }
+}
+
+function fmtBytes(n) {
+  n = Number(n || 0);
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return (i === 0 ? n : n.toFixed(1)) + ' ' + units[i];
+}
+
+function inboundBadge(pressure, quarantined, pending) {
+  if (pressure) return '<span class="badge bad">队列受压</span>';
+  if (pending > 0) return '<span class="badge warn">待确认删除</span>';
+  if (quarantined > 0) return '<span class="badge warn">有隔离文件</span>';
+  return '<span class="badge ok">正常</span>';
+}
+
+function viewInbound() {
+  const items = S.inbound.items || [];
+  if (!items.length) {
+    return `<div class="panel">
+      <div class="empty-state">
+        <h2>还没有多设备入站任务</h2>
+        <p class="hint">在「备份任务」里新建一个<strong>目录镜像</strong>任务，打开「多设备入站」，源目录选可写的投递共享（例如 /upload）。</p>
+      </div>
+    </div>`;
+  }
+  const cards = items.map((it) => {
+    const focused = S.inbound.focusJob === it.job_id;
+    return `<div class="panel">
+      <div class="inline" style="justify-content:space-between">
+        <div class="inline">
+          <h2 style="margin:0">${esc(it.name)}</h2>
+          ${inboundBadge(it.pressure, it.quarantined, it.pending_deletions)}
+          ${it.running ? '<span class="badge run">运行中</span>' : ''}
+          ${!it.enabled ? '<span class="badge warn">已停用</span>' : ''}
+        </div>
+        <div class="row-actions">
+          <button class="small" data-act="inbound-focus" data-id="${it.job_id}">${focused ? '收起' : '详情'}</button>
+          <button class="small" data-act="inbound-run" data-id="${it.job_id}" ${it.running ? 'disabled' : ''}>运行</button>
+        </div>
+      </div>
+      <div class="kv">
+        <div><span>源目录</span><span class="mono">${esc(it.source)}</span></div>
+        <div><span>远端目录</span><span class="mono">${esc(it.remote_dir)}</span></div>
+        <div><span>积压</span><span>${it.backlog_files} 个文件 · ${fmtBytes(it.backlog_bytes)}</span></div>
+        <div><span>隔离</span><span>${it.quarantined} 个</span></div>
+        <div><span>待确认删除</span><span>${it.pending_deletions} 条</span></div>
+        <div><span>最近运行</span><span>${it.last_run ? esc(it.last_run.started_at_text || '') + ' · ' + esc(it.last_run.status || '') : '尚未运行'}</span></div>
+      </div>
+      ${it.pressure ? '<div class="warnbox">投递目录剩余空间不足，本轮已放宽预算、减小批量，优先排空队列。请尽快清理或扩容共享。</div>' : ''}
+      <p class="hint">队列未清零或上一轮失败时，设备数据尚未全部备份。刚粘贴进来的文件会留到下一轮再传。</p>
+      ${focused ? viewInboundDetail() : ''}
+    </div>`;
+  }).join('');
+  return cards;
+}
+
+function viewInboundDetail() {
+  const d = S.inbound.detail;
+  if (!d) return '<p class="hint">正在加载详情…</p>';
+  const devices = (d.devices || []).map((dv) => `<tr>
+    <td class="mono">${esc(dv.name)}</td>
+    <td>${dv.trusted ? '<span class="badge ok">已确认</span>' : '<span class="badge warn">未确认</span>'}</td>
+    <td>${esc(dv.last_seen || '—')}</td>
+    <td class="row-actions">
+      <button class="small" data-act="inbound-trust" data-id="${d.job.id}" data-name="${esc(dv.name)}" data-trusted="${dv.trusted ? '0' : '1'}">
+        ${dv.trusted ? '取消确认' : '确认设备'}
+      </button>
+    </td>
+  </tr>`).join('');
+  const failures = (d.failures || []).map((f) => `<tr>
+    <td class="mono">${esc(f.rel)}</td>
+    <td>${esc(f.device || '—')}</td>
+    <td>${f.attempts}</td>
+    <td>${f.quarantined ? '<span class="badge bad">已隔离</span>' : '<span class="badge warn">重试中</span>'}</td>
+    <td class="sortcell">${esc(f.last_error || '')}</td>
+    <td><button class="small" data-act="inbound-release" data-id="${d.job.id}" data-rel="${esc(f.rel)}">放行</button></td>
+  </tr>`).join('');
+  const dels = (d.deletions || []).filter((x) => x.status === 'pending_confirm' || x.status === 'pending' || x.status === 'failed').map((x) => `<tr>
+    <td class="mono">${esc(x.rel)}</td>
+    <td>${esc(x.device || '—')}</td>
+    <td>${esc(x.status)}</td>
+    <td class="sortcell">${esc(x.reason || '')}</td>
+    <td class="row-actions">
+      ${x.status === 'pending_confirm' ? `<button class="small" data-act="inbound-confirm" data-id="${d.job.id}" data-entry="${x.id}">确认删除</button>
+      <button class="small" data-act="inbound-reject" data-id="${d.job.id}" data-entry="${x.id}">拒绝</button>` : ''}
+    </td>
+  </tr>`).join('');
+
+  return `<div style="margin-top:16px">
+    <h3 style="margin:8px 0">设备</h3>
+    ${devices ? `<div class="table-wrap"><table>
+      <thead><tr><th>设备</th><th>删除权限</th><th>最近可见</th><th></th></tr></thead>
+      <tbody>${devices}</tbody></table></div>` : '<p class="hint">还没有设备推送过文件。设备名取投递目录的第一层子目录名。</p>'}
+    <h3 style="margin:16px 0 8px">失败与隔离</h3>
+    <p class="hint">多数是上传途中被改写的文件：内容（大小/时间）一变下一轮会自动放行；连续失败达到阈值才需要人工放行。</p>
+    ${failures ? `<div class="table-wrap"><table>
+      <thead><tr><th>文件</th><th>设备</th><th>失败轮数</th><th>状态</th><th>最后错误</th><th></th></tr></thead>
+      <tbody>${failures}</tbody></table></div>` : '<p class="hint">没有失败记录。</p>'}
+    <h3 style="margin:16px 0 8px">删除请求</h3>
+    <p class="hint">客户端写的删除标记先落库、再执行；本地仍有同名文件的请求会被忽略（可能是新版本）。跨设备的请求必须人工确认。</p>
+    ${dels ? `<div class="table-wrap"><table>
+      <thead><tr><th>路径</th><th>设备</th><th>状态</th><th>原因</th><th></th></tr></thead>
+      <tbody>${dels}</tbody></table></div>` : '<p class="hint">没有待处理的删除请求。</p>'}
+  </div>`;
+}
 
 function viewDests() {
   const rows = S.dests.map((d) => `<tr>
@@ -2016,6 +2207,7 @@ const actions = {
     syncUrl(S.view);
     S.error = null;
     if (S.view === 'runs') await loadRuns();
+    if (S.view === 'inbound') await loadInbound();
     if (S.view === 'restore') {
       initRestoreDefaultMode();
       await loadRestoreRuns();
@@ -2039,6 +2231,7 @@ const actions = {
     try {
       await loadAll();
       if (S.view === 'runs') await loadRuns();
+      if (S.view === 'inbound') await loadInbound();
       if (S.view === 'restore') await loadRestoreRuns();
       render();
       toast('数据已刷新');
@@ -2737,6 +2930,60 @@ const actions = {
       await pollLog();
     } finally { S.busy.reloadLog = false; render(); }
   },
+  'inbound-focus'(elm) {
+    const id = Number(elm.dataset.id);
+    S.inbound.focusJob = S.inbound.focusJob === id ? null : id;
+    S.inbound.detail = null;
+    loadInbound().then(() => render());
+  },
+  async 'inbound-run'(elm) {
+    const id = Number(elm.dataset.id);
+    try {
+      await api('/jobs/' + id + '/run', 'POST');
+      toast('已排队');
+      await loadInbound();
+    } catch (e) { toast(e.message, true); }
+    render();
+  },
+  async 'inbound-trust'(elm) {
+    const id = Number(elm.dataset.id);
+    const name = elm.dataset.name;
+    const trusted = elm.dataset.trusted === '1';
+    try {
+      await api('/inbound/' + id + '/devices/trust', 'POST', { names: [name], trusted });
+      toast(trusted ? '已确认该设备' : '已取消确认');
+      await loadInbound();
+    } catch (e) { toast(e.message, true); }
+    render();
+  },
+  async 'inbound-release'(elm) {
+    const id = Number(elm.dataset.id);
+    try {
+      await api('/inbound/' + id + '/failures/release', 'POST', { rels: [elm.dataset.rel] });
+      toast('已放行，下一轮重试');
+      await loadInbound();
+    } catch (e) { toast(e.message, true); }
+    render();
+  },
+  async 'inbound-confirm'(elm) {
+    const id = Number(elm.dataset.id);
+    try {
+      await api('/inbound/' + id + '/deletions/confirm', 'POST', { ids: [Number(elm.dataset.entry)] });
+      toast('已确认，下一轮执行删除');
+      await loadInbound();
+    } catch (e) { toast(e.message, true); }
+    render();
+  },
+  async 'inbound-reject'(elm) {
+    const id = Number(elm.dataset.id);
+    try {
+      await api('/inbound/' + id + '/deletions/reject', 'POST', { ids: [Number(elm.dataset.entry)] });
+      toast('已拒绝');
+      await loadInbound();
+    } catch (e) { toast(e.message, true); }
+    render();
+  },
+
   async 'reload-runs'() {
     if (S.busy.reloadRuns) return;
     S.busy.reloadRuns = true;
@@ -3010,7 +3257,11 @@ document.addEventListener('change', async (ev) => {
       toast(e.message, true);
     }
   }
-  if (ev.target && ev.target.id === 'f-del-local' && S.jobForm) {
+  if (
+    ev.target &&
+    (ev.target.id === 'f-del-local' || ev.target.id === 'f-inbound') &&
+    S.jobForm
+  ) {
     snapshotForms();
     render();
   }

@@ -14,8 +14,8 @@ use std::time::Duration;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
 use super::{
-    LocalFile, RemoteDirCache, RunAbort, RunCtx, cleanup_pending, ensure_dir_cached, index_row,
-    register_failure, remote_path_of, scan_local,
+    LocalFile, RemoteDirCache, RunAbort, RunCtx, cleanup_pending, ensure_dir_cached, inbound,
+    index_row, register_failure, remote_path_of, scan_local,
 };
 use crate::destination::{
     DestError, Destination, RemoteEntry, StagedUpload, UploadRequest, join_path, split_path,
@@ -38,6 +38,27 @@ pub async fn run(
                 .to_string(),
         ));
     }
+    // 入站（投递队列）模式的硬约束：队列必须能排空（上传后删本地），
+    // 且不能同时开同步删除（队列里的文件本来就不代表源端的完整集合）。
+    if let Some(inbound) = &opts.inbound {
+        if !opts.delete_local {
+            return Err(RunAbort::Error(
+                "多设备入站任务必须开启「上传后删除本地」：否则队列永远排不空".to_string(),
+            ));
+        }
+        if opts.sync_delete {
+            return Err(RunAbort::Error(
+                "多设备入站任务不能开启「同步删除云端」：投递队列不包含源端完整文件列表"
+                    .to_string(),
+            ));
+        }
+        if opts.local_trash.is_some() {
+            return Err(RunAbort::Error(
+                "多设备入站任务不支持「移到本地回收目录」：队列必须排空".to_string(),
+            ));
+        }
+        let _ = inbound;
+    }
     let include = compile(&opts.include).map_err(RunAbort::Error)?;
     let exclude = compile(&opts.exclude).map_err(RunAbort::Error)?;
 
@@ -59,18 +80,37 @@ pub async fn run(
         scan.skipped_excluded,
         scan.unreadable
     ));
+    // 中断残留是本任务自己的临时名，先清掉再谈内容（空队列稳态下通常是 0 行）
+    cleanup_pending(ctx, dest.as_ref(), store, job_id).await?;
+
     if scan.files.is_empty() {
         ctx.warn("源目录里没有可备份的文件，本轮结束");
-        // 共享里可能只剩下删除标记；删除是独立动作，不受“空目录不删除”的保护影响
-        process_tombstones(
-            ctx,
-            dest.as_ref(),
-            store,
-            job_id,
-            remote_dir,
-            &scan.tombstones,
-        )
-        .await?;
+        // 共享里可能只剩下删除标记；删除是独立动作，不受「空目录不删除」的保护影响。
+        // 入站任务必须走账本那条路（越权校验、信任检查都在里面），否则队列一空，
+        // 客户端后续写的删除标记就会被无校验地执行。
+        let local_rels: HashSet<&str> = HashSet::new();
+        if opts.inbound.is_some() {
+            apply_inbound_tombstones(
+                ctx,
+                dest.as_ref(),
+                store,
+                job_id,
+                remote_dir,
+                &scan.tombstones,
+                &local_rels,
+            )
+            .await?;
+        } else {
+            process_tombstones(
+                ctx,
+                dest.as_ref(),
+                store,
+                job_id,
+                remote_dir,
+                &scan.tombstones,
+            )
+            .await?;
+        }
         return Ok(());
     }
     ctx.with_stats(|s| s.scanned = scan.files.len() as u64);
@@ -83,11 +123,51 @@ pub async fn run(
         .map(|r| (r.rel.clone(), r))
         .collect();
 
+    // 入站任务：把这一轮在源目录里见到的设备登记/刷新「最近可见时间」。
+    // 删除标记的归属校验要靠这张表，所以必须在处理标记之前更新。
+    if opts.inbound.is_some() {
+        let ts = crate::store::now();
+        let mut seen: Vec<String> = super::inbound::seen_devices(&scan.files)
+            .into_iter()
+            .collect();
+        seen.sort();
+        for name in seen {
+            if store
+                .register_inbound_device(job_id, &name, None)
+                .is_err()
+            {
+                continue;
+            }
+            let _ = store.touch_inbound_device(job_id, &name, ts);
+        }
+    }
+
+    // 入站任务的删除请求先于候选计算落地：否则同一个路径可能「本轮先上传、再删除」，
+    // 白传一次还多一次风控面。普通镜像任务不走到这里。
+    let mut deleted_here: HashSet<String> = HashSet::new();
+    if opts.inbound.is_some() {
+        let local_rels: HashSet<&str> = scan.files.iter().map(|f| f.rel.as_str()).collect();
+        deleted_here = apply_inbound_tombstones(
+            ctx,
+            dest.as_ref(),
+            store,
+            job_id,
+            remote_dir,
+            &scan.tombstones,
+            &local_rels,
+        )
+        .await?;
+    }
+
     let mut candidates: Vec<LocalFile> = Vec::new();
     let mut skipped: u64 = 0;
     // 本次不需要上传、但索引里已有确认记录的文件：开了删本地时可以直接清
     let mut already_in_cloud: Vec<LocalFile> = Vec::new();
     for f in &scan.files {
+        // 本轮刚按删除标记删掉的路径（客户端又重新放回来了）：下一轮再当新文件传
+        if deleted_here.contains(&f.rel) {
+            continue;
+        }
         let expected = remote_path_of(remote_dir, &f.rel);
         match index.get(&f.rel) {
             Some(row)
@@ -113,11 +193,10 @@ pub async fn run(
         skipped
     ));
 
-    // 3. 清理上次中断留下的临时文件
-    cleanup_pending(ctx, dest.as_ref(), store, job_id).await?;
-
-    // 4. 首次认领（索引为空且远端已有内容时）
-    let first_run = index.is_empty() && !opts.skip_adopt;
+    // 3. 首次认领（索引为空且远端已有内容时）。
+    //    入站任务不做认领：投递队列是瞬态副本，按大小认领后可能把旧版本当成本轮结果，
+    //    在「上传后删本地」下就把唯一副本删掉了。
+    let first_run = index.is_empty() && !opts.skip_adopt && opts.inbound.is_none();
     let mut replaced: HashSet<String> = HashSet::new();
     if first_run && !candidates.is_empty() {
         ctx.info(
@@ -167,10 +246,94 @@ pub async fn run(
     ensure_dir_cached(ctx, dest.as_ref(), store, &mut dirs, remote_dir).await?;
 
     let mut streak = 0u32;
-    let batch = (policy.upload_batch as usize).clamp(1, 512);
+    let mut upload_order: Vec<LocalFile> = candidates.clone();
+    let mut batch = (policy.upload_batch as usize).clamp(1, 512);
+
+    // 入站（投递队列）模式：过滤半成品/刚写入/仍在隔离的文件，按最老优先切预算，
+    // 再按设备归组排序。普通镜像任务完全走不到这里，行为不变。
+    if let Some(inbound) = &opts.inbound {
+        let failures: std::collections::HashMap<String, crate::model::InboundFailureRow> = store
+            .load_inbound_failures(job_id)
+            .map_err(RunAbort::Error)?
+            .into_iter()
+            .map(|r| (r.rel.clone(), r))
+            .collect();
+        let now_s = inbound::now_secs();
+        let skipped_by_rule = candidates
+            .iter()
+            .filter(|f| inbound::skip_reason(f, now_s).is_some())
+            .count();
+        let (picked, quarantined) = inbound::pick_candidates(&candidates, &failures, now_s);
+        if quarantined > 0 {
+            ctx.warn(format!(
+                "{quarantined} 个文件连续失败已被隔离（内容变化或人工放行后重试）"
+            ));
+            ctx.with_stats(|s| s.quarantined = quarantined);
+        }
+        if skipped_by_rule > 0 {
+            ctx.info(format!(
+                "{skipped_by_rule} 个文件暂不处理（客户端半成品，或刚写入不足 120 秒）"
+            ));
+        }
+
+        let pressured = inbound::is_pressured(
+            inbound.reserve_bytes,
+            inbound::free_bytes_of(&opts.source),
+        );
+        if pressured {
+            ctx.warn(format!(
+                "投递目录剩余空间低于保留值 {}，本轮放宽预算、减小批量，尽快排空队列",
+                human(inbound.reserve_bytes)
+            ));
+            ctx.with_stats(|s| s.pressure = true);
+        }
+        let budget = inbound::effective_budget(inbound, pressured);
+        let cursor_key = format!("inbound_cursor_{job_id}");
+        let cursor = store
+            .get_setting(&cursor_key)
+            .map_err(RunAbort::Error)?;
+        let plan = inbound::plan_round(&candidates, &picked, budget, cursor.as_deref());
+        ctx.with_stats(|s| {
+            s.backlog_files = plan.backlog_files;
+            s.backlog_bytes = plan.backlog_bytes;
+        });
+        ctx.info(format!(
+            "队列：积压 {} 个文件（{}），本轮安排 {} 个 / {} 台设备{}",
+            plan.backlog_files,
+            human(plan.backlog_bytes),
+            plan.order.len(),
+            plan.devices.len(),
+            if plan.truncated {
+                "，受单轮预算限制只取最老的这部分"
+            } else {
+                ""
+            }
+        ));
+        for device in &plan.devices {
+            ctx.info(format!(
+                "  设备 {}：{} 个文件（{}）",
+                device.name,
+                device.files,
+                human(device.bytes)
+            ));
+        }
+        upload_order = plan.order.iter().map(|&i| candidates[i].clone()).collect();
+        batch = inbound::effective_batch(inbound, policy.upload_batch, pressured) as usize;
+
+        // 本轮的预算/受压状态与游标：无论中途是否中止，都记下来
+        match &plan.next_cursor {
+            Some(c) => store
+                .set_setting(&cursor_key, c)
+                .map_err(RunAbort::Error)?,
+            None => store
+                .delete_setting(&cursor_key)
+                .map_err(RunAbort::Error)?,
+        }
+    }
+
     let mut chunk: Vec<PendingUpload> = Vec::with_capacity(batch);
 
-    for f in &candidates {
+    for f in &upload_order {
         ctx.checkpoint()?;
         let dst = remote_path_of(remote_dir, &f.rel);
         let (dir, name) = split_path(&dst);
@@ -187,7 +350,11 @@ pub async fn run(
 
         let temp = join_path(&dir, &format!("{name}.bmpart"));
         let pending_id = store.add_pending(job_id, &temp).map_err(RunAbort::Error)?;
-        let expect_existing = index.contains_key(&f.rel) || replaced.contains(&f.rel);
+        // 入站任务不做认领，索引里不一定有记录，但云端同一路径很可能已经有一份
+        // （客户端重推同一个文件）。按「可能已存在」处理，直接走先删旧再改名的常规路径。
+        let expect_existing = opts.inbound.is_some()
+            || index.contains_key(&f.rel)
+            || replaced.contains(&f.rel);
         chunk.push(PendingUpload {
             file: f.clone(),
             dst,
@@ -255,16 +422,20 @@ pub async fn run(
         }
     }
 
-    // 8. 处理客户端写的删除标记（本地删除 → 云端删除）
-    process_tombstones(
-        ctx,
-        dest.as_ref(),
-        store,
-        job_id,
-        remote_dir,
-        &scan.tombstones,
-    )
-    .await?;
+    // 8. 处理客户端写的删除标记（本地删除 → 云端删除）。
+    //    入站任务在前面的候选计算之前已经处理过（见 `apply_inbound_tombstones`），
+    //    这里只保留普通镜像任务的原有行为，一行不改。
+    if opts.inbound.is_none() {
+        process_tombstones(
+            ctx,
+            dest.as_ref(),
+            store,
+            job_id,
+            remote_dir,
+            &scan.tombstones,
+        )
+        .await?;
+    }
 
     Ok(())
 }
@@ -401,6 +572,204 @@ fn remove_local(ctx: &RunCtx, opts: &MirrorOptions, root: &Path, f: &LocalFile) 
 ///
 /// 标记文件由客户端生成（JSON 数组，路径相对标记文件所在目录）。处理成功的标记
 /// 会被删掉；有失败项则保留，下一轮重试（已经删掉的行下次会因索引里没有而跳过）。
+/// 入站任务的删除：先把标记里的路径写成账本行，再按账本执行，最后才删标记文件。
+///
+/// 与 `process_tombstones` 的区别（普通镜像任务继续用那个）：
+///   - 请求先落库：标记文件丢了也不会丢删除意图，失败的行下轮继续；
+///   - **本地本轮仍存在的路径不删**：客户端可能已经重新放回了新版本；
+///   - 标记目录首段必须是已登记设备，否则整份标记标成「待确认」留在原地等人处理。
+///
+/// 返回本轮实际删掉的 `rel` 集合，供候选计算把同名文件让开一轮。
+async fn apply_inbound_tombstones(
+    ctx: &RunCtx,
+    dest: &dyn Destination,
+    store: &Store,
+    job_id: i64,
+    remote_dir: &str,
+    tombstones: &[(PathBuf, String)],
+    local_rels: &HashSet<&str>,
+) -> Result<HashSet<String>, RunAbort> {
+    use crate::model::tombstone_status as ts;
+
+    let mut removed: HashSet<String> = HashSet::new();
+    if tombstones.is_empty() {
+        return Ok(removed);
+    }
+
+    // 只有「已确认」的设备才获得删除权。自动登记只说明见过这个目录名，
+    // 不能据此让任何能写共享的人删掉别人的云端数据。
+    let trusted_devices: HashSet<String> = store
+        .list_inbound_devices(job_id)
+        .map_err(RunAbort::Error)?
+        .into_iter()
+        .filter(|d| d.trusted)
+        .map(|d| d.name)
+        .collect();
+    let index: HashMap<String, FileRow> = store
+        .load_files(job_id)
+        .map_err(RunAbort::Error)?
+        .into_iter()
+        .map(|r| (r.rel.clone(), r))
+        .collect();
+    let dir_prefix = format!("{}/", remote_dir.trim_end_matches('/'));
+    let policy = ctx.policy().clone();
+    let mut streak = 0u32;
+
+    // 1) 先把标记里能读到的路径写进账本（不碰云端）
+    for (path, rel_dir) in tombstones {
+        let marker = path.to_string_lossy().to_string();
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                ctx.warn(format!("读取删除标记 {marker} 失败：{e}"));
+                continue;
+            }
+        };
+        let rels = match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(serde_json::Value::Array(items)) => items
+                .into_iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect::<Vec<_>>(),
+            Ok(serde_json::Value::String(s)) => vec![s],
+            _ => {
+                ctx.warn(format!("删除标记格式不对，跳过：{marker}"));
+                continue;
+            }
+        };
+
+        for rel in rels {
+            let rel = rel.trim();
+            if rel.is_empty() {
+                continue;
+            }
+            if !is_safe_rel(rel) {
+                ctx.warn(format!("删除标记里的路径不合法，跳过：{rel}"));
+                continue;
+            }
+            let full_rel = if rel_dir.is_empty() {
+                rel.to_string()
+            } else {
+                format!("{rel_dir}/{rel}")
+            };
+            let device = super::inbound::device_key(&full_rel);
+            // 标记所在目录的首段（空 = 标记放在源目录根上）
+            let marker_device = rel_dir
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let (status, reason) = if marker_device.is_empty() {
+                // 根目录的标记可以指向任何设备，等于跨设备授权删除：一律人工确认。
+                (ts::PENDING_CONFIRM, Some("删除标记放在源目录根上，需人工确认"))
+            } else if device != marker_device {
+                // 硬规则：一台设备的标记只能删它自己目录下的路径。
+                // 这是防止「能写共享的人删掉别人数据」的那道线。
+                (
+                    ts::PENDING_CONFIRM,
+                    Some("删除标记指向了其它设备的目录，越权（默认拒绝，需人工确认才执行）"),
+                )
+            } else if !trusted_devices.contains(&device) {
+                (ts::PENDING_CONFIRM, Some("该设备尚未确认，删除请求需人工确认"))
+            } else {
+                (ts::PENDING, None)
+            };
+            let _ = store.ingest_tombstone(
+                job_id,
+                &marker,
+                &full_rel,
+                (!device.is_empty()).then_some(device.as_str()),
+                "marker",
+                status,
+                reason,
+            );
+        }
+    }
+
+    // 2) 按账本执行：只删「索引里有 + 在任务目录下 + 本地本轮已不存在」的
+    let open = store.list_open_tombstones(job_id).map_err(RunAbort::Error)?;
+    let mut marker_failed: HashSet<String> = HashSet::new();
+    for row in open {
+        if row.status != ts::PENDING && row.status != ts::FAILED {
+            continue;
+        }
+        ctx.checkpoint()?;
+        let Some(index_row) = index.get(&row.rel) else {
+            // 从没上传过、或已经删过：账本直接关掉
+            store
+                .mark_tombstone(row.id, ts::SKIPPED, Some("索引里没有这个路径"))
+                .map_err(RunAbort::Error)?;
+            continue;
+        };
+        if local_rels.contains(row.rel.as_str()) {
+            store
+                .mark_tombstone(
+                    row.id,
+                    ts::SKIPPED,
+                    Some("本地本轮仍存在（可能是重新放回的新版本），这次不删"),
+                )
+                .map_err(RunAbort::Error)?;
+            continue;
+        }
+        if !index_row.remote_path.starts_with(&dir_prefix) {
+            store
+                .mark_tombstone(row.id, ts::SKIPPED, Some("远端路径不在本任务目录下"))
+                .map_err(RunAbort::Error)?;
+            continue;
+        }
+        match dest.delete(&index_row.remote_path).await {
+            Ok(()) | Err(DestError::NotFound(_)) => {
+                store
+                    .delete_file_row(job_id, &row.rel)
+                    .map_err(RunAbort::Error)?;
+                store
+                    .mark_tombstone(row.id, ts::DELETED, None)
+                    .map_err(RunAbort::Error)?;
+                removed.insert(row.rel.clone());
+                ctx.with_stats(|s| s.deleted += 1);
+                ctx.info(format!("按删除标记移除云端 {}", index_row.remote_path));
+            }
+            Err(DestError::RiskControl(m)) => {
+                // 风控要整轮停下；先记下失败，下一轮继续
+                store
+                    .mark_tombstone(row.id, ts::FAILED, Some(m.as_str()))
+                    .map_err(RunAbort::Error)?;
+                return Err(RunAbort::RiskControl(m));
+            }
+            Err(e) => {
+                store
+                    .mark_tombstone(row.id, ts::FAILED, Some(e.message()))
+                    .map_err(RunAbort::Error)?;
+                marker_failed.insert(row.marker_path.clone());
+                streak = register_failure(ctx, &row.rel, &e, streak)?;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(policy.delete_gap_ms)).await;
+    }
+
+    // 3) 标记里没有未终态请求了才删标记文件；有失败就留着，下轮重试
+    for (path, _) in tombstones {
+        let marker = path.to_string_lossy().to_string();
+        if marker_failed.contains(&marker) {
+            ctx.warn(format!("删除标记 {marker} 还有失败项，保留到下一轮"));
+            continue;
+        }
+        let open = store
+            .open_tombstone_count_of_marker(job_id, &marker)
+            .map_err(RunAbort::Error)?;
+        if open > 0 {
+            // 还有待人工确认的条目：标记留着，等人处理
+            continue;
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) => ctx.warn(format!("删除标记 {marker} 处理完但删不掉：{e}")),
+        }
+    }
+
+    Ok(removed)
+}
+
 async fn process_tombstones(
     ctx: &RunCtx,
     dest: &dyn Destination,
@@ -685,6 +1054,9 @@ async fn commit_chunk(
     }
 
     // ---- 阶段一：并发写进各自的临时名 ----
+    // 写完后立刻复核源文件是否还是扫描时的样子。客户端可能在我们读完到正式名出现
+    // 之间换上新版本：此时发上去的是旧内容，而本地那份唯一副本会被「上传后删本地」
+    // 删掉。发现不一致就回滚临时名，留到下一轮，不算失败、不进隔离。
     let mut set = tokio::task::JoinSet::new();
     for (idx, item) in items.iter().enumerate() {
         let dest = dest.clone();
@@ -694,16 +1066,42 @@ async fn commit_chunk(
         let expect_existing = item.expect_existing;
         set.spawn(async move {
             let res = stage_one(&ctx, dest.as_ref(), &file, &dst, expect_existing).await;
-            (idx, res)
+            let deferred = match &res {
+                Ok(staged) if !staged.temp_path.is_empty() && !local_still_matches(&file) => {
+                    let _ = dest.delete(&staged.temp_path).await;
+                    true
+                }
+                _ => false,
+            };
+            (idx, res, deferred)
         });
     }
 
     let mut results: Vec<Option<Result<StagedUpload, DestError>>> = vec![None; items.len()];
+    let mut deferred: Vec<usize> = Vec::new();
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok((idx, res)) => results[idx] = Some(res),
+            Ok((idx, res, was_deferred)) => {
+                if was_deferred {
+                    deferred.push(idx);
+                    results[idx] = None;
+                } else {
+                    results[idx] = Some(res);
+                }
+            }
             Err(e) => return Err(RunAbort::Error(format!("上传任务异常退出: {e}"))),
         }
+    }
+
+    // 被推迟的文件：清掉 pending 行、记一笔统计，下一轮重新比对上传。
+    for idx in deferred {
+        let item = &items[idx];
+        store.remove_pending(item.pending_id).ok();
+        ctx.with_stats(|s| s.deferred += 1);
+        ctx.info(format!(
+            "{}: 上传途中源文件已变化，本轮不发布，下一轮重试",
+            item.file.rel
+        ));
     }
 
     // ---- 阶段二：结算这一批 ----
@@ -714,9 +1112,11 @@ async fn commit_chunk(
             Some(Err(e)) => {
                 let item = &items[idx];
                 store.remove_pending(item.pending_id).ok();
+                note_failure(store, job_id, opts, item, &e, ctx);
                 *streak = register_failure(ctx, &item.file.rel, &e, *streak)?;
             }
-            None => return Err(RunAbort::Error("上传结果缺失".to_string())),
+            // 被推迟的项：已经处理过，不参与本轮结算
+            None => {}
         }
     }
     if ready.is_empty() {
@@ -755,15 +1155,54 @@ async fn commit_chunk(
                 if opts.delete_local {
                     remove_local(ctx, opts, Path::new(&opts.source), &item.file);
                 }
+                // 成功就把这个文件的失败记录清掉（含隔离状态）
+                if opts.inbound.is_some() {
+                    let _ = store.clear_inbound_failure(job_id, &item.file.rel);
+                }
                 *streak = 0;
             }
             Err(e) => {
                 store.remove_pending(item.pending_id).ok();
+                note_failure(store, job_id, opts, item, &e, ctx);
                 *streak = register_failure(ctx, &item.file.rel, &e, *streak)?;
             }
         }
     }
     Ok(())
+}
+
+/// 记一次单文件失败（只在入站任务上落库），返回是否已进入隔离。
+///
+/// 与 `register_failure` 分工：后者管整轮的连续失败计数与中止，这里管「这个文件」
+/// 跨轮的失败次数，用来跳过反复失败的文件、不让它每轮白吃配额。
+fn note_failure(
+    store: &Store,
+    job_id: i64,
+    opts: &MirrorOptions,
+    item: &PendingUpload,
+    err: &DestError,
+    ctx: &RunCtx,
+) {
+    let Some(inbound) = &opts.inbound else {
+        return;
+    };
+    match store.record_inbound_failure(
+        job_id,
+        &item.file.rel,
+        ctx.run_id(),
+        item.file.size,
+        item.file.mtime_ns,
+        err.message(),
+        inbound.isolate_threshold(),
+    ) {
+        Ok(true) => ctx.warn(format!(
+            "{}: 已连续失败 {} 轮，暂停重试（文件内容变化或人工放行后继续）",
+            item.file.rel,
+            inbound.isolate_threshold()
+        )),
+        Ok(false) => {}
+        Err(e) => ctx.warn(format!("记录失败状态出错（不影响本次运行）: {e}")),
+    }
 }
 
 pub fn human(bytes: u64) -> String {
@@ -808,6 +1247,7 @@ mod tests {
             skip_adopt: false,
             delete_local: false,
             local_trash: None,
+            inbound: None,
         }
     }
 
@@ -1305,5 +1745,273 @@ mod tests {
         // 文件已经不存在
         std::fs::remove_file(&path).unwrap();
         assert!(!local_still_matches(&f2));
+    }
+
+    // ---------- 多设备入站 ----------
+
+    fn inbound_opts(source: &str) -> MirrorOptions {
+        let mut o = opts(source);
+        o.delete_local = true;
+        o.inbound = Some(crate::model::InboundOptions {
+            isolate_after: 2,
+            budget_bytes: 0,
+            reserve_bytes: 0,
+            pressure_batch: 2,
+        });
+        o
+    }
+
+    /// 建一个真实的任务行（入站三表有外键，测试也必须用真实 job_id）。
+    async fn store_with_job() -> (tempfile::TempDir, Store, i64) {
+        let (sd, store) = test_store().await;
+        let dest_id = store
+            .insert_destination("测试目的地", "clouddrive2", "{}", None)
+            .unwrap();
+        let job_id = store
+            .insert_job(
+                "入站测试",
+                true,
+                "mirror",
+                dest_id,
+                "/115open/inbox",
+                None,
+                None,
+                "{}",
+                None,
+            )
+            .unwrap();
+        (sd, store, job_id)
+    }
+
+    /// 造一个「投递队列」源目录：设备目录 + 足够老的文件（跳过 120 秒静置门槛）。
+    fn inbox_with(files: &[(&str, &[u8])]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3_600);
+        for (rel, content) in files {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+            let times = std::fs::FileTimes::new().set_modified(old);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(times)
+                .unwrap();
+        }
+        dir
+    }
+
+    #[tokio::test]
+    async fn 投递模式上传后清空队列并登记设备() {
+        let src = inbox_with(&[("laptop/photos/a.jpg", b"aaa"), ("phone/b.txt", b"bb")]);
+        let (_sd, store, job_id) = store_with_job().await;
+        let dest = std::sync::Arc::new(FakeDest::new());
+        let o = inbound_opts(src.path().to_str().unwrap());
+        let (ctx, _log) = test_ctx(fast_policy());
+        run(&ctx, &(as_dyn(&dest)), &store, job_id, "/115open/inbox", &o)
+            .await
+            .unwrap();
+
+        assert!(dest.exists("/115open/inbox/laptop/photos/a.jpg"));
+        assert!(dest.exists("/115open/inbox/phone/b.txt"));
+        assert!(!src.path().join("laptop/photos/a.jpg").exists(), "队列应清空");
+        assert!(!src.path().join("phone/b.txt").exists());
+        let devices = store.list_inbound_devices(job_id).unwrap();
+        assert_eq!(devices.len(), 2);
+        assert!(devices.iter().all(|d| !d.trusted), "自动登记不等于可信");
+    }
+
+    #[tokio::test]
+    async fn 投递模式跳过客户端半成品与刚写入的文件() {
+        let src = inbox_with(&[("laptop/ok.bin", b"ok")]);
+        // 半成品：名字就带 .part
+        std::fs::write(src.path().join("laptop/half.part"), b"xx").unwrap();
+        // 刚写入：mtime 是现在
+        std::fs::write(src.path().join("laptop/fresh.bin"), b"yy").unwrap();
+
+        let (_sd, store, job_id) = store_with_job().await;
+        let dest = std::sync::Arc::new(FakeDest::new());
+        let o = inbound_opts(src.path().to_str().unwrap());
+        let (ctx, _log) = test_ctx(fast_policy());
+        run(&ctx, &(as_dyn(&dest)), &store, job_id, "/115open/inbox", &o)
+            .await
+            .unwrap();
+
+        assert!(dest.exists("/115open/inbox/laptop/ok.bin"));
+        assert!(!dest.exists("/115open/inbox/laptop/half.part"), "半成品不能传");
+        assert!(!dest.exists("/115open/inbox/laptop/fresh.bin"), "刚写入的下轮再传");
+        // 下一轮它仍然在队列里，不会被误删
+        assert!(src.path().join("laptop/fresh.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn 投递模式禁止同步删除_也不做首次认领() {
+        let src = inbox_with(&[("laptop/a.txt", b"aaa")]);
+        let (_sd, store, job_id) = store_with_job().await;
+        let dest = std::sync::Arc::new(FakeDest::new());
+        let mut o = inbound_opts(src.path().to_str().unwrap());
+        o.sync_delete = true;
+        let (ctx, _log) = test_ctx(fast_policy());
+        let err = run(&ctx, &(as_dyn(&dest)), &store, job_id, "/115open/inbox", &o)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("同步删除"));
+
+        // 不认领：远端已有一份同大小文件，仍然要重新上传（队列副本是瞬态的）
+        let mut o = inbound_opts(src.path().to_str().unwrap());
+        o.sync_delete = false;
+        let (_sd2, store2, job_id2) = store_with_job().await;
+        let dest2 = std::sync::Arc::new(FakeDest::new());
+        dest2.put("/115open/inbox/laptop/a.txt", b"aaa");
+        let (ctx2, _log2) = test_ctx(fast_policy());
+        run(&ctx2, &(as_dyn(&dest2)), &store2, job_id2, "/115open/inbox", &o)
+            .await
+            .unwrap();
+        assert_eq!(dest2.list_count(), 0, "入站模式不读远端目录");
+        assert_eq!(dest2.upload_count(), 1, "应重新上传一次");
+    }
+
+    #[tokio::test]
+    async fn 投递模式连续失败后隔离_内容变化自动放行() {
+        let src = inbox_with(&[("laptop/bad.bin", b"bad"), ("laptop/good.bin", b"good")]);
+        let (_sd, store, job_id) = store_with_job().await;
+        let dest = std::sync::Arc::new(FakeDest::new());
+        let o = inbound_opts(src.path().to_str().unwrap());
+
+        // 第一轮：bad.bin 失败
+        dest.fail_paths.lock().unwrap().insert("bad.bin".to_string());
+        let (ctx, _log) = test_ctx(fast_policy());
+        run(&ctx, &(as_dyn(&dest)), &store, job_id, "/115open/inbox", &o)
+            .await
+            .unwrap();
+        assert!(dest.exists("/115open/inbox/laptop/good.bin"));
+
+        // 第二轮：还是失败 → 达到阈值 2，进隔离
+        let (ctx2, _log2) = test_ctx(fast_policy());
+        run(&ctx2, &(as_dyn(&dest)), &store, job_id, "/115open/inbox", &o)
+            .await
+            .unwrap();
+        let failures = store.load_inbound_failures(job_id).unwrap();
+        let bad = failures.iter().find(|r| r.rel.ends_with("bad.bin")).unwrap();
+        assert!(bad.quarantined, "连续两轮失败应被隔离");
+
+        // 第三轮：不再尝试上传 bad.bin
+        let before = dest.upload_count();
+        let (ctx3, _log3) = test_ctx(fast_policy());
+        run(&ctx3, &(as_dyn(&dest)), &store, job_id, "/115open/inbox", &o)
+            .await
+            .unwrap();
+        assert_eq!(dest.upload_count(), before, "隔离后不该再尝试");
+
+        // 内容变化 → 自动放行
+        dest.fail_paths.lock().unwrap().clear();
+        std::fs::write(src.path().join("laptop/bad.bin"), b"fixed").unwrap();
+        let times = std::fs::FileTimes::new()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3_600));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(src.path().join("laptop/bad.bin"))
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+        let (ctx4, _log4) = test_ctx(fast_policy());
+        run(&ctx4, &(as_dyn(&dest)), &store, job_id, "/115open/inbox", &o)
+            .await
+            .unwrap();
+        assert!(dest.exists("/115open/inbox/laptop/bad.bin"), "修好后应传上去");
+    }
+
+    #[tokio::test]
+    async fn 投递模式的删除标记只作用于本设备目录() {
+        let src = inbox_with(&[("laptop/a.txt", b"aaa"), ("phone/b.txt", b"bbb")]);
+        let (_sd, store, job_id) = store_with_job().await;
+        let dest = std::sync::Arc::new(FakeDest::new());
+        let o = inbound_opts(src.path().to_str().unwrap());
+        let (ctx, _log) = test_ctx(fast_policy());
+        run(&ctx, &(as_dyn(&dest)), &store, job_id, "/115open/inbox", &o)
+            .await
+            .unwrap();
+        // 两台设备都确认
+        store.set_inbound_device_trusted(job_id, "laptop", true).unwrap();
+        store.set_inbound_device_trusted(job_id, "phone", true).unwrap();
+
+        // 上传成功后队列已被清空（delete_local 会顺手删掉空目录），
+        // 这里重建设备目录再写标记。laptop 的标记只声明删自己的，跨设备的那条必须被拒。
+        std::fs::create_dir_all(src.path().join("laptop")).unwrap();
+        std::fs::write(
+            src.path().join("laptop/.qm-delete"),
+            r#"["a.txt", "../phone/b.txt", "phone/b.txt"]"#,
+        )
+        .unwrap();
+
+        let (ctx2, _log2) = test_ctx(fast_policy());
+        run(&ctx2, &(as_dyn(&dest)), &store, job_id, "/115open/inbox", &o)
+            .await
+            .unwrap();
+
+        assert!(!dest.exists("/115open/inbox/laptop/a.txt"), "本设备的应删除");
+        assert!(
+            dest.exists("/115open/inbox/phone/b.txt"),
+            "跨设备的删除必须被拒"
+        );
+        // 越权那条被拒：既不能删云端，也不该留成待执行状态
+        let all = store.list_tombstones(job_id, None, 50).unwrap();
+        let cross = all
+            .iter()
+            .find(|r| r.rel.contains("phone"))
+            .expect("越权请求应留痕");
+        assert!(
+            cross.status == "skipped" || cross.status == "pending_confirm",
+            "越权请求不能自动执行，实际状态: {}",
+            cross.status
+        );
+        assert!(store.list_open_tombstones(job_id).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn 投递模式本地仍有同名文件时不删云端() {
+        let src = inbox_with(&[("laptop/a.txt", b"aaa")]);
+        let (_sd, store, job_id) = store_with_job().await;
+        let dest = std::sync::Arc::new(FakeDest::new());
+        let o = inbound_opts(src.path().to_str().unwrap());
+        let (ctx, _log) = test_ctx(fast_policy());
+        run(&ctx, &(as_dyn(&dest)), &store, job_id, "/115open/inbox", &o)
+            .await
+            .unwrap();
+        store.set_inbound_device_trusted(job_id, "laptop", true).unwrap();
+
+        // 客户端重新放回了同名文件（还没传），同时写了删除标记。
+        // 本地仍存在 → 删除意图被忽略，云端保留（可能是新版本的前身）。
+        std::fs::create_dir_all(src.path().join("laptop")).unwrap();
+        std::fs::write(src.path().join("laptop/a.txt"), b"new").unwrap();
+        std::fs::write(src.path().join("laptop/.qm-delete"), r#"["a.txt"]"#).unwrap();
+
+        let (ctx2, _log2) = test_ctx(fast_policy());
+        run(&ctx2, &(as_dyn(&dest)), &store, job_id, "/115open/inbox", &o)
+            .await
+            .unwrap();
+
+        assert!(
+            dest.exists("/115open/inbox/laptop/a.txt"),
+            "本地仍存在时不能删云端（可能是新版本）"
+        );
+    }
+
+    #[tokio::test]
+    async fn 普通镜像任务不受入站规则影响() {
+        let src = sample_source();
+        let (_sd, store) = test_store().await;
+        let dest = std::sync::Arc::new(FakeDest::new());
+        // 普通任务：不开 inbound，delete_local 关，sync_delete 关
+        let o = opts(src.path().to_str().unwrap());
+        let (ctx, _log) = test_ctx(fast_policy());
+        run(&ctx, &(as_dyn(&dest)), &store, 1, "/115open/backup", &o)
+            .await
+            .unwrap();
+        assert!(dest.exists("/115open/backup/a.txt"));
+        assert!(src.path().join("a.txt").exists(), "普通任务不删本地");
+        // 也不该产生设备登记
+        assert!(store.list_inbound_devices(1).unwrap().is_empty());
     }
 }

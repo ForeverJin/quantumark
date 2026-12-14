@@ -13,9 +13,24 @@ use std::sync::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{
-    ArchiveRow, DestinationRow, FileRow, JobRow, PendingRow, Policy, RestoreRow, RestoreStats,
-    RunRow, RunStats,
+    ArchiveRow, DestinationRow, FileRow, InboundDeviceRow, InboundFailureRow, InboundTombstoneRow,
+    JobRow, PendingRow, Policy, RestoreRow, RestoreStats, RunRow, RunStats,
 };
+
+fn row_to_tombstone(r: &rusqlite::Row<'_>) -> rusqlite::Result<InboundTombstoneRow> {
+    Ok(InboundTombstoneRow {
+        id: r.get(0)?,
+        job_id: r.get(1)?,
+        rel: r.get(2)?,
+        device: r.get(3)?,
+        marker_path: r.get(4)?,
+        source: r.get(5)?,
+        status: r.get(6)?,
+        reason: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+    })
+}
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -144,10 +159,64 @@ impl Store {
                 error       TEXT,
                 log_path    TEXT
             );
+
+            -- ===== 多设备入站（投递队列）=====
+            -- 设备登记：只用于展示与审计，不是任何事实来源。文件归属由 files.rel 首段推导。
+            CREATE TABLE IF NOT EXISTS inbound_devices (
+                job_id       INTEGER NOT NULL,
+                name         TEXT NOT NULL,
+                note         TEXT,
+                created_at   INTEGER NOT NULL,
+                last_seen_at INTEGER,
+                -- 只有确认过的设备才允许凭 .qm-delete 删除云端文件。
+                -- 自动登记只代表「见过」，不能自动获得删除权。
+                trusted      INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (job_id, name),
+                FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+            );
+
+            -- 单文件失败隔离。last_size/last_mtime_ns 是「内容变了就自动放行」的依据；
+            -- last_run_id 用于同一轮内去重，否则一批里失败几次就凑满「几轮」。
+            CREATE TABLE IF NOT EXISTS inbound_failures (
+                job_id          INTEGER NOT NULL,
+                rel             TEXT NOT NULL,
+                attempts        INTEGER NOT NULL DEFAULT 0,
+                quarantined     INTEGER NOT NULL DEFAULT 0,
+                last_size       INTEGER NOT NULL DEFAULT -1,
+                last_mtime_ns   INTEGER NOT NULL DEFAULT -1,
+                last_run_id     INTEGER,
+                first_failed_at INTEGER NOT NULL,
+                last_failed_at  INTEGER NOT NULL,
+                last_error      TEXT,
+                PRIMARY KEY (job_id, rel),
+                FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_inbound_failures_q
+                ON inbound_failures(job_id, quarantined);
+
+            -- 删除账本：客户端删除请求 + 每条删除的审计，终态行保留不清。
+            CREATE TABLE IF NOT EXISTS inbound_tombstones (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id      INTEGER NOT NULL,
+                rel         TEXT NOT NULL,
+                device      TEXT,
+                marker_path TEXT NOT NULL,
+                source      TEXT NOT NULL,
+                status      TEXT NOT NULL,
+                reason      TEXT,
+                created_at  INTEGER NOT NULL,
+                updated_at  INTEGER NOT NULL,
+                FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_inbound_tombstones_open
+                ON inbound_tombstones(job_id, status, id);
+            CREATE INDEX IF NOT EXISTS idx_inbound_tombstones_job
+                ON inbound_tombstones(job_id, id DESC);
             "#,
         )
         .map_err(|e| format!("建表失败: {e}"))?;
-        conn.pragma_update(None, "user_version", 1)
+        // 纯记录：没有任何代码分支依赖这个版本号，降级被旧二进制写回 1 也无害。
+        conn.pragma_update(None, "user_version", 2)
             .map_err(|e| format!("写入 schema 版本失败: {e}"))?;
         Ok(())
     }
@@ -168,6 +237,13 @@ impl Store {
         )
         .optional()
         .map_err(|e| format!("读设置失败: {e}"))
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute("DELETE FROM settings WHERE key = ?1", params![key])
+            .map_err(|e| format!("删设置失败: {e}"))?;
+        Ok(())
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
@@ -462,9 +538,364 @@ impl Store {
             .map_err(|e| format!("删除任务失败: {e}"))?;
         conn.execute("DELETE FROM runs WHERE job_id = ?1", params![id])
             .map_err(|e| format!("删除任务失败: {e}"))?;
+        // 入站三表显式删：降级回旧二进制时不会有代码清它们，只能靠 FK cascade 兜底。
+        for table in ["inbound_devices", "inbound_failures", "inbound_tombstones"] {
+            conn.execute(&format!("DELETE FROM {table} WHERE job_id = ?1"), params![id])
+                .map_err(|e| format!("删除任务失败: {e}"))?;
+        }
         conn.execute("DELETE FROM jobs WHERE id = ?1", params![id])
             .map_err(|e| format!("删除任务失败: {e}"))?;
         Ok(())
+    }
+
+    // ---------- 多设备入站：设备 ----------
+
+    pub fn list_inbound_devices(&self, job_id: i64) -> Result<Vec<InboundDeviceRow>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT job_id, name, note, created_at, last_seen_at, trusted
+                 FROM inbound_devices WHERE job_id = ?1 ORDER BY name",
+            )
+            .map_err(|e| format!("查询入站设备失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![job_id], |r| {
+                Ok(InboundDeviceRow {
+                    job_id: r.get(0)?,
+                    name: r.get(1)?,
+                    note: r.get(2)?,
+                    created_at: r.get(3)?,
+                    last_seen_at: r.get(4)?,
+                    trusted: r.get::<_, i64>(5)? != 0,
+                })
+            })
+            .map_err(|e| format!("查询入站设备失败: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("查询入站设备失败: {e}"))
+    }
+
+    /// 登记设备；已登记则原样保留（不覆盖 note）。
+    pub fn register_inbound_device(
+        &self,
+        job_id: i64,
+        name: &str,
+        note: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO inbound_devices(job_id, name, note, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(job_id, name) DO NOTHING",
+            params![job_id, name, note, now()],
+        )
+        .map_err(|e| format!("登记入站设备失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 记录最近一次在源目录里见到这个设备；未登记的设备不建行（避免扫描把垃圾目录登记进来）。
+    pub fn touch_inbound_device(&self, job_id: i64, name: &str, seen_at: i64) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE inbound_devices SET last_seen_at = ?3 WHERE job_id = ?1 AND name = ?2",
+            params![job_id, name, seen_at],
+        )
+        .map_err(|e| format!("更新入站设备失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 确认/取消确认一台设备。只有确认过的设备才能凭 `.qm-delete` 删除云端文件——
+    /// 自动登记只是「见过」，不代表可信。
+    pub fn set_inbound_device_trusted(
+        &self,
+        job_id: i64,
+        name: &str,
+        trusted: bool,
+    ) -> Result<(), String> {
+        let conn = self.lock();
+        let ts = now();
+        conn.execute(
+            "INSERT INTO inbound_devices(job_id, name, created_at, trusted)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(job_id, name) DO UPDATE SET trusted = excluded.trusted",
+            params![job_id, name, ts, trusted as i64],
+        )
+        .map_err(|e| format!("更新设备信任状态失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn delete_inbound_device(&self, job_id: i64, name: &str) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM inbound_devices WHERE job_id = ?1 AND name = ?2",
+            params![job_id, name],
+        )
+        .map_err(|e| format!("删除入站设备失败: {e}"))?;
+        Ok(())
+    }
+
+    // ---------- 多设备入站：失败与隔离 ----------
+
+    pub fn load_inbound_failures(&self, job_id: i64) -> Result<Vec<InboundFailureRow>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT job_id, rel, attempts, quarantined, last_size, last_mtime_ns,
+                        last_run_id, first_failed_at, last_failed_at, last_error
+                 FROM inbound_failures WHERE job_id = ?1 ORDER BY rel",
+            )
+            .map_err(|e| format!("查询失败记录失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![job_id], |r| {
+                Ok(InboundFailureRow {
+                    job_id: r.get(0)?,
+                    rel: r.get(1)?,
+                    attempts: r.get::<_, i64>(2)? as u32,
+                    quarantined: r.get::<_, i64>(3)? != 0,
+                    last_size: r.get(4)?,
+                    last_mtime_ns: r.get(5)?,
+                    last_run_id: r.get(6)?,
+                    first_failed_at: r.get(7)?,
+                    last_failed_at: r.get(8)?,
+                    last_error: r.get(9)?,
+                })
+            })
+            .map_err(|e| format!("查询失败记录失败: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("查询失败记录失败: {e}"))
+    }
+
+    /// 列出失败记录；`only_quarantined` 只返回已隔离的。
+    pub fn list_inbound_failures(
+        &self,
+        job_id: i64,
+        only_quarantined: bool,
+    ) -> Result<Vec<InboundFailureRow>, String> {
+        let all = self.load_inbound_failures(job_id)?;
+        Ok(if only_quarantined {
+            all.into_iter().filter(|r| r.quarantined).collect()
+        } else {
+            all
+        })
+    }
+
+    /// 记一次失败，返回是否已进入隔离。
+    ///
+    /// 同一轮内对同一个 `rel` 只计一次（`last_run_id` 去重）；内容的 size/mtime 变了
+    /// 就重新计数，这样客户端修好或重推的文件能自动恢复。
+    pub fn record_inbound_failure(
+        &self,
+        job_id: i64,
+        rel: &str,
+        run_id: i64,
+        size: i64,
+        mtime_ns: i64,
+        err: &str,
+        isolate_after: u32,
+    ) -> Result<bool, String> {
+        let conn = self.lock();
+        let existing: Option<(i64, i64, i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT attempts, last_size, last_mtime_ns, last_run_id
+                 FROM inbound_failures WHERE job_id = ?1 AND rel = ?2",
+                params![job_id, rel],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| format!("记录失败状态失败: {e}"))?;
+
+        let ts = now();
+        let (attempts, first) = match existing {
+            None => (1, ts),
+            Some((attempts, last_size, last_mtime, last_run)) => {
+                let same_content = last_size == size && last_mtime == mtime_ns;
+                if last_run == Some(run_id) {
+                    // 同一轮里的重复失败（一批里重试多次）不重复计数
+                    (attempts.max(1), ts)
+                } else if same_content {
+                    (attempts + 1, ts)
+                } else {
+                    (1, ts)
+                }
+            }
+        };
+        let threshold = isolate_after.max(1) as i64;
+        let quarantine = attempts >= threshold;
+
+        // first_failed_at 保留第一次的时间：用 UPSERT 时只在内容变化/新行时刷新。
+        let first_failed_at: i64 = conn
+            .query_row(
+                "SELECT first_failed_at FROM inbound_failures WHERE job_id = ?1 AND rel = ?2",
+                params![job_id, rel],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("记录失败状态失败: {e}"))?
+            .unwrap_or(first);
+
+        conn.execute(
+            "INSERT INTO inbound_failures(
+                 job_id, rel, attempts, quarantined, last_size, last_mtime_ns,
+                 last_run_id, first_failed_at, last_failed_at, last_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(job_id, rel) DO UPDATE SET
+                 attempts = excluded.attempts,
+                 quarantined = excluded.quarantined,
+                 last_size = excluded.last_size,
+                 last_mtime_ns = excluded.last_mtime_ns,
+                 last_run_id = excluded.last_run_id,
+                 first_failed_at = excluded.first_failed_at,
+                 last_failed_at = excluded.last_failed_at,
+                 last_error = excluded.last_error",
+            params![
+                job_id,
+                rel,
+                attempts,
+                quarantine as i64,
+                size,
+                mtime_ns,
+                run_id,
+                first_failed_at,
+                ts,
+                err
+            ],
+        )
+        .map_err(|e| format!("记录失败状态失败: {e}"))?;
+        Ok(quarantine)
+    }
+
+    pub fn clear_inbound_failure(&self, job_id: i64, rel: &str) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM inbound_failures WHERE job_id = ?1 AND rel = ?2",
+            params![job_id, rel],
+        )
+        .map_err(|e| format!("清除失败记录失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 清空某个任务的全部失败/隔离记录（`reset-index`、人工放行）。
+    pub fn clear_inbound_failures(&self, job_id: i64) -> Result<usize, String> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM inbound_failures WHERE job_id = ?1",
+            params![job_id],
+        )
+        .map_err(|e| format!("清空失败记录失败: {e}"))
+    }
+
+    // ---------- 多设备入站：删除账本 ----------
+
+    /// 写入一条删除请求；同一条未终态请求不重复插入。
+    pub fn ingest_tombstone(
+        &self,
+        job_id: i64,
+        marker_path: &str,
+        rel: &str,
+        device: Option<&str>,
+        source: &str,
+        status: &str,
+        reason: Option<&str>,
+    ) -> Result<i64, String> {
+        let conn = self.lock();
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM inbound_tombstones
+                 WHERE job_id = ?1 AND marker_path = ?2 AND rel = ?3
+                   AND status IN ('pending', 'pending_confirm', 'failed')
+                 ORDER BY id LIMIT 1",
+                params![job_id, marker_path, rel],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("写入删除账本失败: {e}"))?;
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        let ts = now();
+        conn.execute(
+            "INSERT INTO inbound_tombstones(
+                 job_id, rel, device, marker_path, source, status, reason, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            params![job_id, rel, device, marker_path, source, status, reason, ts],
+        )
+        .map_err(|e| format!("写入删除账本失败: {e}"))?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_open_tombstones(&self, job_id: i64) -> Result<Vec<InboundTombstoneRow>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, job_id, rel, device, marker_path, source, status, reason,
+                        created_at, updated_at
+                 FROM inbound_tombstones
+                 WHERE job_id = ?1 AND status IN ('pending', 'pending_confirm', 'failed')
+                 ORDER BY id",
+            )
+            .map_err(|e| format!("查询删除账本失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![job_id], row_to_tombstone)
+            .map_err(|e| format!("查询删除账本失败: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("查询删除账本失败: {e}"))
+    }
+
+    pub fn list_tombstones(
+        &self,
+        job_id: i64,
+        status: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<InboundTombstoneRow>, String> {
+        let conn = self.lock();
+        let limit = limit.clamp(1, 2000);
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, job_id, rel, device, marker_path, source, status, reason,
+                        created_at, updated_at
+                 FROM inbound_tombstones
+                 WHERE job_id = ?1 AND (?2 IS NULL OR status = ?2)
+                 ORDER BY id DESC LIMIT ?3",
+            )
+            .map_err(|e| format!("查询删除账本失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![job_id, status, limit], row_to_tombstone)
+            .map_err(|e| format!("查询删除账本失败: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("查询删除账本失败: {e}"))
+    }
+
+    pub fn mark_tombstone(
+        &self,
+        id: i64,
+        status: &str,
+        reason: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE inbound_tombstones SET status = ?2, reason = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id, status, reason, now()],
+        )
+        .map_err(|e| format!("更新删除账本失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 某个标记文件是否还有未终态请求（决定处理完后能不能删掉标记文件）。
+    pub fn open_tombstone_count_of_marker(
+        &self,
+        job_id: i64,
+        marker_path: &str,
+    ) -> Result<usize, String> {
+        let conn = self.lock();
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM inbound_tombstones
+                 WHERE job_id = ?1 AND marker_path = ?2
+                   AND status IN ('pending', 'pending_confirm', 'failed')",
+                params![job_id, marker_path],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("查询删除账本失败: {e}"))?;
+        Ok(n as usize)
     }
 
     // ---------- 运行记录 ----------

@@ -24,6 +24,8 @@ pub struct FakeDest {
     pub fail_uploads: Mutex<usize>,
     /// 命中这个路径时返回风控错误
     pub risk_on: Mutex<Option<String>>,
+    /// 命中这些子串的上传一律失败（按文件点名，比计数器更精确）
+    pub fail_paths: Mutex<HashSet<String>>,
     /// 接下来多少次删除要失败
     pub fail_deletes: Mutex<usize>,
     /// 接下来多少次下载要失败
@@ -190,6 +192,15 @@ impl Destination for FakeDest {
                 return Err(DestError::Transient("模拟上传失败".to_string()));
             }
         }
+        if self
+            .fail_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| req.dst_path.contains(p.as_str()))
+        {
+            return Err(DestError::Transient("模拟按路径失败".to_string()));
+        }
         let mut content = Vec::new();
         req.reader
             .read_to_end(&mut content)
@@ -343,8 +354,12 @@ pub fn test_ctx(policy: crate::model::Policy) -> (crate::jobs::RunCtx, tempfile:
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("run.log");
     let file = std::fs::File::create(&path).unwrap();
+    // 每轮给一个不同的 run id：失败隔离靠它去重「同一轮只计一次」，
+    // 固定成 1 会让同一测试里的第二轮被误当成重复。
+    static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
+    let run_id = NEXT_RUN.fetch_add(1, Ordering::Relaxed) as i64;
     let ctx = crate::jobs::RunCtx::new(
-        1,
+        run_id,
         "测试任务",
         policy,
         Arc::new(AtomicBool::new(false)),

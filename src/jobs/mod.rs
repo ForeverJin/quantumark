@@ -4,6 +4,7 @@
 pub mod archive;
 #[cfg(test)]
 pub mod fake;
+pub mod inbound;
 pub mod mirror;
 pub mod mysql;
 pub mod pipeline;
@@ -90,6 +91,11 @@ impl RunCtx {
 
     pub fn policy(&self) -> &Policy {
         &self.inner.policy
+    }
+
+    /// 本轮运行记录 id（失败隔离用它做「同一轮只计一次」的去重键）。
+    pub fn run_id(&self) -> i64 {
+        self.inner.run_id
     }
 
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
