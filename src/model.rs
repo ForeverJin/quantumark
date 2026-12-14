@@ -343,7 +343,18 @@ pub struct RunStats {
     /// 因连续失败被隔离而跳过的个数
     #[serde(default)]
     pub quarantined: u64,
-    /// 本轮扫描到的队列积压文件数与字节数（入站模式）
+    #[serde(default)]
+    pub scan_at: Option<i64>,
+    #[serde(default)]
+    pub scan_incomplete: bool,
+    #[serde(default)]
+    pub free_bytes: Option<u64>,
+    /// 扫描时的待处理总量，包含静置和隔离文件。
+    #[serde(default)]
+    pub initial_backlog: u64,
+    #[serde(default)]
+    pub settling: u64,
+    /// 本轮待处理总量扣除已提交文件，未包含扫描后的新投递。
     #[serde(default)]
     pub backlog_files: u64,
     #[serde(default)]
@@ -426,6 +437,14 @@ pub struct FileRow {
     pub updated_at: i64,
 }
 
+/// 回执只接收设备内的相对路径和文件版本，不记录客户端源目录。
+#[derive(Deserialize)]
+pub struct ReceiptFile {
+    pub rel: String,
+    pub size: i64,
+    pub mtime_ns: i64,
+}
+
 /// 入站设备（`rel` 首段），只用于展示与审计。
 #[derive(Clone, Debug, Serialize)]
 pub struct InboundDeviceRow {
@@ -434,6 +453,8 @@ pub struct InboundDeviceRow {
     pub note: Option<String>,
     pub created_at: i64,
     pub last_seen_at: Option<i64>,
+    pub last_success_at: Option<i64>,
+    pub receipts_enabled: bool,
     /// 是否已确认（只有确认过的设备才能凭 `.qm-delete` 删云端文件）
     pub trusted: bool,
 }

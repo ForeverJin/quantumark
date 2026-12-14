@@ -215,8 +215,41 @@ impl Store {
             "#,
         )
         .map_err(|e| format!("建表失败: {e}"))?;
-        // 纯记录：没有任何代码分支依赖这个版本号，降级被旧二进制写回 1 也无害。
-        conn.pragma_update(None, "user_version", 2)
+        // 标记可能跨多轮保留。已拒绝的旧请求也要保护到原标记清理完成。
+        let has_consumed: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('inbound_tombstones')
+                 WHERE name = 'marker_consumed')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("检查删除账本失败: {e}"))?;
+        if !has_consumed {
+            conn.execute_batch(
+                "ALTER TABLE inbound_tombstones ADD COLUMN marker_consumed INTEGER NOT NULL DEFAULT 0;
+                 UPDATE inbound_tombstones SET marker_consumed = 1 WHERE status IN ('deleted','skipped');",
+            )
+            .map_err(|e| format!("升级删除账本失败: {e}"))?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_inbound_marker_active
+             ON inbound_tombstones(job_id, marker_path, rel) WHERE marker_consumed = 0;",
+        )
+        .map_err(|e| format!("创建删除标记索引失败: {e}"))?;
+        for (column, ty) in [("secret", "TEXT"), ("last_success_at", "INTEGER")] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('inbound_devices') WHERE name=?1)",
+                    [column],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("检查设备表失败: {e}"))?;
+            if !exists {
+                conn.execute_batch(&format!("ALTER TABLE inbound_devices ADD COLUMN {column} {ty}"))
+                    .map_err(|e| format!("升级设备表失败: {e}"))?;
+            }
+        }
+        conn.pragma_update(None, "user_version", 4)
             .map_err(|e| format!("写入 schema 版本失败: {e}"))?;
         Ok(())
     }
@@ -573,7 +606,7 @@ impl Store {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT job_id, name, note, created_at, last_seen_at, trusted
+                "SELECT job_id, name, note, created_at, last_seen_at, trusted, last_success_at, secret IS NOT NULL
                  FROM inbound_devices WHERE job_id = ?1 ORDER BY name",
             )
             .map_err(|e| format!("查询入站设备失败: {e}"))?;
@@ -586,6 +619,8 @@ impl Store {
                     created_at: r.get(3)?,
                     last_seen_at: r.get(4)?,
                     trusted: r.get::<_, i64>(5)? != 0,
+                    last_success_at: r.get(6)?,
+                    receipts_enabled: r.get(7)?,
                 })
             })
             .map_err(|e| format!("查询入站设备失败: {e}"))?;
@@ -642,13 +677,53 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete_inbound_device(&self, job_id: i64, name: &str) -> Result<(), String> {
+    pub fn set_receipt_secret(&self, job: i64, device: &str, sealed: Option<&str>) -> Result<(), String> {
+        self.lock().execute(
+            "INSERT INTO inbound_devices(job_id, name, created_at, secret) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(job_id,name) DO UPDATE SET secret=excluded.secret",
+            params![job, device, now(), sealed],
+        ).map_err(|e| format!("保存回执权限失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn receipt_secret(&self, job: i64, device: &str) -> Result<Option<String>, String> {
+        self.lock().query_row(
+            "SELECT secret FROM inbound_devices WHERE job_id=?1 AND name=?2 AND secret IS NOT NULL",
+            params![job, device], |r| r.get(0),
+        ).optional().map_err(|e| format!("读取回执权限失败: {e}"))
+    }
+
+    /// 按主键逐项查询，禁止列举其它文件或设备。版本与上传时的索引比较规则一致。
+    pub fn receipt_states(
+        &self,
+        job: i64,
+        device: &str,
+        remote_dir: &str,
+        files: &[crate::model::ReceiptFile],
+    ) -> Result<Vec<String>, String> {
         let conn = self.lock();
-        conn.execute(
-            "DELETE FROM inbound_devices WHERE job_id = ?1 AND name = ?2",
-            params![job_id, name],
-        )
-        .map_err(|e| format!("删除入站设备失败: {e}"))?;
+        let mut stmt = conn.prepare(
+            "SELECT CASE
+             WHEN EXISTS(SELECT 1 FROM files WHERE job_id=?1 AND rel=?2 AND size=?3
+                         AND mtime_ns=?4 AND remote_path=?5) THEN 'confirmed'
+             ELSE COALESCE((SELECT CASE WHEN quarantined THEN 'quarantined' ELSE 'retrying' END
+                            FROM inbound_failures WHERE job_id=?1 AND rel=?2
+                            AND last_size=?3 AND last_mtime_ns=?4), 'pending') END"
+        ).map_err(|e| format!("准备回执查询失败: {e}"))?;
+        files.iter().map(|file| {
+            let rel = format!("{device}/{}", file.rel);
+            let remote = crate::destination::join_path(remote_dir, &rel);
+            stmt.query_row(params![job, rel, file.size, file.mtime_ns, remote], |r| r.get(0))
+                .map_err(|e| format!("读取文件回执失败: {e}"))
+        }).collect()
+    }
+
+    pub fn note_device_success(&self, job: i64, device: &str) -> Result<(), String> {
+        self.lock().execute(
+            "UPDATE inbound_devices SET last_success_at=?3
+             WHERE job_id=?1 AND name=?2 AND last_success_at IS NOT ?3",
+            params![job, device, now()],
+        ).map_err(|e| format!("更新设备上传时间失败: {e}"))?;
         Ok(())
     }
 
@@ -804,7 +879,7 @@ impl Store {
 
     // ---------- 多设备入站：删除账本 ----------
 
-    /// 写入一条删除请求；同一条未终态请求不重复插入。
+    /// 写入一条删除请求；同一标记未清理前，已拒绝、跳过或执行的路径也不能重复入账。
     pub fn ingest_tombstone(
         &self,
         job_id: i64,
@@ -820,7 +895,7 @@ impl Store {
             .query_row(
                 "SELECT id FROM inbound_tombstones
                  WHERE job_id = ?1 AND marker_path = ?2 AND rel = ?3
-                   AND status IN ('pending', 'pending_confirm', 'failed')
+                   AND marker_consumed = 0
                  ORDER BY id LIMIT 1",
                 params![job_id, marker_path, rel],
                 |r| r.get(0),
@@ -881,6 +956,36 @@ impl Store {
             .map_err(|e| format!("查询删除账本失败: {e}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("查询删除账本失败: {e}"))
+    }
+
+    /// 只允许审批仍待确认的请求，避免过期页面覆盖已作出的决定。设备信任独立管理。
+    pub fn review_tombstone(&self, job_id: i64, id: i64, approve: bool) -> Result<bool, String> {
+        use crate::model::tombstone_status as ts;
+        let (status, reason) = if approve {
+            (ts::PENDING, "已人工确认，下一轮执行")
+        } else {
+            (ts::REJECTED, "已人工拒绝")
+        };
+        self.lock()
+            .execute(
+                "UPDATE inbound_tombstones SET status = ?3, reason = ?4, updated_at = ?5
+                 WHERE job_id = ?1 AND id = ?2 AND status = 'pending_confirm'",
+                params![job_id, id, status, reason, now()],
+            )
+            .map(|n| n == 1)
+            .map_err(|e| format!("审批删除请求失败: {e}"))
+    }
+
+    /// 只有共享标记清理成功后，才允许同一路径的新删除请求入账。
+    pub fn consume_marker(&self, job_id: i64, marker: &str) -> Result<(), String> {
+        self.lock()
+            .execute(
+                "UPDATE inbound_tombstones SET marker_consumed = 1
+                 WHERE job_id = ?1 AND marker_path = ?2 AND marker_consumed = 0",
+                params![job_id, marker],
+            )
+            .map_err(|e| format!("更新删除标记状态失败: {e}"))?;
+        Ok(())
     }
 
     pub fn mark_tombstone(

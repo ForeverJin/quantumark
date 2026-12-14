@@ -45,6 +45,8 @@ from __future__ import annotations
 
 import argparse
 import errno
+import http.client
+from urllib.parse import urlsplit
 import json
 import os
 import re
@@ -72,7 +74,7 @@ TOMBSTONE = ".qm-delete"
 
 
 def is_ignored(name: str) -> bool:
-    if name in TOOL_FILES or name in SKIP_FILES or name == TOMBSTONE:
+    if ".qm-receipt" in name.lower() or name in TOOL_FILES or name in SKIP_FILES or name == TOMBSTONE:
         return True
     if name.startswith("._") or name.startswith(".Trash"):
         return True
@@ -175,13 +177,8 @@ def walk_files(root: str) -> Iterator[tuple[str, str]]:
     while stack:
         current = stack.pop()
         try:
-            it = os.scandir(current)
-        except OSError as exc:
-            log(f"警告: 无法读取目录 {current}: {exc}")
-            continue
-        with it:
-            for entry in it:
-                try:
+            with os.scandir(current) as entries:
+                for entry in entries:
                     if entry.is_symlink():
                         continue
                     if entry.is_dir(follow_symlinks=False):
@@ -192,8 +189,9 @@ def walk_files(root: str) -> Iterator[tuple[str, str]]:
                             continue
                         rel = os.path.relpath(entry.path, root).replace(os.sep, "/")
                         yield entry.path, rel
-                except OSError as exc:
-                    log(f"警告: 跳过 {entry.path}: {exc}")
+        except OSError as exc:
+            # 不完整的 seen 会把未读到的文件误判为删除。
+            fail(f"扫描 {current} 失败，本轮停止，不同步删除: {exc}", 1)
 
 
 def mkdirs(path: str) -> None:
@@ -254,7 +252,7 @@ def _copy_data(src: str, part: str, do_fsync: bool) -> None:
             os.fsync(fout.fileno())
 
 
-def copy_atomic(src: str, dst: str, st: os.stat_result, do_fsync: bool) -> None:
+def copy_atomic(src: str, dst: str, st: os.stat_result, do_fsync: bool, receipt=False) -> int:
     """写入 dst.part，设置 mtime，再 rename 成 dst。
 
     默认不逐文件 fsync：SMB 上每个 fsync 都是一次同步往返，文件一多会非常慢。
@@ -283,7 +281,9 @@ def copy_atomic(src: str, dst: str, st: os.stat_result, do_fsync: bool) -> None:
                 pass
             raise ChangedDuringCopy()
 
+        queue_ns = os.stat(part).st_mtime_ns if receipt else st.st_mtime_ns
         os.replace(part, dst)
+        return queue_ns
     except BaseException:
         try:
             if os.path.exists(part):
@@ -295,6 +295,59 @@ def copy_atomic(src: str, dst: str, st: os.stat_result, do_fsync: bool) -> None:
 
 class ChangedDuringCopy(Exception):
     pass
+
+
+def check_receipts(config_path, client, subdir, files, src, dest, share):
+    """只向配置指定的服务发送设备内的相对路径和版本，不跟随重定向。"""
+    path = os.path.realpath(os.path.expanduser(config_path))
+    for root in (src, share):
+        if os.path.normcase(path).startswith(os.path.normcase(os.path.realpath(root).rstrip(os.sep) + os.sep)):
+            fail("回执配置必须放在源目录和共享目录之外")
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            config = json.load(f)
+        url = urlsplit(config["url"])
+        token = config["token"]
+        if not dest.replace(os.sep, "/").endswith("/" + config["queue"]):
+            fail("回执配置与投递队列不一致")
+        secure = url.scheme == "https"
+        if not (secure or (url.scheme == "http" and
+                (url.hostname in ("localhost", "127.0.0.1", "::1") or config.get("allow_http") is True))):
+            fail("回执配置需要 HTTPS 或明确允许的内网 HTTP")
+        if (not url.hostname or url.username or url.query or url.fragment
+                or config["device"] != client or not re.fullmatch("[0-9a-f]{64}", token)
+                or not re.fullmatch("/api/inbound/[0-9]+/receipts", url.path)):
+            fail("回执配置无效或设备名不一致")
+        connection = http.client.HTTPSConnection if secure else http.client.HTTPConnection
+        conn = connection(url.hostname, url.port, timeout=15)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        fail("无法读取回执配置，请重新下载")
+    keys = list(files)
+    try:
+        for offset in range(0, len(keys), 256):
+            batch = keys[offset:offset + 256]
+            rows = [{"rel": (subdir + "/" if subdir else "") + rel,
+                     "size": files[rel]["size"],
+                     "mtime_ns": files[rel].get("queue_ns", files[rel]["mtime_ns"])}
+                    for rel in batch]
+            body = json.dumps({"device": client, "files": rows}, ensure_ascii=False).encode()
+            conn.request("POST", url.path, body, {"Content-Type": "application/json",
+                                                  "Authorization": "Bearer " + token})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise ValueError()
+            states = json.loads(response.read(32768))["states"]
+            if not isinstance(states, list) or len(states) != len(batch) or any(
+                    x not in ("confirmed", "pending", "retrying", "quarantined") for x in states):
+                raise ValueError()
+            for rel, state in zip(batch, states):
+                files[rel]["receipt"] = state
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        log("回执查询失败，请检查网络和设备授权。本轮继续投递新文件，不据此补发")
+        return False
+    finally:
+        conn.close()
+    return True
 
 
 def main() -> int:
@@ -315,6 +368,9 @@ def main() -> int:
         help="不保留源目录名，内容直接放在 <dest>/<client>/ 下",
     )
     ap.add_argument("--state-dir", default=default_state_dir(), help="已发送清单的存放目录")
+    ap.add_argument("--queue", help="以 --dest 为共享根，自动建立指定队列子目录")
+    ap.add_argument("--interval", type=int, default=0, help="每轮结束后等待的秒数，0 只执行一次")
+    ap.add_argument("--receipt-config", help="设备专用回执配置文件，放在源目录和共享目录之外")
     ap.add_argument("--full", action="store_true", help="忽略清单，全部重发")
     ap.add_argument(
         "--adopt",
@@ -334,6 +390,23 @@ def main() -> int:
         help="每写完一个文件强制落盘（更稳妥，但在 SMB 上会慢很多）",
     )
     args = ap.parse_args()
+    if args.interval < 0 or (args.interval and (args.full or args.adopt or args.dry_run)):
+        fail("常驻模式需正数间隔，不能与全量、认领或预览同时使用")
+    while True:
+        _dir_cache.clear()
+        try:
+            result = push_once(args)
+        except SystemExit as exc:
+            if not args.interval or exc.code != 1:
+                raise
+            result = 1
+        if not args.interval:
+            return result
+        log(f"本轮退出码 {result}，{args.interval} 秒后再次推送")
+        time.sleep(args.interval)
+
+
+def push_once(args) -> int:
 
     if args.jobs < 1 or args.jobs > 64:
         fail("--jobs 需要在 1..64 之间")
@@ -348,6 +421,11 @@ def main() -> int:
         fail(f"源目录不存在或不是目录: {src}")
     if not os.path.isdir(dest):
         fail(f"投递目录不存在（SMB 没挂上？）: {dest}")
+    if args.queue is not None:
+        queue = normalize_subdir(args.queue)
+        if not queue or os.path.isabs(args.queue) or ":" in queue:
+            fail("--queue 必须是共享内的相对路径")
+        dest = os.path.join(dest, *queue.split("/"))
     if not CLIENT_RE.match(client) or client in (".", ".."):
         fail("--client 只能包含字母、数字、点、下划线、短横线，且不能是 . 或 ..")
     if args.subdir is not None and args.flat:
@@ -407,6 +485,12 @@ def main() -> int:
 
     total = sent = skipped = adopted = adopted_fixed = failed = 0
     sent_bytes = 0
+    receipts_ok = False
+    if args.receipt_config:
+        receipts_ok = check_receipts(args.receipt_config, client, subdir, files, src, dest,
+                                      os.path.expanduser(args.dest))
+        if not receipts_ok:
+            failed += 1
     tasks: list[tuple[str, str, os.stat_result, str]] = []
 
     for abs_path, rel in walk_files(src):
@@ -418,9 +502,7 @@ def main() -> int:
         try:
             st = os.stat(abs_path)
         except OSError as exc:
-            failed += 1
-            log(f"警告: 读取 {rel} 失败: {exc}")
-            continue
+            fail(f"读取 {rel} 失败，本轮停止，不同步删除: {exc}", 1)
 
         target = os.path.join(base, *rel.split("/"))
 
@@ -438,7 +520,12 @@ def main() -> int:
                         adopted_fixed += 1
             elif args.dry_run:
                 log(f"[dry-run] 认领 {rel}（目标已有）")
-            files[rel] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+            files[rel] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "receipt": "pending"}
+            if args.receipt_config and not args.dry_run:
+                try:
+                    files[rel]["queue_ns"] = os.stat(target).st_mtime_ns
+                except OSError:
+                    pass
             adopted += 1
             continue
 
@@ -451,8 +538,11 @@ def main() -> int:
                 and prev.get("mtime_ns") == st.st_mtime_ns
             )
             if unchanged:
-                skipped += 1
-                continue
+                if (not receipts_ok or prev.get("receipt") in ("confirmed", "quarantined")
+                        or os.path.lexists(target)):
+                    skipped += 1
+                    continue
+                log(f"回执未确认且中转副本缺失，补发 {rel}")
 
         if args.dry_run:
             log(f"[dry-run] 发送 {rel}（{st.st_size} 字节）")
@@ -466,13 +556,13 @@ def main() -> int:
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             futures = {}
             for abs_path, rel, st, target in tasks:
-                fut = pool.submit(copy_atomic, abs_path, target, st, args.fsync)
+                fut = pool.submit(copy_atomic, abs_path, target, st, args.fsync, bool(args.receipt_config))
                 futures[fut] = (rel, st)
 
             for fut in as_completed(futures):
                 rel, st = futures[fut]
                 try:
-                    fut.result()
+                    queue_ns = fut.result()
                 except ChangedDuringCopy:
                     failed += 1
                     log(f"跳过 {rel}: 复制过程中文件又变了，留到下一轮")
@@ -487,7 +577,8 @@ def main() -> int:
                     log(f"错误: 写入 {rel} 失败: {exc}")
                     continue
 
-                files[rel] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+                files[rel] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                              "queue_ns": queue_ns, "receipt": "pending"}
                 sent += 1
                 sent_bytes += st.st_size
                 log(f"已发送 {rel}（{st.st_size} 字节）")
@@ -536,6 +627,10 @@ def main() -> int:
             failed += 1
             log(f"错误: 保存清单失败（{manifest_path}）: {exc}")
 
+    if receipts_ok:
+        states = [f.get("receipt", "pending") for f in files.values()]
+        log(f"回执：已确认 {states.count('confirmed')}，待确认 {states.count('pending')}，"
+            f"重试中 {states.count('retrying')}，已隔离 {states.count('quarantined')}")
     log(
         f"完成：扫描 {total}，发送 {sent}（{sent_bytes} 字节），"
         f"认领 {adopted}（校正 mtime {adopted_fixed}），未变化 {skipped}，失败 {failed}"

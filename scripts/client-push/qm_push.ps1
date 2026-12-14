@@ -59,6 +59,9 @@ param(
     [switch]$Flat,
     [switch]$Adopt,
     [string]$StateDir = (Join-Path $env:LOCALAPPDATA "quantumark-push"),
+    [string]$ReceiptConfig,
+    [string]$Queue,
+    [int]$IntervalSeconds = 0,
     [switch]$Full,
     [switch]$DryRun,
     [switch]$Fsync
@@ -88,8 +91,7 @@ function Get-FilesRecursive([string]$Root) {
             $entries = [System.IO.DirectoryInfo]::new($dir).GetFileSystemInfos()
         }
         catch {
-            Write-Log ("警告: 无法读取目录 {0}: {1}" -f $dir, $_.Exception.Message)
-            continue
+            Stop-Fatal ("扫描目录 {0} 失败，本轮停止，不同步删除: {1}" -f $dir, $_.Exception.Message)
         }
         foreach ($entry in $entries) {
             try {
@@ -110,9 +112,60 @@ function Get-FilesRecursive([string]$Root) {
                 }
             }
             catch {
-                Write-Log ("警告: 跳过 {0}: {1}" -f $entry.FullName, $_.Exception.Message)
+                Stop-Fatal ("扫描 {0} 失败，本轮停止，不同步删除: {1}" -f $entry.FullName, $_.Exception.Message)
             }
         }
+    }
+}
+
+function Read-Receipts {
+    $path = [System.IO.Path]::GetFullPath($ReceiptConfig)
+    foreach ($root in @($srcFull, $shareRoot)) {
+        if ($path.StartsWith($root + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            Stop-Fatal "回执配置必须放在源目录和共享目录之外"
+        }
+    }
+    try {
+        $cfg = [System.IO.File]::ReadAllText($path) | ConvertFrom-Json
+        if (-not $destFull.Replace('\', '/').EndsWith("/" + $cfg.queue, [StringComparison]::Ordinal)) {
+            Stop-Fatal "回执配置与投递队列不一致"
+        }
+        $url = [Uri]$cfg.url
+        if ($cfg.device -cne $Client -or $cfg.token -cnotmatch '^[a-f0-9]{64}$' -or
+            $url.UserInfo -or $url.Query -or $url.Fragment -or
+            $url.AbsolutePath -cnotmatch '^/api/inbound/[0-9]+/receipts$' -or
+            ($url.Scheme -ne 'https' -and -not ($url.Scheme -eq 'http' -and
+                ($url.IsLoopback -or $cfg.allow_http -eq $true)))) {
+            Stop-Fatal "回执配置无效、设备名不一致或未允许内网 HTTP"
+        }
+    }
+    catch { Stop-Fatal "无法读取回执配置，请重新下载" }
+    $keys = @($files.Keys)
+    $prefix = if ($Subdir) { "$Subdir/" } else { "" }
+    try {
+        for ($start = 0; $start -lt $keys.Count; $start += 256) {
+            $end = [Math]::Min($start + 256, $keys.Count)
+            $rows = @(for ($i = $start; $i -lt $end; $i++) {
+                $key = $keys[$i]
+                $item = $files[$key]
+                $ticks = if ($item.queueTicks) { $item.queueTicks } else { $item.mtime }
+                @{ rel = "$prefix$key"; size = $item.size; mtime_ns = ([int64]$ticks - 621355968000000000L) * 100L }
+            })
+            $json = @{ device = $Client; files = $rows } | ConvertTo-Json -Depth 5 -Compress
+            $headers = @{ Authorization = "Bearer " + $cfg.token }
+            $res = Invoke-RestMethod -Method Post -Uri $url -Headers $headers -TimeoutSec 15 -MaximumRedirection 0 -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($json))
+            if ($res.states.Count -ne $rows.Count) { throw "回执数量不符" }
+            for ($i = $start; $i -lt $end; $i++) {
+                $status = $res.states[$i - $start]
+                if ($status -cnotin @('confirmed', 'pending', 'retrying', 'quarantined')) { throw "回执状态错误" }
+                $files[$keys[$i]].receipt = $status
+            }
+        }
+        return $true
+    }
+    catch {
+        Write-Log "回执查询失败，请检查网络和设备授权。本轮继续投递新文件，不据此补发"
+        return $false
     }
 }
 
@@ -140,6 +193,19 @@ function Normalize-Subdir([string]$Value) {
 
 # ---------- 参数与路径校验 ----------
 
+if ($IntervalSeconds -lt 0 -or ($IntervalSeconds -and ($Full -or $DryRun -or $Adopt))) {
+    Stop-Fatal "常驻模式需正数间隔，不能与全量、认领或预览同时使用"
+}
+if ($IntervalSeconds) {
+    $params = @{} + $PSBoundParameters
+    $params.Remove('IntervalSeconds')
+    while ($true) {
+        & $PSCommandPath @params
+        if ($LASTEXITCODE -eq 2) { exit 2 }
+        Write-Log ("本轮退出码 {0}，{1} 秒后再次推送" -f $LASTEXITCODE, $IntervalSeconds)
+        Start-Sleep -Seconds $IntervalSeconds
+    }
+}
 $Source = [System.IO.Path]::GetFullPath($Source)
 $Dest = [System.IO.Path]::GetFullPath($Dest)
 if ([string]::IsNullOrWhiteSpace($Client)) {
@@ -181,6 +247,15 @@ else {
     }
 }
 
+$shareRoot = $Dest.TrimEnd('\')
+if ($Queue) {
+    if ([System.IO.Path]::IsPathRooted($Queue) -or $Queue.Contains(':')) {
+        Stop-Fatal "-Queue 必须是共享内的相对路径"
+    }
+    $segment = Normalize-Subdir $Queue
+    if (-not $segment) { Stop-Fatal "-Queue 不能为空" }
+    $Dest = Join-Path $Dest $segment
+}
 $destFull = $Dest.TrimEnd('\')
 if ($destFull.Equals($srcFull, [System.StringComparison]::OrdinalIgnoreCase) -or
     $destFull.StartsWith($srcFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -220,6 +295,8 @@ if ([System.IO.File]::Exists($ManifestPath)) {
                     $entry[$prop.Name] = @{
                         size  = [int64]$prop.Value.size
                         mtime = [int64]$prop.Value.mtime
+                        queueTicks = [int64]$prop.Value.queueTicks
+                        receipt = [string]$prop.Value.receipt
                     }
                 }
                 $layouts[$layoutProp.Name] = $entry
@@ -267,11 +344,16 @@ if ([System.IO.File]::Exists($TombstonePath)) {
 $seen = [System.Collections.Generic.HashSet[string]]::new()
 $total = 0; $sent = 0; $skipped = 0; $adopted = 0; $adoptedFixed = 0; $failed = 0
 $sentBytes = [int64]0
+$receiptsOk = $false
+if ($ReceiptConfig) {
+    $receiptsOk = Read-Receipts
+    if (-not $receiptsOk) { $failed++ }
+}
 $srcPrefix = $srcFull + '\'
 
 foreach ($file in Get-FilesRecursive $srcFull) {
     $name = $file.Name
-    if ($name -in @('qm_push.py', 'qm_push.ps1', 'qm_push.command', 'qm_push.cmd', '.DS_Store', 'Thumbs.db', $Tombstone) -or
+    if ($name -like '*.qm-receipt*' -or $name -in @('qm_push.py', 'qm_push.ps1', 'qm_push.command', 'qm_push.cmd', '.DS_Store', 'Thumbs.db', $Tombstone) -or
         $name.StartsWith('._') -or $name.StartsWith('.Trash') -or
         $name.EndsWith('.tmp') -or $name.EndsWith('.part') -or $name.EndsWith('.bmpart')) {
         continue
@@ -289,9 +371,7 @@ foreach ($file in Get-FilesRecursive $srcFull) {
         $mtime = [int64]$file.LastWriteTimeUtc.Ticks
     }
     catch {
-        $failed++
-        Write-Log ("警告: 读取 {0} 失败（可能刚被删除）: {1}" -f $file.FullName, $_.Exception.Message)
-        continue
+        Stop-Fatal ("读取 {0} 失败，本轮停止，不同步删除: {1}" -f $file.FullName, $_.Exception.Message)
     }
 
     $target = Join-Path $Base $rel.Replace('/', '\')
@@ -328,7 +408,10 @@ foreach ($file in Get-FilesRecursive $srcFull) {
             elseif ($DryRun) {
                 Write-Log ("[dry-run] 认领 {0}" -f $rel)
             }
-            $files[$rel] = @{ size = $size; mtime = $mtime }
+            $files[$rel] = @{ size = $size; mtime = $mtime; receipt = 'pending' }
+            if ($ReceiptConfig -and -not $DryRun -and [System.IO.File]::Exists($target)) {
+                $files[$rel].queueTicks = [System.IO.File]::GetLastWriteTimeUtc($target).Ticks
+            }
             $adopted++
             continue
         }
@@ -336,8 +419,12 @@ foreach ($file in Get-FilesRecursive $srcFull) {
     else {
         $prev = $files[$rel]
         if (-not $Full -and $null -ne $prev -and $prev.size -eq $size -and $prev.mtime -eq $mtime) {
-            $skipped++
-            continue
+            if (-not $receiptsOk -or $prev.receipt -in @('confirmed', 'quarantined') -or
+                (Test-Path -LiteralPath $target)) {
+                $skipped++
+                continue
+            }
+            Write-Log ("回执未确认且中转副本缺失，补发 {0}" -f $rel)
         }
     }
 
@@ -375,8 +462,9 @@ foreach ($file in Get-FilesRecursive $srcFull) {
             throw "文件在复制过程中发生变化"
         }
 
+        $queueTicks = if ($ReceiptConfig) { [System.IO.File]::GetLastWriteTimeUtc($part).Ticks } else { $mtime }
         Move-Item -LiteralPath $part -Destination $target -Force
-        $files[$rel] = @{ size = $size; mtime = $mtime }
+        $files[$rel] = @{ size = $size; mtime = $mtime; queueTicks = $queueTicks; receipt = 'pending' }
         $sent++
         $sentBytes += $size
         Write-Log ("已发送 {0}（{1} 字节）" -f $rel, $size)
@@ -447,6 +535,11 @@ if (-not $DryRun) {
     }
 }
 
+if ($receiptsOk) {
+    $counts = @{ confirmed = 0; pending = 0; retrying = 0; quarantined = 0 }
+    foreach ($item in $files.Values) { $counts[$item.receipt]++ }
+    Write-Log ("回执：已确认 {0}，待确认 {1}，重试中 {2}，已隔离 {3}" -f $counts.confirmed, $counts.pending, $counts.retrying, $counts.quarantined)
+}
 Write-Log ("完成：扫描 {0}，发送 {1}（{2} 字节），认领 {3}（校正 mtime {4}），未变化 {5}，失败 {6}" -f $total, $sent, $sentBytes, $adopted, $adoptedFixed, $skipped, $failed)
 if ($failed -gt 0) { exit 1 }
 exit 0

@@ -1544,11 +1544,17 @@ function viewInbound() {
   }
   const cards = items.map((it) => {
     const focused = S.inbound.focusJob === it.job_id;
+    const st = it.stats || {};
+    const snapshot = it.scan_at && !it.running && !st.scan_incomplete &&
+      (st.scanned === 0 || st.initial_backlog > 0 || st.skipped === st.scanned);
     return `<div class="panel">
       <div class="inline" style="justify-content:space-between">
         <div class="inline">
           <h2 style="margin:0">${esc(it.name)}</h2>
-          ${inboundBadge(it.pressure, it.quarantined, it.pending_deletions)}
+          ${st.scan_incomplete ? '<span class="badge bad">扫描不完整</span>' :
+            it.last_run && !it.running && it.last_run.status !== 'success' ? '<span class="badge warn">上轮未全部成功</span>' :
+            !it.last_run ? '<span class="badge warn">尚未运行</span>' :
+            inboundBadge(it.pressure, it.quarantined, it.pending_deletions)}
           ${it.running ? '<span class="badge run">运行中</span>' : ''}
           ${!it.enabled ? '<span class="badge warn">已停用</span>' : ''}
         </div>
@@ -1561,13 +1567,17 @@ function viewInbound() {
       <div class="kv">
         <div><span>源目录</span><span class="mono">${esc(it.source)}</span></div>
         <div><span>远端目录</span><span class="mono">${esc(it.remote_dir)}</span></div>
-        <div><span>积压</span><span>${it.backlog_files} 个文件 · ${fmtBytes(it.backlog_bytes)}</span></div>
+        <div><span>本轮剩余估算</span><span>${snapshot ? `${it.backlog_files} 个 · ${fmtBytes(it.backlog_bytes)}` : '—'}</span></div>
+        <div><span>扫描 / 待处理 / 已上传</span><span>${snapshot ? `${st.scanned} / ${st.initial_backlog} / ${st.uploaded}` : '—'}</span></div>
+        <div><span>扫描时暂缓</span><span>${snapshot ? st.settling + ' 个' : '—'}</span></div>
+        <div><span>扫描时间</span><span>${esc(it.scan_at || '—')}</span></div>
+        <div><span>扫描时可用空间</span><span>${st.free_bytes == null ? '—' : fmtBytes(st.free_bytes)}</span></div>
         <div><span>隔离</span><span>${it.quarantined} 个</span></div>
         <div><span>待确认删除</span><span>${it.pending_deletions} 条</span></div>
         <div><span>最近运行</span><span>${it.last_run ? esc(it.last_run.started_at_text || '') + ' · ' + esc(it.last_run.status || '') : '尚未运行'}</span></div>
       </div>
       ${it.pressure ? '<div class="warnbox">投递目录剩余空间不足，本轮已放宽预算、减小批量，优先排空队列。请尽快清理或扩容共享。</div>' : ''}
-      <p class="hint">队列未清零或上一轮失败时，设备数据尚未全部备份。刚粘贴进来的文件会留到下一轮再传。</p>
+      <p class="hint">剩余量按本轮扫描的待处理文件扣除已上传文件估算，含暂缓和隔离项。扫描后的新投递将在下轮统计。</p>
       ${focused ? viewInboundDetail() : ''}
     </div>`;
   }).join('');
@@ -1587,6 +1597,12 @@ function viewInboundDetail() {
     <td class="mono">${esc(dv.name)}</td>
     <td>${dv.trusted ? '<span class="badge ok">已确认</span>' : '<span class="badge warn">未确认</span>'}</td>
     <td>${esc(dv.last_seen || '—')}</td>
+    <td>${esc(dv.last_success || '暂无记录')}</td>
+    <td>${dv.failed ? `<span class="badge warn">${dv.failed} 项异常 · ${dv.isolated} 隔离</span>` : '无失败记录'}</td>
+    <td class="row-actions">
+      <button class="small" data-act="receipt-key" data-id="${d.job.id}" data-name="${esc(dv.name)}">${dv.receipts_enabled ? '重置回执密钥' : '启用回执'}</button>
+      ${dv.receipts_enabled ? `<button class="small" data-act="receipt-revoke" data-id="${d.job.id}" data-name="${esc(dv.name)}">撤销回执</button>` : ''}
+    </td>
     <td class="row-actions">
       <button class="small" data-act="inbound-trust" data-id="${d.job.id}" data-name="${esc(dv.name)}" data-trusted="${dv.trusted ? '0' : '1'}">
         ${dv.trusted ? '取消确认' : '确认设备'}
@@ -1607,22 +1623,24 @@ function viewInboundDetail() {
     <td>${esc(x.status)}</td>
     <td class="sortcell">${esc(x.reason || '')}</td>
     <td class="row-actions">
-      ${x.status === 'pending_confirm' ? `<button class="small" data-act="inbound-confirm" data-id="${d.job.id}" data-entry="${x.id}">确认删除</button>
+      ${x.status === 'pending_confirm' ? `<button class="small" data-act="inbound-confirm" data-id="${d.job.id}" data-entry="${x.id}">仅确认本次删除</button>
       <button class="small" data-act="inbound-reject" data-id="${d.job.id}" data-entry="${x.id}">拒绝</button>` : ''}
     </td>
   </tr>`).join('');
 
   const planBtn = `<div class="inline" style="justify-content:space-between;align-items:center;margin:8px 0">
     <h3 style="margin:0">设备</h3>
+    <button class="small" data-act="receipt-key" data-id="${d.job.id}">接入新设备</button>
     <button class="small" data-act="inbound-plan-open" data-id="${d.job.id}">生成转移脚本</button>
   </div>`;
   const planPanel = viewInboundPlan(d.job.id);
 
   return `<div style="margin-top:16px">
     ${planBtn}
+    <p class="hint">回执仅允许查询本设备的备份状态。下载的配置含密钥，请放在备份源与共享之外。推送时使用 <code>--receipt-config 文件路径</code>，Windows 使用 <code>-ReceiptConfig 文件路径</code>。删除权限需单独确认。</p>
     ${planPanel}
     ${devices ? `<div class="table-wrap"><table>
-      <thead><tr><th>设备</th><th>删除权限</th><th>最近可见</th><th></th></tr></thead>
+      <thead><tr><th>设备</th><th>删除权限</th><th>最近可见</th><th>最近成功上传</th><th>失败记录</th><th>只读回执</th><th>删除授权</th></tr></thead>
       <tbody>${devices}</tbody></table></div>` : '<p class="hint">还没有设备推送过文件。设备名取投递目录的第一层子目录名。</p>'}
     <h3 style="margin:16px 0 8px">失败与隔离</h3>
     <p class="hint">多数是上传途中被改写的文件：内容（大小/时间）一变下一轮会自动放行；连续失败达到阈值才需要人工放行。</p>
@@ -3325,6 +3343,40 @@ const actions = {
     } catch (e) { toast(e.message, true); }
     render();
   },
+  async 'receipt-key'(elm) {
+    const id = Number(elm.dataset.id);
+    const device = elm.dataset.name || (prompt('输入设备名，与客户端的 --client 参数一致') || '').trim();
+    if (!device) return;
+    const existing = S.inbound.detail.devices.find(x => x.name.toLowerCase() === device.toLowerCase());
+    if (existing && existing.name !== device) return toast('请使用已登记设备的大小写');
+    if (existing?.receipts_enabled && !confirm('重置后旧配置立即失效，确定继续？')) return;
+    const allow_http = location.protocol === 'http:' && !window.isSecureContext;
+    if (allow_http && !confirm('当前使用 HTTP，密钥和文件信息将以明文在网络中传输。建议改用 HTTPS。仅在可信内网继续，确认允许 HTTP？')) return;
+    try {
+      const token = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('');
+      const url = location.origin + '/api/inbound/' + id + '/receipts';
+      await api('/inbound/' + id + '/devices/receipt', 'PUT', { device, token });
+      const queue = S.inbound.detail.job.queue;
+      const file = new Blob([JSON.stringify({ device, queue, url, token, allow_http })], { type: 'application/json' });
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(file);
+      link.download = device + '-' + id + '.qm-receipt.json';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+      toast('已启用只读回执，请妥善保存下载的设备配置');
+      await loadInbound();
+    } catch (e) { toast(e.message, true); }
+    render();
+  },
+  async 'receipt-revoke'(elm) {
+    if (!confirm('撤销后该设备将无法查询回执。SMB 投递和删除授权不受影响。')) return;
+    try {
+      await api('/inbound/' + Number(elm.dataset.id) + '/devices/receipt', 'PUT', { device: elm.dataset.name, token: null });
+      await loadInbound();
+      toast('已撤销回执权限');
+    } catch (e) { toast(e.message, true); }
+    render();
+  },
   async 'inbound-trust'(elm) {
     const id = Number(elm.dataset.id);
     const name = elm.dataset.name;
@@ -3348,8 +3400,8 @@ const actions = {
   async 'inbound-confirm'(elm) {
     const id = Number(elm.dataset.id);
     try {
-      await api('/inbound/' + id + '/deletions/confirm', 'POST', { ids: [Number(elm.dataset.entry)] });
-      toast('已确认，下一轮执行删除');
+      const result = await api('/inbound/' + id + '/deletions/confirm', 'POST', { ids: [Number(elm.dataset.entry)] });
+      toast(result.confirmed ? '已确认本次删除，设备信任状态不变' : '请求状态已变化，请查看最新记录');
       await loadInbound();
     } catch (e) { toast(e.message, true); }
     render();
@@ -3357,8 +3409,8 @@ const actions = {
   async 'inbound-reject'(elm) {
     const id = Number(elm.dataset.id);
     try {
-      await api('/inbound/' + id + '/deletions/reject', 'POST', { ids: [Number(elm.dataset.entry)] });
-      toast('已拒绝');
+      const result = await api('/inbound/' + id + '/deletions/reject', 'POST', { ids: [Number(elm.dataset.entry)] });
+      toast(result.rejected ? '已拒绝' : '请求状态已变化，请查看最新记录');
       await loadInbound();
     } catch (e) { toast(e.message, true); }
     render();
