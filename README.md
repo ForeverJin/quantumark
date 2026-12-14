@@ -532,7 +532,7 @@ age -d -i key.txt media-20261125-030000.tar.zst.age | zstd -d | tar -xf - -C /pa
 | `QM_RESTORE_DIR` | `./data/restore` | 宿主机上挂到 `/restore`（可写）的路径，灾难恢复的默认落盘目录 |
 | `QM_UID` / `QM_GID` | `1000` | 容器用户；`./data` 必须归它所有 |
 | `QM_PORT` / `QM_PUBLISH` | `8790` / `0.0.0.0` | 网页端口与绑定地址 |
-| `QM_TAG` | `0.1.1` | 本地构建的镜像标签 |
+| `QM_IMAGE` | `ghcr.io/foreverjin/quantumark:latest` | 使用的镜像；本地构建时设为 `quantumark:local` |
 | `BUILDER_BASE` / `RUNTIME_BASE` | `rust:1-bookworm` / `debian:bookworm-slim` | 构建用的基础镜像（被墙时可换镜像站） |
 | `CARGO_BUILD_JOBS` | `4` | 构建并行度 |
 | `CARGO_REGISTRY_MIRROR` | 空 | crates.io 镜像，例如 `sparse+https://rsproxy.cn/index/` |
@@ -572,11 +572,12 @@ docker compose pull && docker compose up -d
 ### 本地构建
 
 ```bash
-# 当前架构
-docker compose build
+# 当前架构（镜像名要与 QM_IMAGE 一致，否则 compose 仍会去拉 GHCR）
+QM_IMAGE=quantumark:local docker compose build
+QM_IMAGE=quantumark:local docker compose up -d
 
 # 交叉编译 arm64
-docker buildx build --platform linux/arm64 -t quantumark:0.1.1-arm64 --load .
+docker buildx build --platform linux/arm64 -t quantumark:local-arm64 --load .
 ```
 
 arm64 的编译阶段在构建机上交叉完成，但 runtime 阶段安装 `mariadb-client` / `zstd` / `age` 需要能执行 arm64 二进制。
