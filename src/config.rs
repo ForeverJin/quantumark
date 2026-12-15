@@ -11,6 +11,9 @@ use std::path::PathBuf;
 pub struct Config {
     /// 数据目录：SQLite、密钥、运行日志都在这里。容器里固定 /data。
     pub data_dir: PathBuf,
+    /// 部署提供的投递根和 Windows 共享路径提示。
+    pub inbound_dir: String,
+    pub smb_share: Option<String>,
     /// 网页监听地址。
     pub bind: String,
     /// 首次启动的管理员密码。为空时改用随机设置码（打在日志里）。
@@ -23,6 +26,8 @@ impl Config {
     pub fn from_env() -> Config {
         Config {
             data_dir: PathBuf::from(env_or("QM_DATA_DIR", "/data")),
+            inbound_dir: env_or("QM_INBOUND_DIR", "/upload"),
+            smb_share: non_empty("QM_SMB_SHARE"),
             bind: env_or("QM_BIND", "0.0.0.0:8790"),
             admin_password: non_empty("QM_ADMIN_PASSWORD"),
             log_level: env_or("QM_LOG", "quantumark=info,tower_http=warn"),

@@ -1,0 +1,48 @@
+# 默认推送一次。-Install 安装定时任务，-Uninstall 仅取消定时。
+param([switch]$Install, [switch]$Uninstall, [string]$ReceiptConfig)
+$ErrorActionPreference = 'Stop'
+$config = @'
+__CONFIG__
+'@ | ConvertFrom-Json
+$name = 'Quantumark-' + $config.key
+$dir = Join-Path $env:LOCALAPPDATA "Quantumark\$name"
+$runner = Join-Path $dir 'device.ps1'
+if ($Uninstall) {
+    Unregister-ScheduledTask -TaskName $name -Confirm:$false
+    return
+}
+if ($Install) {
+    if ($ReceiptConfig) { throw '定时回执请放到安装目录下，命名为 receipt.json' }
+    if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) {
+        throw '该设备已有定时任务，请先用 -Uninstall 取消旧任务'
+    }
+    if (-not [IO.Directory]::Exists($config.mount)) { throw '共享不可访问，请检查 SMB 凭据' }
+    foreach ($item in $config.sources) {
+        if (-not [IO.Directory]::Exists($item.src)) { throw "源目录不可访问：$($item.src)" }
+    }
+    [IO.Directory]::CreateDirectory($dir) | Out-Null
+    Copy-Item -LiteralPath $PSCommandPath -Destination $runner
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -File "' + $runner + '"')
+    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes $config.minutes)
+    Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger | Out-Null
+    Write-Host "已安装 $name，一分钟后开始推送。安装目录：$dir"
+    return
+}
+if (-not $ReceiptConfig -and [IO.File]::Exists((Join-Path $dir 'receipt.json'))) {
+    $ReceiptConfig = Join-Path $dir 'receipt.json'
+}
+$client = @'
+__CLIENT__
+'@
+$temp = Join-Path ([IO.Path]::GetTempPath()) ("qm-" + [guid]::NewGuid() + ".ps1")
+$code = 0
+try {
+    [IO.File]::WriteAllText($temp, $client, [Text.UTF8Encoding]::new($true))
+    foreach ($item in $config.sources) {
+        & $temp -Source $item.src -Subdir $item.subdir -Dest $config.mount -Queue $config.queue -Client $config.device -ReceiptConfig $ReceiptConfig
+        $code = [Math]::Max($code, [int]$LASTEXITCODE)
+    }
+} finally {
+    Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue
+}
+exit $code

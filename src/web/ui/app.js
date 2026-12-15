@@ -27,7 +27,7 @@ const S = {
   // 只留在内存里，绝不写入 sessionStorage / 日志。
   jobDraftSecrets: Object.create(null),
   destDraftSecrets: Object.create(null),
-  // source: 全局入站源（投递目录 + 默认参数）；form: 新建/编辑队列的表单草稿
+  // source: 全局入站源（投递目录 + 默认参数）；form: 新建/编辑备份计划的表单草稿
   inbound: { items: [], detail: null, focusJob: null, timer: null, source: null, form: null, plan: null },
   restore: createDefaultRestoreState(),
   restoreSecrets: createDefaultRestoreSecrets(),
@@ -396,7 +396,7 @@ const TABS = [
   ['dashboard', '仪表盘', '运行概览', '查看备份运行状态与最近任务'],
   ['jobs', '备份任务', '备份任务', '配置目录、归档与 MySQL 备份策略'],
   ['runs', '运行记录', '运行记录', '追踪每次备份的结果与详细日志'],
-  ['inbound', '多设备入站', '多设备入站', '查看投递队列的积压、设备与需确认的删除请求'],
+  ['inbound', '多设备备份', '多设备备份', '从电脑接收文件，按计划备份到云端'],
   ['dests', '目的地', '目的地', '管理 CD2 连接与云端备份根路径'],
   ['restore', '灾难恢复', '灾难恢复', '本地数据丢失后，从云盘快速还原配置、目录、归档与 MySQL'],
   ['settings', '设置', '系统设置', '调整限速策略、管理员密码与运行参数'],
@@ -467,7 +467,7 @@ function snapshotJobForm() {
     if (deleteLocal != null) opts.delete_local = deleteLocal;
     const trash = val('f-trash');
     if (trash != null) opts.local_trash = trash.trim() || null;
-    // 入站队列的 options 由「多设备入站」页构造，这里不提供开关；编辑时保持原值。
+    // 入站队列的 options 由「多设备备份」页构造，这里不提供开关；编辑时保持原值。
     S.jobForm.options = opts;
   }
   const pw = val('f-dbpass');
@@ -665,14 +665,7 @@ function render() {
       </div>
     </div>`;
   document.title = `${title} · QuantumArk`;
-  if (planCaret) {
-    const el = document.getElementById(planCaret.id);
-    if (el) {
-      el.focus();
-      try { el.setSelectionRange(planCaret.start, planCaret.end); } catch (e) { /* 只读域 */ }
-    }
-    planCaret = null;
-  }
+
 }
 
 // ---------- 仪表盘 ----------
@@ -745,7 +738,7 @@ function optionSummary(job) {
   const o = job.options || {};
   if (job.kind === 'mirror') {
     if (o.inbound) {
-      return [`多设备入站（队列）`, `投递 ${esc(o.source || '')}`, '上传后清空本地'].join(' · ');
+      return [`多设备备份（队列）`, `投递 ${esc(o.source || '')}`, '上传后清空本地'].join(' · ');
     }
     const parts = [`源 ${esc(o.source || '')}`, o.sync_delete ? '同步删除云端' : '只增不删'];
     if (o.delete_local) parts.push(o.local_trash ? '上传后移到回收目录' : '上传后删本地');
@@ -772,11 +765,11 @@ function optionSummary(job) {
 
 function viewJobs() {
   const rows = S.jobs.map((j) => {
-    // 入站队列的 options 由「多设备入站」页构造：这里不给通用镜像表单入口，
+    // 入站队列的 options 由「多设备备份」页构造：这里不给通用镜像表单入口，
     // 否则用户能在里面把 delete_local 关掉，让队列永远排不空。
     const isInbound = !!(j.options && j.options.inbound);
     const editBtn = isInbound
-      ? `<button class="small" data-act="inbound-open" data-id="${j.id}" title="在「多设备入站」页编辑">编辑</button>`
+      ? `<button class="small" data-act="inbound-open" data-id="${j.id}" title="在「多设备备份」页编辑">编辑</button>`
       : `<button class="small" data-act="edit-job" data-id="${j.id}">编辑</button>`;
     return `<tr>
       <td>${esc(j.name)}${j.enabled ? '' : ' <span class="badge">已停用</span>'}
@@ -1111,7 +1104,7 @@ function readJobForm() {
       skip_adopt: false,
       delete_local: checked('f-del-local'),
       local_trash: val('f-trash').trim() || null,
-      // 入站队列只从「多设备入站」页编辑；这里原样保留，避免通用表单把它改坏。
+      // 入站队列只从「多设备备份」页编辑；这里原样保留，避免通用表单把它改坏。
       inbound: (f.options && f.options.inbound) || null,
     };
   } else if (kind === 'archive') {
@@ -1312,7 +1305,7 @@ async function loadInbound() {
   }
 }
 
-// 入站源表单里的默认参数（新建队列时用它预填）
+// 入站源表单里的默认参数（新建备份计划时用它预填）
 function inboundDefaults() {
   const s = S.inbound.source && S.inbound.source.source;
   const d = (s && s.defaults) || {};
@@ -1342,6 +1335,17 @@ function readInboundSourceForm() {
   };
 }
 
+function suggestRemote() {
+  const f = S.inbound.form;
+  if (!f?.autoRemote || f.id) return;
+  const dest = S.dests.find(d => d.id === Number(document.getElementById('iq-dest').value));
+  if (!dest) return;
+  const segment = document.getElementById('iq-name').value.trim()
+    .replace(/[\\/:*?"<>|\s]/g, '_').replace(/^[._]+|[._]+$/g, '');
+  f.remote_dir = dest.root + '/backup/inbox' + (segment ? '/' + segment : '');
+  document.getElementById('iq-remote').value = f.remote_dir;
+}
+
 function snapshotInboundForm() {
   if (!S.inbound.form) return;
   // 表单没渲染时（切到了别的页签）什么都不读：否则会把别处的 #s-kind 当成自己的调度。
@@ -1351,6 +1355,7 @@ function snapshotInboundForm() {
     const el = document.getElementById(id);
     return el ? el.value : null;
   };
+  f.advanced = document.getElementById('iq-advanced')?.open;
   const name = val('iq-name');
   if (name != null) f.name = name;
   const dest = val('iq-dest');
@@ -1426,15 +1431,15 @@ function viewInboundSource() {
   const s = S.inbound.source;
   const src = s && s.source;
   const w = (s && s.writable) || {};
+  const ready = w.exists && w.writable;
   const d = inboundDefaults();
   if (!src) {
     return `<div class="panel">
       <h2 style="margin:0 0 8px">投递目录</h2>
-      <div class="warnbox">还没有配置投递目录。所有队列共享同一个可写共享目录（例如 /upload），
-        先选一个目录，再新建队列。</div>
+      <div class="warnbox">${ready ? '保存后即可创建备份计划。' : '接收存储未就绪，请检查部署挂载和写入权限。' + esc(w.reason || '')}</div>
       <div class="grid2">
         <div><label for="ib-path">投递目录（容器内路径）</label>
-          <div class="inline"><input id="ib-path" class="mono" value="" placeholder="/upload">
+          <div class="inline"><input id="ib-path" class="mono" value="${esc(w.path || '/upload')}" placeholder="/upload">
           <button class="small" data-act="inbound-pick">浏览</button></div></div>
         <div></div>
       </div>
@@ -1444,16 +1449,13 @@ function viewInboundSource() {
     </div>`;
   }
   return `<div class="panel">
-    <div class="inline" style="justify-content:space-between">
-      <div class="inline">
-        <h2 style="margin:0">投递目录</h2>
-        ${w.writable ? '<span class="badge ok">可写</span>' : '<span class="badge bad">不可写</span>'}
-      </div>
-      <div class="row-actions">
-        <button class="small" data-act="inbound-pick">更换目录</button>
-        <button class="small danger" data-act="inbound-clear-source">清除</button>
-      </div>
+    <div class="inline">
+      <h2 style="margin:0">接收存储</h2>
+      ${ready ? '<span class="badge ok">已就绪</span>' : '<span class="badge bad">请检查挂载和权限</span>'}
+      <span class="mono">${esc(src.path)}</span>
     </div>
+    <details class="ib-settings" ${!ready || S.localPick?.target === 'inbound-source' ? 'open' : ''}>
+    <summary>存储与默认参数</summary>
     <div class="grid2" style="margin:6px 0 12px">
       <div><label for="ib-path">投递目录（容器内路径）</label>
         <div class="inline"><input id="ib-path" class="mono" value="${esc(src.path)}">
@@ -1474,7 +1476,9 @@ function viewInboundSource() {
         <input id="ib-batch" type="number" min="1" max="512" value="${esc(d.pressure_batch)}"></div>
     </div>
     <div style="margin-top:14px"><button class="primary" data-act="inbound-save-source" ${S.busy.saveInboundSource ? 'disabled' : ''}>
-      ${S.busy.saveInboundSource ? '保存中…' : '保存默认参数'}</button></div>
+      ${S.busy.saveInboundSource ? '保存中…' : '保存默认参数'}</button>
+      <button class="small danger" data-act="inbound-clear-source">清除设置</button></div>
+    </details>
   </div>`;
 }
 
@@ -1486,16 +1490,17 @@ function viewInboundQueueForm() {
   ).join('');
   const ib = f.inbound || inboundDefaults();
   return `<div class="panel">
-    <h2>${f.id ? '编辑队列' : '新建队列'}</h2>
+    <h2>${f.id ? '编辑备份计划' : '新建备份计划'}</h2>
     ${S.error ? `<div class="errbox">${esc(S.error)}</div>` : ''}
     <div class="grid2">
-      ${field('队列名称', 'iq-name', f.name, '例如：jin-nas')}
+      ${field('计划名称', 'iq-name', f.name, '例如：jin-nas')}
       <div><label for="iq-dest">目的地</label><select id="iq-dest">${destOptions || '<option value="">（先配置目的地）</option>'}</select></div>
       ${field('远端目录', 'iq-remote', f.remote_dir, '/115open/backup/inbox')}
-      ${field('共享里的子目录（留空=按名称）', 'iq-subdir', f.subdir, '留空则用队列名')}
     </div>
     ${renderSchedule(f.cron || '')}
-    <div class="sep"></div>
+    <details class="ib-settings" id="iq-advanced" ${f.advanced ? 'open' : ''}>
+    <summary>高级设置</summary>
+    ${field('共享子目录（留空按计划名生成）', 'iq-subdir', f.subdir, '自动生成')}
     <label for="iq-exclude">排除规则（glob，逗号分隔；留空=默认规则）</label>
     <input id="iq-exclude" value="${esc((f.exclude || []).join(','))}" placeholder="留空使用默认排除（含 *.part / *.tmp / qm_push.*）">
     <div class="grid2" style="margin-top:12px">
@@ -1508,9 +1513,9 @@ function viewInboundQueueForm() {
       <div><label for="iq-batch">受压时单批文件数</label>
         <input id="iq-batch" type="number" min="1" max="512" value="${esc(ib.pressure_batch)}"></div>
     </div>
+    </details>
     <label class="check" style="margin-top:10px"><input type="checkbox" id="iq-enabled" ${f.enabled !== false ? 'checked' : ''}> 启用（定时任务只跑启用的）</label>
-    <div class="warnbox">入站队列固定「上传成功后删本地」、不支持同步删除与回收目录——这些由模式决定，不需要选。
-      设备名取队列子目录下的第一层目录名。</div>
+    <div class="warnbox">上传成功后自动清理共享中的副本，电脑原文件保留。云端只保留最新版本。</div>
     <div style="margin-top:16px" class="row-actions">
       <button class="primary" data-act="inbound-save-queue" ${!S.dests.length || S.busy.saveInbound ? 'disabled' : ''}>
         ${S.busy.saveInbound ? '保存中…' : '保存'}</button>
@@ -1524,21 +1529,22 @@ function viewInbound() {
   const src = S.inbound.source && S.inbound.source.source;
   const sourcePanel = viewInboundSource();
   const formPanel = viewInboundQueueForm();
-  const newBtn = src
-    ? `<button class="primary" data-act="inbound-new-queue" ${S.dests.length ? '' : 'disabled title="先配置目的地"'}>新建队列</button>`
+  const newBtn = src && S.inbound.source.writable?.exists && S.inbound.source.writable.writable && !S.inbound.form
+    ? `<button class="primary" data-act="inbound-new-queue" ${S.dests.length ? '' : 'disabled title="先配置目的地"'}>新建备份计划</button>`
     : '';
   const picker = S.localPick && S.localPick.target === 'inbound-source' ? viewLocalPicker() : '';
 
   if (!items.length) {
     return sourcePanel + formPanel + picker + `<div class="panel">
       <div class="inline" style="justify-content:space-between">
-        <h2 style="margin:0">队列</h2>
+        <h2 style="margin:0">备份计划</h2>
         ${newBtn}
+        ${!S.dests.length ? '请先在「目的地」添加 CD2。' : ''}
       </div>
       <div class="empty-state">
         <p class="hint">${src
-          ? '还没有队列。一个队列对应一组设备：投递目录下以队列名派生的子目录就是它的收件箱。'
-          : '配置投递目录之后就能新建队列。'}</p>
+          ? '还没有备份计划。多台电脑可以共用一个计划。'
+          : '配置投递目录之后就能新建备份计划。'}</p>
       </div>
     </div>`;
   }
@@ -1559,6 +1565,7 @@ function viewInbound() {
           ${!it.enabled ? '<span class="badge warn">已停用</span>' : ''}
         </div>
         <div class="row-actions">
+          <button class="small primary" data-act="inbound-plan-open" data-id="${it.job_id}">添加设备</button>
           <button class="small" data-act="inbound-focus" data-id="${it.job_id}">${focused ? '收起' : '详情'}</button>
           <button class="small" data-act="inbound-edit" data-id="${it.job_id}">编辑</button>
           <button class="small" data-act="inbound-run" data-id="${it.job_id}" ${it.running ? 'disabled' : ''}>运行</button>
@@ -1578,15 +1585,16 @@ function viewInbound() {
       </div>
       ${it.pressure ? '<div class="warnbox">投递目录剩余空间不足，本轮已放宽预算、减小批量，优先排空队列。请尽快清理或扩容共享。</div>' : ''}
       <p class="hint">剩余量按本轮扫描的待处理文件扣除已上传文件估算，含暂缓和隔离项。扫描后的新投递将在下轮统计。</p>
+      ${viewInboundPlan(it.job_id)}
       ${focused ? viewInboundDetail() : ''}
     </div>`;
   }).join('');
   return sourcePanel + formPanel + picker + `<div class="panel">
     <div class="inline" style="justify-content:space-between;margin-bottom:12px">
-      <h2 style="margin:0">队列</h2>
+      <h2 style="margin:0">备份计划</h2>
       ${newBtn}
     </div>
-    <p class="hint">每个队列一个投递子目录；设备推送时用 <span class="mono">qm_push.py --dest &lt;共享&gt;/&lt;子目录&gt;</span>。</p>
+    <p class="hint">点击「添加设备」下载推送脚本。首次投递后，设备会自动出现在计划详情里。</p>
   </div>` + cards;
 }
 
@@ -1595,7 +1603,7 @@ function viewInboundDetail() {
   if (!d) return '<p class="hint">正在加载详情…</p>';
   const devices = (d.devices || []).map((dv) => `<tr>
     <td class="mono">${esc(dv.name)}</td>
-    <td>${dv.trusted ? '<span class="badge ok">已确认</span>' : '<span class="badge warn">未确认</span>'}</td>
+    <td>${dv.trusted ? '<span class="badge ok">允许自动删除</span>' : '<span class="badge warn">人工审批</span>'}</td>
     <td>${esc(dv.last_seen || '—')}</td>
     <td>${esc(dv.last_success || '暂无记录')}</td>
     <td>${dv.failed ? `<span class="badge warn">${dv.failed} 项异常 · ${dv.isolated} 隔离</span>` : '无失败记录'}</td>
@@ -1605,7 +1613,7 @@ function viewInboundDetail() {
     </td>
     <td class="row-actions">
       <button class="small" data-act="inbound-trust" data-id="${d.job.id}" data-name="${esc(dv.name)}" data-trusted="${dv.trusted ? '0' : '1'}">
-        ${dv.trusted ? '取消确认' : '确认设备'}
+        ${dv.trusted ? '撤销自动删除' : '允许自动删除云端文件'}
       </button>
     </td>
   </tr>`).join('');
@@ -1630,15 +1638,15 @@ function viewInboundDetail() {
 
   const planBtn = `<div class="inline" style="justify-content:space-between;align-items:center;margin:8px 0">
     <h3 style="margin:0">设备</h3>
-    <button class="small" data-act="receipt-key" data-id="${d.job.id}">接入新设备</button>
-    <button class="small" data-act="inbound-plan-open" data-id="${d.job.id}">生成转移脚本</button>
+    <button class="small" data-act="receipt-key" data-id="${d.job.id}">生成只读回执</button>
+
   </div>`;
-  const planPanel = viewInboundPlan(d.job.id);
+
 
   return `<div style="margin-top:16px">
     ${planBtn}
     <p class="hint">回执仅允许查询本设备的备份状态。下载的配置含密钥，请放在备份源与共享之外。推送时使用 <code>--receipt-config 文件路径</code>，Windows 使用 <code>-ReceiptConfig 文件路径</code>。删除权限需单独确认。</p>
-    ${planPanel}
+
     ${devices ? `<div class="table-wrap"><table>
       <thead><tr><th>设备</th><th>删除权限</th><th>最近可见</th><th>最近成功上传</th><th>失败记录</th><th>只读回执</th><th>删除授权</th></tr></thead>
       <tbody>${devices}</tbody></table></div>` : '<p class="hint">还没有设备推送过文件。设备名取投递目录的第一层子目录名。</p>'}
@@ -1655,16 +1663,24 @@ function viewInboundDetail() {
   </div>`;
 }
 
-// 「生成转移脚本」面板：输入只存在页面内存，服务端只渲染、不落库。
+function clientMount(platform) {
+  if (platform === 'windows') return S.inbound.source?.smb_share || '';
+  return platform === 'macos' ? '/Volumes/quantumark-inbox' : '/mnt/quantumark-inbox';
+}
+
+function newDevicePlan(jobId) {
+  const platform = /Win/.test(navigator.platform) ? 'windows' : /Mac/.test(navigator.platform) ? 'macos' : 'linux';
+  return { jobId, platform, minutes: 30, mount: clientMount(platform), device: '', sources: '' };
+}
+
+function clientFile(p) {
+  return `quantumark-${p.jobId}-${p.result.device}.${p.platform === 'windows' ? 'ps1' : 'py'}`;
+}
+
 function viewInboundPlan(jobId) {
   const p = S.inbound.plan;
-  if (!p) return '';
-  const detail = S.inbound.detail || {};
-  const devices = detail.devices || [];
-  // datalist：已登记设备作为建议，也允许直接填新设备名（服务端会校验字符集）。
-  const suggestions = devices.map((dv) =>
-    `<option value="${esc(dv.name)}">${dv.trusted ? '' : '未确认'}</option>`
-  ).join('');
+  if (!p || p.jobId !== jobId) return '';
+  const win = p.platform === 'windows';
   const r = p.result;
   const commands = r && r.commands && r.commands.length
     ? `<div class="table-wrap" style="margin-top:10px"><table>
@@ -1679,41 +1695,45 @@ function viewInboundPlan(jobId) {
   const warnings = r && r.warnings && r.warnings.length
     ? `<div class="warnbox" style="margin-top:10px">${r.warnings.map((w) => `<div>${esc(w)}</div>`).join('')}</div>`
     : '';
-  const scriptBox = r
-    ? `<label for="ip-script" style="margin-top:12px">脚本（复制到客户端，与 qm_push.py 放同一目录）</label>
-       <textarea id="ip-script" rows="14" class="mono" readonly>${esc(r.script)}</textarea>
-       <div class="row-actions" style="margin-top:8px">
-         <button class="small" data-act="inbound-plan-copy" data-target="ip-script">复制脚本</button>
-       </div>`
-    : '';
-  return `<div class="panel" style="margin-top:12px">
+  const run = r ? (win ? '.\\' : 'python3 ') + clientFile(p) : '';
+  const install = win ? ' -Install' : ' --install';
+  const remove = win ? ' -Uninstall' : ' --uninstall';
+  return `<div class="panel ib-device" id="ip-panel">
     <div class="inline" style="justify-content:space-between">
-      <h4 style="margin:0">生成转移脚本</h4>
+      <h3 style="margin:0">添加设备</h3>
       <button class="small" data-act="inbound-plan-close">关闭</button>
     </div>
-    <p class="hint">一台设备的源目录层级会原样保留到云端：脚本为每个源目录用
-      <span class="mono">--subdir &lt;源绝对路径&gt;</span> 推送。服务端不预建目录、不保存这里的路径。</p>
-    ${p.error ? `<div class="errbox">${esc(p.error)}</div>` : ''}
+    <p class="hint">每台电脑使用不同的设备名。源目录只用于本次生成，首次投递后自动登记设备。</p>
+    <fieldset ${p.busy ? 'disabled' : ''}>
     <div class="grid2">
-      <div><label for="ip-device">设备名</label>
-        <input id="ip-device" class="mono" list="ip-device-list" value="${esc(p.device || '')}" placeholder="例如 armbian">
-        <datalist id="ip-device-list">${suggestions}</datalist>
-      </div>
-      <div><label for="ip-mount">客户端共享挂载点</label>
-        <input id="ip-mount" class="mono" value="${esc(p.mount || '')}" placeholder="/mnt/quantumark-inbox">
-      </div>
+      <div><label for="ip-os">操作系统</label><select id="ip-os">
+        ${[['windows','Windows'],['macos','macOS'],['linux','Linux']].map(([v, t]) =>
+          `<option value="${v}" ${p.platform === v ? 'selected' : ''}>${t}</option>`).join('')}
+      </select></div>
+      <div><label for="ip-device">设备名（英文、数字、点、短横线、下划线）</label>
+        <input id="ip-device" value="${esc(p.device)}" placeholder="office-pc"></div>
+      <div><label for="ip-mount">${win ? 'SMB 共享根路径' : '电脑上的 SMB 挂载点'}</label>
+        <input id="ip-mount" class="mono" value="${esc(p.mount)}" placeholder="${win ? '\\\\nas\\inbox' : clientMount(p.platform)}"></div>
+      <div><label for="ip-minutes">安装定时任务后的推送频率</label><select id="ip-minutes">
+        ${[15,30,60,120].map(n => `<option value="${n}" ${n === p.minutes ? 'selected' : ''}>每 ${n} 分钟</option>`).join('')}
+      </select></div>
     </div>
-    <label for="ip-sources" style="margin-top:10px">源目录（一行一个绝对路径）</label>
-    <textarea id="ip-sources" rows="5" class="mono" placeholder="/user/file1/file2/file3&#10;/user/code">${esc(p.sources || '')}</textarea>
-    <div class="row-actions" style="margin-top:10px">
-      <button class="primary" data-act="inbound-plan-generate" data-id="${jobId}" ${p.busy ? 'disabled' : ''}>
-        ${p.busy ? '生成中…' : '生成'}</button>
-    </div>
-    ${commands}
-    ${warnings}
-    ${scriptBox}
-    <p class="hint">提示：改布局会重新全量推送一次；旧布局的云端路径不会自动删除。
-      <span class="mono">--dest</span> 指向队列子目录，不是共享根。退出码 0 只表示写进了共享队列。</p>
+    <label for="ip-sources">电脑上的备份目录（每行一个，保留完整层级）</label>
+    <textarea id="ip-sources" rows="3" class="mono" placeholder="${win ? 'D:\\Photos&#10;E:\\Documents' : '/home/user/photos'}">${esc(p.sources)}</textarea>
+    <button class="primary" data-act="inbound-plan-generate" data-id="${jobId}">${p.busy ? '生成中…' : '预览并生成客户端'}</button>
+    </fieldset>
+    ${p.error ? `<div class="errbox">${esc(p.error)}</div>` : ''}
+    ${r ? `<div id="ip-output">
+      ${commands}${warnings}
+      <p class="hint">先${win ? '确认当前用户能访问共享' : '挂载共享并确认已安装 Python 3'}。下载到备份目录以外，在文件所在目录打开${win ? ' PowerShell' : '终端'}。</p>
+      <button class="primary" data-act="inbound-download">下载 ${esc(clientFile(p))}</button>
+      <div class="kv">
+        <div><span>推送一次</span><code>${esc(run)}</code></div>
+        <div><span>安装定时任务</span><code>${esc(run + install)}</code></div>
+        <div><span>取消定时任务</span><code>${esc(run + remove)}</code></div>
+      </div>
+      <p class="hint">脚本已包含推送程序。切换目录布局可能触发全量重发。投递成功后，请在计划详情核对云端上传结果。</p>
+    </div>` : ''}
   </div>`;
 }
 
@@ -2663,7 +2683,7 @@ const actions = {
     const input = document.getElementById('f-source');
     if (input) input.value = '/upload';
     render();
-    toast('已填入 /upload。多设备投递请用「多设备入站 → 新建队列」，那边会自动处理删本地');
+    toast('已填入 /upload。多设备投递请用「多设备备份 → 新建备份计划」，那边会自动处理删本地');
   },
 
   async 'new-dest'() {
@@ -3201,6 +3221,7 @@ const actions = {
   },
   'inbound-focus'(elm) {
     const id = Number(elm.dataset.id);
+    S.inbound.plan = null;
     S.inbound.focusJob = S.inbound.focusJob === id ? null : id;
     S.inbound.detail = null;
     loadInbound().then(() => render());
@@ -3258,11 +3279,13 @@ const actions = {
   'inbound-new-queue'() {
     snapshotForms();
     const d = S.dests[0];
+    S.inbound.plan = null;
     S.inbound.form = {
       id: null, name: '', enabled: true,
       destination_id: d ? d.id : 0,
       remote_dir: d ? d.root + '/backup/inbox' : '',
-      cron: '', subdir: '', exclude: [],
+      autoRemote: true,
+      cron: '0 * * * *', subdir: '', exclude: [],
       inbound: inboundDefaults(),
     };
     S.error = null;
@@ -3305,7 +3328,7 @@ const actions = {
     if (S.busy.saveInbound) return;
     if (!S.dests.length) { toast('请先配置目的地', true); return; }
     const body = readInboundQueueForm();
-    if (!body.name) { S.error = '队列名称不能为空'; render(); return; }
+    if (!body.name) { S.error = '计划名称不能为空'; render(); return; }
     if (!body.destination_id) { S.error = '请选择目的地'; render(); return; }
     S.busy.saveInbound = true;
     S.error = null;
@@ -3322,7 +3345,10 @@ const actions = {
         inbound: body.inbound,
       };
       if (body.id) await api('/inbound/' + body.id, 'PUT', payload);
-      else await api('/inbound', 'POST', payload);
+      else {
+        const created = await api('/inbound', 'POST', payload);
+        S.inbound.plan = newDevicePlan(created.id);
+      }
       S.inbound.form = null;
       await loadInbound();
       await loadAll();
@@ -3381,9 +3407,10 @@ const actions = {
     const id = Number(elm.dataset.id);
     const name = elm.dataset.name;
     const trusted = elm.dataset.trusted === '1';
+    if (trusted && !confirm('授权后，该设备的删除标记可自动删除其目录下已备份的云端文件。确定授权？')) return;
     try {
       await api('/inbound/' + id + '/devices/trust', 'POST', { names: [name], trusted });
-      toast(trusted ? '已确认该设备' : '已取消确认');
+      toast(trusted ? '已允许自动删除' : '已撤销自动删除');
       await loadInbound();
     } catch (e) { toast(e.message, true); }
     render();
@@ -3416,25 +3443,21 @@ const actions = {
     render();
   },
 
-  // 转移脚本：按多棵源目录生成 qm_push.py 命令块。输入只在本页内存，服务端不落库。
   'inbound-plan-open'(elm) {
     snapshotForms();
-    const id = Number(elm.dataset.id);
-    const detail = S.inbound.detail;
-    const devices = (detail && detail.devices) || [];
-    const prefill = devices.length
-      ? devices[0].name
-      : (detail && detail.job ? String(detail.job.name || '') : '');
-    S.inbound.plan = {
-      jobId: id,
-      device: prefill,
-      mount: '/mnt/quantumark-inbox',
-      sources: '',
-      result: null,
-      error: null,
-      busy: false,
-    };
+    S.inbound.plan = newDevicePlan(Number(elm.dataset.id));
     render();
+    document.getElementById('ip-panel')?.scrollIntoView({ block: 'nearest' });
+  },
+  'inbound-download'() {
+    const p = S.inbound.plan;
+    if (!p?.result) return;
+    const script = p.platform === 'windows' ? '\uFEFF' + p.result.script : p.result.script;
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([script], { type: 'application/octet-stream' }));
+    link.download = clientFile(p);
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
   },
   'inbound-plan-close'() {
     snapshotForms();
@@ -3456,6 +3479,7 @@ const actions = {
         .map((x) => x.trim())
         .filter(Boolean);
       const res = await api('/inbound/' + id + '/plan', 'POST', {
+        platform: p.platform, minutes: p.minutes,
         device: String(p.device || '').trim(),
         mount: String(p.mount || '').trim(),
         sources,
@@ -3469,28 +3493,6 @@ const actions = {
       render();
     }
   },
-  async 'inbound-plan-copy'(elm) {
-    const box = document.getElementById(elm.dataset.target || 'ip-script');
-    if (!box) return;
-    // 只读文本域：直接选中复制，脚本内容绝不经过 innerHTML。
-    box.focus();
-    box.select();
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      try {
-        await navigator.clipboard.writeText(box.value);
-        toast('已复制脚本');
-        return;
-      } catch (e) { /* 非安全上下文时退回 execCommand */ }
-    }
-    try {
-      if (document.execCommand('copy')) {
-        toast('已复制脚本');
-        return;
-      }
-    } catch (e) { /* 旧浏览器 */ }
-    toast('复制失败，请手动选择复制', true);
-  },
-
   async 'reload-runs'() {
     if (S.busy.reloadRuns) return;
     S.busy.reloadRuns = true;
@@ -3667,8 +3669,16 @@ document.addEventListener('click', async (ev) => {
         it.writable_reason = S.localPick.writable_reason || '';
       }
     } else if (S.localPick && S.localPick.target === 'inbound-source') {
+      const chosen = elm.dataset.path;
+      S.localPick = null;
+      render();
       const input = document.getElementById('ib-path');
-      if (input) input.value = elm.dataset.path;
+      if (input) {
+        input.value = chosen;
+        const section = input.closest('details');
+        if (section) section.open = true;
+      }
+      return;
     } else {
       if (S.jobForm) S.jobForm.options.source = elm.dataset.path;
       const input = document.getElementById('f-source');
@@ -3694,6 +3704,26 @@ document.addEventListener('click', async (ev) => {
 });
 
 document.addEventListener('change', async (ev) => {
+  if (ev.target.id === 'iq-dest') suggestRemote();
+  const plan = S.inbound.plan;
+  if (plan && ['ip-os', 'ip-minutes'].includes(ev.target.id)) {
+    snapshotForms();
+    if (ev.target.id === 'ip-os') {
+      plan.platform = ev.target.value;
+      plan.mount = clientMount(plan.platform);
+    } else plan.minutes = Number(ev.target.value);
+    plan.error = plan.result = null;
+    render();
+    return;
+  }
+  if (S.view === 'inbound' && S.inbound.form && ev.target.id === 's-kind') {
+    const previous = S.inbound.form.cron;
+    snapshotInboundForm();
+    if (ev.target.value === 'custom') S.inbound.form.cron = '17 4 * * 1-5';
+    if (ev.target.value === 'daily' && previous === '') S.inbound.form.cron = '0 3 * * *';
+    render();
+    return;
+  }
   // 切换"什么时候运行"：保留其它字段，按旧时间给新方式一个合理默认值
   if (ev.target && ev.target.id === 's-kind' && S.jobForm) {
     snapshotForms();
@@ -3799,15 +3829,13 @@ window.addEventListener('hashchange', async () => {
   render();
 });
 
-// 转移脚本面板的输入框每次敲键都会重绘（状态在 S 里）。记录焦点与光标，重绘后还原，
-// 否则用户只能一次输入一个字符。
-let planCaret = null;
-
 document.addEventListener('input', (ev) => {
+  if (ev.target.id === 'iq-name') suggestRemote();
+  if (ev.target.id === 'iq-remote' && S.inbound.form) S.inbound.form.autoRemote = !ev.target.value;
   if (ev.target && ['ip-device', 'ip-mount', 'ip-sources'].includes(ev.target.id) && S.inbound.plan) {
     snapshotInboundPlanForm();
-    planCaret = { id: ev.target.id, start: ev.target.selectionStart, end: ev.target.selectionEnd };
-    render();
+    S.inbound.plan.result = null;
+    document.getElementById('ip-output')?.remove();
     return;
   }
   if (ev.target && ['s-time', 's-min', 's-dom', 's-cron'].includes(ev.target.id)) {

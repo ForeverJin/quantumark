@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""默认推送一次。--install 安装定时任务，--uninstall 仅取消定时。"""
+import argparse
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+
+config = json.loads(bytes.fromhex("__CONFIG__"))
+client = bytes.fromhex("__CLIENT__")
+name = "quantumark-" + config["key"]
+folder = Path.home() / ".local" / "share" / "quantumark" / name
+runner = folder / "device.py"
+
+
+def schedule(remove):
+    minutes = config["minutes"]
+    if sys.platform == "darwin":
+        path = Path.home() / "Library" / "LaunchAgents" / (name + ".plist")
+        domain = "gui/" + str(os.getuid())
+        if remove:
+            subprocess.run(["launchctl", "bootout", domain, str(path)], check=True)
+            path.unlink()
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as output:
+            plistlib.dump(dict(Label=name, ProgramArguments=[sys.executable, str(runner)],
+                               RunAtLoad=True, StartInterval=minutes * 60), output)
+        try:
+            subprocess.run(["launchctl", "bootstrap", domain, str(path)], check=True)
+        except Exception:
+            path.unlink()
+            raise
+    else:
+        units = Path.home() / ".config" / "systemd" / "user"
+        service = units / (name + ".service")
+        timer = units / (name + ".timer")
+        ctl = ["systemctl", "--user"]
+        if remove:
+            subprocess.run(ctl + ["disable", "--now", timer.name], check=True)
+            timer.unlink()
+            service.unlink()
+            subprocess.run(ctl + ["daemon-reload"], check=True)
+            return
+        units.mkdir(parents=True, exist_ok=True)
+        with service.open("x") as output:
+            output.write(f'[Service]\nType=oneshot\nExecStart=/usr/bin/env python3 "%h/.local/share/quantumark/{name}/device.py"\n')
+        try:
+            with timer.open("x") as output:
+                output.write(f"[Timer]\nOnActiveSec=10s\nOnUnitInactiveSec={minutes}min\n[Install]\nWantedBy=timers.target\n")
+        except Exception:
+            service.unlink()
+            raise
+        try:
+            subprocess.run(ctl + ["daemon-reload"], check=True)
+            subprocess.run(ctl + ["enable", "--now", timer.name], check=True)
+        except Exception:
+            timer.unlink()
+            service.unlink()
+            raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--install", action="store_true")
+    mode.add_argument("--uninstall", action="store_true")
+    mode.add_argument("--receipt-config", type=Path)
+    args = parser.parse_args()
+    if args.uninstall:
+        schedule(True)
+        return 0
+    if not os.path.ismount(config["mount"]):
+        sys.exit("请先挂载 SMB 共享，挂载点必须是共享根目录")
+    if args.install:
+        for item in config["sources"]:
+            if not Path(item["src"]).is_dir():
+                sys.exit("源目录不可访问：" + item["src"])
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if runner.exists() and runner.read_bytes() != Path(__file__).read_bytes():
+            sys.exit(f"已有其他配置，请先取消旧任务并移走 {runner}")
+        if not runner.exists():
+            shutil.copyfile(__file__, runner)
+        schedule(False)
+        print("定时推送已安装，安装目录为", folder)
+        return 0
+    receipt = args.receipt_config or folder / "receipt.json"
+    extra = ["--receipt-config", str(receipt)] if args.receipt_config or receipt.is_file() else []
+    code = 0
+    for item in config["sources"]:
+        result = subprocess.run([sys.executable, "-", "--src", item["src"],
+                                 "--subdir", item["subdir"], "--dest", config["mount"],
+                                 "--queue", config["queue"], "--client", config["device"],
+                                 *extra], input=client)
+        code = max(code, result.returncode if result.returncode >= 0 else 2)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

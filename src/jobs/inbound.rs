@@ -399,6 +399,51 @@ pub fn check_sources(sources: &[(usize, String)]) -> Result<Vec<String>, String>
     Ok(out)
 }
 
+/// 盘符映射到独立的首层目录，复用 POSIX 路径的重叠和长度检查。
+pub fn windows_source(raw: &str) -> Result<String, String> {
+    let path = raw.trim().trim_matches('"').replace('\\', "/");
+    let bytes = path.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || &bytes[1..3] != b":/" {
+        return Err("请填写带盘符的目录，例如 D:\\Photos".into());
+    }
+    let tail = path[3..].trim_end_matches('/');
+    if tail.is_empty() || !windows_parts(tail) {
+        return Err("源目录含非法路径段或指向整个磁盘".into());
+    }
+    normalize_source_input(&format!("/{}/{tail}", (bytes[0] as char).to_ascii_uppercase()))
+}
+
+fn windows_parts(path: &str) -> bool {
+    path.split('/').all(|p| {
+        !p.is_empty() && !p.ends_with(['.', ' '])
+            && !p.contains([':', '*', '?', '"', '<', '>', '|'])
+            && !p.chars().any(char::is_control)
+    })
+}
+
+pub fn windows_share(raw: &str) -> Result<String, String> {
+    let path = raw.trim().replace('\\', "/");
+    let share = path.trim_end_matches('/').strip_prefix("//").unwrap_or_default();
+    if !share.contains('/') || !windows_parts(share) || share.len() > MAX_PLAN_PATH_BYTES {
+        return Err("请填写 SMB 共享根，例如 \\\\nas\\inbox".into());
+    }
+    Ok(format!("\\\\{}", share.replace('/', "\\")))
+}
+
+/// 客户端配置以数据形式嵌入，用户输入不会作为脚本语法执行。
+pub fn device_script(windows: bool, config: &serde_json::Value) -> String {
+    let encoded = hex::encode(config.to_string());
+    if windows {
+        include_str!("../../scripts/client-push/device.ps1.in")
+            .replace("__CONFIG__", &encoded)
+            .replace("__CLIENT__", include_str!("../../scripts/client-push/qm_push.ps1"))
+    } else {
+        include_str!("../../scripts/client-push/device.py.in")
+            .replace("__CONFIG__", &encoded)
+            .replace("__CLIENT__", &hex::encode(include_bytes!("../../scripts/client-push/qm_push.py")))
+    }
+}
+
 /// POSIX 单引号转义。
 ///
 /// 用转义而不是字符白名单：单引号里的 `$`、反引号、`'` 本身都安全，白名单反而会误伤

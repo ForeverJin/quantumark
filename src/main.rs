@@ -94,6 +94,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => tracing::warn!("清理过期会话失败: {e}"),
     }
 
+    if let Err(e) = init_inbound(&store, &cfg.inbound_dir) {
+        tracing::warn!("投递目录未就绪：{e}");
+    }
     let runner = runner::Runner::start(store.clone(), sealer.clone(), cfg.clone());
     scheduler::spawn(runner.clone(), store.clone());
 
@@ -117,6 +120,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     tracing::info!("已退出");
+    Ok(())
+}
+
+/// 仅初始化从未配置过的实例。旧队列的源目录保存在任务自身，升级时不能重写。
+fn init_inbound(store: &Store, default_dir: &str) -> Result<(), String> {
+    use model::InboundSource;
+    let saved = store.get_setting(InboundSource::SETTING_KEY)?;
+    let source = match saved.as_deref() {
+        Some("null") => return Ok(()),
+        Some(raw) => serde_json::from_str::<InboundSource>(raw)
+            .map_err(|_| "已有配置无法解析，请在多设备备份页检查")?,
+        None => InboundSource {
+            path: default_dir.trim_end_matches('/').to_owned(),
+            defaults: Default::default(),
+        },
+    };
+    let check = jobs::restore::check_dir_writable(&source.path);
+    if !check.exists || !check.writable {
+        return Err(check.reason.unwrap_or_else(|| "请检查挂载和写入权限".into()));
+    }
+    if saved.is_none() {
+        store.set_inbound_source(&source)?;
+    }
     Ok(())
 }
 

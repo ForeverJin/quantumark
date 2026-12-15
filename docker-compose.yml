@@ -10,7 +10,33 @@
 name: quantumark
 
 services:
+  # 只处理空的、root 所有的挂载根。不会递归修改已有内容。
+  init-storage:
+    image: busybox:1.37
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./data:/data
+      - ${QM_UPLOAD_DIR:-./inbox}:/upload
+      - ${QM_RESTORE_DIR:-./restore}:/restore
+    command:
+      - sh
+      - -ec
+      - |
+        for dir in /data /upload /restore; do
+          if [ "$$(stat -c %u "$$dir")" = 0 ] && entries=$$(ls -A "$$dir") && [ -z "$$entries" ]; then
+            chown "${QM_UID:-1000}:${QM_GID:-1000}" "$$dir"
+          fi
+        done
+
   quantumark:
+    depends_on:
+      init-storage:
+        condition: service_completed_successfully
     # 默认拉取 GHCR 上的发布镜像；想用本地源码构建时执行
     # `docker compose build` 并设置 QM_IMAGE=quantumark:local。
     # 保留 build 段是为了让源码部署一行就能起来，不会被 pull 覆盖。
@@ -30,6 +56,8 @@ services:
     user: "${QM_UID:-1000}:${QM_GID:-1000}"
     environment:
       QM_DATA_DIR: /data
+      QM_INBOUND_DIR: ${QM_UPLOAD_DIR_MOUNT:-${QM_UPLOAD_DIR:-/upload}}
+      QM_SMB_SHARE: ${QM_SMB_SHARE:-}
       QM_BIND: 0.0.0.0:8790
       QM_LOG: ${QM_LOG:-quantumark=info}
       QM_ADMIN_PASSWORD: ${QM_ADMIN_PASSWORD:-}
@@ -40,14 +68,9 @@ services:
       # 宿主机根目录以只读方式挂到 /host：任务里的路径在网页里浏览选择，
       # 不用再改 .env 重启（容器内无法动态挂载，所以这里挂大一点）。
       - ${QM_HOST_ROOT:-/}:/host:ro
-      # 可写的“收件箱”：要给任务开“上传后删除本地”时，源目录必须可写。
-      # 默认「同路径映射」：宿主上的 QM_UPLOAD_DIR 原样挂到容器内同名路径，网页里看到的
-      # 路径和宿主一致（例如 /vol1/1000/test/quantumark-inbox）。设 QM_UPLOAD_DIR_MOUNT
-      # 可以改挂载点；只想挂到 /upload 时把它设成 /upload。
-      - ${QM_UPLOAD_DIR:-./data/empty-upload}:${QM_UPLOAD_DIR_MOUNT:-${QM_UPLOAD_DIR:-/upload}}:rw
-      # 可选：灾难恢复时的默认可写恢复目录（保持 /host 只读的同时，方便直接恢复文件；
-      # 也可以按任务需要额外挂载具体目标目录为 :rw）。
-      - ${QM_RESTORE_DIR:-./data/restore}:/restore:rw
+      # 默认使用 /upload。指定宿主绝对路径时保留旧版同路径映射。
+      - ${QM_UPLOAD_DIR:-./inbox}:${QM_UPLOAD_DIR_MOUNT:-${QM_UPLOAD_DIR:-/upload}}:rw
+      - ${QM_RESTORE_DIR:-./restore}:/restore:rw
     ports:
       # 默认允许局域网访问（网页要能从别的机器打开）；只想本机访问改成 127.0.0.1
       - "${QM_PUBLISH:-0.0.0.0}:${QM_PORT:-8790}:8790"

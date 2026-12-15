@@ -316,7 +316,8 @@ impl Store {
     }
 
     pub fn clear_inbound_source(&self) -> Result<(), String> {
-        self.delete_setting(crate::model::InboundSource::SETTING_KEY)
+        // 显式清除后保留标记，避免重启时再次自动启用。
+        self.set_setting(crate::model::InboundSource::SETTING_KEY, "null")
     }
 
     // ---------- 目的地 ----------

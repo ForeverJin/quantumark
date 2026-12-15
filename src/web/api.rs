@@ -1119,7 +1119,7 @@ fn inbound_queue_subdir(subdir: Option<&str>, queue_name: &str) -> ApiResult<Str
         Some(s) => s.trim_matches('/').to_string(),
         None => crate::jobs::restore::sanitize_dir_segment(queue_name),
     };
-    if !mirror::is_safe_rel(&seg) {
+    if !mirror::is_safe_rel(&seg) || seg.chars().any(char::is_control) || seg.contains(':') {
         return Err(ApiError(
             "队列子目录不能是绝对路径，也不能包含 .. 或空段".into(),
         ));
@@ -1161,12 +1161,11 @@ fn build_inbound_options(
 
 pub async fn inbound_source_get(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
     let source = state.store.inbound_source();
-    let check = source
-        .as_ref()
-        .map(|s| check_dir_writable(&s.path))
-        .unwrap_or_else(|| check_dir_writable(""));
+    let path = source.as_ref().map(|s| s.path.as_str()).unwrap_or(&state.config.inbound_dir);
+    let check = check_dir_writable(path);
     Ok(Json(json!({
         "source": source,
+        "smb_share": state.config.smb_share.as_deref().and_then(|s| crate::jobs::inbound::windows_share(s).ok()),
         "writable": check,
         "shortcuts": detect_local_shortcuts(),
     })))
@@ -1191,9 +1190,9 @@ pub async fn inbound_source_put(
     }
     // 队列要能排空：目录必须存在且可写，否则上传成功后删不掉本地文件。
     let check = check_dir_writable(&path);
-    if !check.writable {
+    if !check.exists || !check.writable {
         return Err(ApiError(format!(
-            "投递目录不可写：{}",
+            "投递目录不存在或不可写：{}",
             check.reason.unwrap_or_else(|| "未知原因".into())
         )));
     }
@@ -1289,11 +1288,29 @@ fn prepare_inbound_job(
     ))
 }
 
+// 名称清理后可能重名。共享目录必须互不包含，避免一个计划清空另一个的文件。
+fn check_inbound_overlap(state: &AppState, source: &str, skip: Option<i64>) -> ApiResult<()> {
+    let path = std::path::PathBuf::from(source.to_lowercase());
+    for job in state.store.list_jobs()? {
+        if Some(job.id) == skip {
+            continue;
+        }
+        if let Ok(other) = inbound_options(&job) {
+            let other = std::path::PathBuf::from(other.source.to_lowercase());
+            if path.starts_with(&other) || other.starts_with(&path) {
+                return Err(ApiError(format!("投递子目录与「{}」重叠，请更换名称或子目录", job.name)));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn create_inbound_job(
     State(state): State<Arc<AppState>>,
     Json(input): Json<InboundJobInput>,
 ) -> ApiResult<Json<Value>> {
-    let (job, _) = prepare_inbound_job(&state, &input)?;
+    let (job, opts) = prepare_inbound_job(&state, &input)?;
+    check_inbound_overlap(&state, &opts.source, None)?;
     let id = state
         .store
         .insert_job(
@@ -1321,6 +1338,7 @@ pub async fn update_inbound_job(
     }
     let (old_job, old_opts) = inbound_job(&state, id)?;
     let (job, opts) = prepare_inbound_job(&state, &input)?;
+    check_inbound_overlap(&state, &opts.source, Some(id))?;
     // 队列名换了或子目录换了 → 源目录变了，游标与失败隔离作废
     if old_job.name != job.name || old_opts.source != opts.source {
         reset_inbound_state(&state.store, id);
@@ -1645,6 +1663,9 @@ pub async fn device_receipts(
 
 #[derive(Deserialize)]
 pub struct InboundPlanInput {
+    // 旧调用方不传系统时继续返回原来的 sh 命令块。
+    platform: Option<String>,
+    minutes: Option<u32>,
     /// 设备名（共享队列下的第一层目录）
     device: String,
     /// 客户端上队列子目录的挂载点，例如 /mnt/quantumark-inbox
@@ -1655,11 +1676,10 @@ pub struct InboundPlanInput {
     sources: Vec<String>,
 }
 
-/// 生成“把多棵源目录按原层级推进入站队列”的客户端 sh 脚本。
+/// 生成独立设备脚本，未指定平台时兼容原 sh 命令块。
 ///
 /// 只读 Store 与纯函数：**绝不调用 `Destination`**（入站页面的硬约束），也不落库——
-/// 客户端路径进 options 后会被 manifest 原样同步到云端。返回的 `script` 由界面放进只读
-/// 文本域，用户复制到客户端执行。
+/// 客户端路径进 options 后会被 manifest 原样同步到云端。脚本只供当前请求下载。
 pub async fn inbound_plan(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
@@ -1671,14 +1691,22 @@ pub async fn inbound_plan(
     let device = input.device.trim().to_string();
     plan::validate_device_name(&device).map_err(ApiError)?;
 
-    let mount = match input
-        .mount
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(m) => plan::normalize_mount_input(m).map_err(ApiError)?,
-        None => plan::DEFAULT_PLAN_MOUNT.to_string(),
+    let windows = match input.platform.as_deref() {
+        Some("windows") => true,
+        Some("linux" | "macos") | None => false,
+        _ => return Err(ApiError("请选择支持的操作系统".into())),
+    };
+    let minutes = input.minutes.unwrap_or(30);
+    if !matches!(minutes, 15 | 30 | 60 | 120) {
+        return Err(ApiError("推送周期无效".into()));
+    }
+    let raw = input.mount.as_deref().unwrap_or("").trim();
+    let mount = if windows {
+        plan::windows_share(raw).map_err(ApiError)?
+    } else if raw.is_empty() && input.platform.is_none() {
+        plan::DEFAULT_PLAN_MOUNT.to_string()
+    } else {
+        plan::normalize_mount_input(raw).map_err(ApiError)?
     };
 
     // 按行号报错，错误信息不回显路径本身（客户端绝对路径不进日志、不回显）。
@@ -1688,8 +1716,12 @@ pub async fn inbound_plan(
         if raw.trim().is_empty() {
             continue;
         }
-        let normalized = plan::normalize_source_input(raw)
-            .map_err(|e| ApiError(format!("第 {line} 行：{e}")))?;
+        let normalized = if windows {
+            plan::windows_source(raw)
+        } else {
+            plan::normalize_source_input(raw)
+        }
+        .map_err(|e| ApiError(format!("第 {line} 行：{e}")))?;
         parsed.push((line, normalized));
     }
     if parsed.is_empty() {
@@ -1705,14 +1737,23 @@ pub async fn inbound_plan(
         .unwrap_or_default();
     let queue_subdir = plan::queue_subdir_of(&opts.source, &global_path);
 
+    if !mirror::is_safe_rel(&queue_subdir) || queue_subdir.contains(':') || queue_subdir.chars().any(char::is_control) {
+        return Err(ApiError("共享子目录不合法".into()));
+    }
     let commands: Vec<Value> = parsed
         .iter()
         .zip(subdirs.iter())
         .map(|((_, src), subdir)| {
+            let (source, dest) = if windows {
+                let path = format!("{}:{}", &src[1..2], &src[2..]).replace('/', "\\");
+                (path, format!("{mount}/{queue_subdir}/{device}/{subdir}").replace('/', "\\"))
+            } else {
+                (src.clone(), format!("{mount}/{queue_subdir}/{device}/{subdir}"))
+            };
             json!({
-                "src": src,
+                "src": source,
                 "subdir": subdir,
-                "local_dest": format!("{}/{}/{}/{}", mount.trim_end_matches('/'), queue_subdir, device, subdir),
+                "local_dest": dest,
                 "remote_prefix": plan::planned_prefix(&job.remote_dir, &device, subdir),
             })
         })
@@ -1768,14 +1809,24 @@ pub async fn inbound_plan(
         }
     }
 
-    let script = plan::render_script(
-        &queue_subdir,
-        &device,
-        &mount,
-        &parsed.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>(),
-        &chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
-    )
-    .map_err(ApiError)?;
+    let script = if input.platform.is_some() {
+        let sources: Vec<Value> = commands.iter().map(|c| json!({
+            "src": c["src"], "subdir": c["subdir"]
+        })).collect();
+        plan::device_script(windows, &json!({
+            "key": format!("{id}-{device}"), "device": device, "queue": queue_subdir,
+            "mount": mount, "minutes": minutes, "sources": sources,
+        }))
+    } else {
+        plan::render_script(
+            &queue_subdir,
+            &device,
+            &mount,
+            &parsed.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>(),
+            &chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+        )
+        .map_err(ApiError)?
+    };
 
     Ok(Json(json!({
         "queue_subdir": queue_subdir,

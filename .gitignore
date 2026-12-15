@@ -14,3 +14,5 @@
 
 # 工具生成的计划草稿
 /.zcode/
+/inbox/
+/restore/

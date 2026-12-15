@@ -1061,3 +1061,11 @@ label {
     transition-duration: .01ms !important;
   }
 }
+
+.ib-settings { margin: 14px 0; }
+.ib-settings summary { cursor: pointer; font-weight: 600; }
+.ib-settings[open] summary { margin-bottom: 12px; }
+.ib-device { margin-top: 16px; }
+.ib-device fieldset { border: 0; padding: 0; min-width: 0; margin: 0; }
+.ib-device textarea { width: 100%; margin: 6px 0 12px; }
+.ib-device code { overflow-wrap: anywhere; }

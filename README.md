@@ -38,13 +38,41 @@ docker pull ghcr.io/foreverjin/quantumark:latest
 
 ```yaml
 services:
+  # 只处理空的、root 所有的挂载根。不会递归修改已有内容。
+  init-storage:
+    image: busybox:1.37
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./data:/data
+      - ${QM_UPLOAD_DIR:-./inbox}:/upload
+      - ${QM_RESTORE_DIR:-./restore}:/restore
+    command:
+      - sh
+      - -ec
+      - |
+        for dir in /data /upload /restore; do
+          if [ "$$(stat -c %u "$$dir")" = 0 ] && entries=$$(ls -A "$$dir") && [ -z "$$entries" ]; then
+            chown "${QM_UID:-1000}:${QM_GID:-1000}" "$$dir"
+          fi
+        done
+
   quantumark:
+    depends_on:
+      init-storage:
+        condition: service_completed_successfully
     image: ghcr.io/foreverjin/quantumark:latest
     container_name: quantumark
     restart: unless-stopped
-    user: "1000:1000"                        # 与 ./data 的属主一致
+    user: "${QM_UID:-1000}:${QM_GID:-1000}"                        # 与 ./data 的属主一致
     environment:
       QM_DATA_DIR: /data
+      QM_INBOUND_DIR: ${QM_UPLOAD_DIR_MOUNT:-${QM_UPLOAD_DIR:-/upload}}
+      QM_SMB_SHARE: ${QM_SMB_SHARE:-}
       QM_BIND: 0.0.0.0:8790
       QM_ADMIN_PASSWORD: ""                   # 留空则首次启动打印设置码
       QM_LOG: quantumark=info
@@ -52,8 +80,8 @@ services:
     volumes:
       - ./data:/data                          # 状态、密钥、日志
       - /:/host:ro                            # 网页里可浏览/备份的宿主机目录
-      - ./inbox:/upload:rw                    # 可选：开启“上传后删除本地”时才需要，不用可删
-      - ./restore:/restore:rw                 # 可选：灾难恢复默认可写目录，也可按任务需要挂载其它可写路径
+      - ${QM_UPLOAD_DIR:-./inbox}:${QM_UPLOAD_DIR_MOUNT:-${QM_UPLOAD_DIR:-/upload}}:rw
+      - ${QM_RESTORE_DIR:-./restore}:/restore:rw
     ports:
       - "8790:8790"
     read_only: true
@@ -71,10 +99,9 @@ services:
       start_period: 10s
 ```
 
-首次启动（`/data` 必须可写，且属主与 `user` 一致）：
+首次启动时，Compose 创建挂载目录。一次性初始化服务只调整空的、由 root 拥有的挂载根目录属主，不递归修改已有文件。主服务仍以非 root 身份运行。
 
 ```bash
-mkdir -p data && sudo chown -R 1000:1000 data
 docker compose up -d
 docker compose logs -f      # 找“初始设置码”
 ```
@@ -106,7 +133,7 @@ docker compose logs -f
 | `user` | 容器运行用户 | 必须与 `./data` 的属主一致，否则 SQLite 打不开 |
 | `./data:/data` | SQLite、加密密钥、运行日志 | 迁移时整个目录一起搬；`secret.key` 丢了凭据要重填 |
 | `/:/host:ro` | 只读浏览宿主机目录 | 想缩小范围改成 `/vol1:/host:ro`，容器里就只看得到 `/vol1` |
-| `./inbox:/upload:rw` | 可写的“收件箱” | 只有开启“上传后删除本地”才需要，目录属主也要是运行用户；不用可删掉这行 |
+| `./inbox:/upload:rw` | 可写的“收件箱” | 默认自动检测，部署时将这个专用目录共享给客户端 |
 | `./restore:/restore:rw` | 可写的默认恢复目录 | 灾难恢复落盘文件用（保持 `/host:ro` 不变）；也可按任务需要把具体目标目录挂成 `:rw` |
 | `ports` | 网页端口 | 默认 `0.0.0.0:8790` 允许局域网访问；只本机访问改 `127.0.0.1:8790:8790` |
 | `read_only` + `tmpfs` | 根文件系统只读 | 程序只写 `/data`、`/upload`、`/restore`、`/tmp` |
@@ -115,7 +142,7 @@ docker compose logs -f
 
 几个易错点：
 
-- 容器**不以 root 运行**。`./data` 的 UID/GID 不是 1000 时，把 `user` 和 `chown` 一起改。
+- 主容器**不以 root 运行**。已有目录请用 `QM_UID`、`QM_GID` 匹配实际属主，并确保 NAS 的 ACL 允许读写和删除。
 - 宿主机路径是按**容器内路径**选的：备份 `/vol1/1000/media`，在网页浏览里选 `host → vol1 → 1000 → media`，不要填宿主机的绝对路径。
 - 不要把网页端口或 CD2 端口暴露到公网；令牌等同于密码，跨网段请用 VPN。
 
@@ -225,7 +252,7 @@ docker compose exec quantumark /usr/local/bin/quantumark --set-password 新密�
   之后按标记删除 115 上**索引里记录过、且位于本任务远端目录下**的文件，并清掉索引行；
   标记处理完自动删除。见「多设备推送（SMB 中转）」。
 - 多台设备汇总备份（客户端经 SMB 投递到 Armbian，再由一个镜像任务上传）见
-  「[多设备推送（SMB 中转）](#多设备推送smb-中转)」。这类任务从「多设备入站」页创建，
+  「[多设备推送（SMB 中转）](#多设备推送smb-中转)」。这类任务从「多设备备份」页创建，
   存库仍是目录镜像；在「备份任务」列表里只读，「编辑」会跳回入站页。
 
 ### 目录归档
@@ -270,63 +297,41 @@ Linux / macOS / Windows ──SMB 推送──> Armbian:/srv/smb/quantumark-inbo
                                            115
 ```
 
-### 服务端
+### 部署时准备共享（一次）
 
-1. 建一个**专用**投递目录（不要用现有共享的根目录——上传成功的文件会被删掉）：
+默认部署把 `./inbox` 挂到 `/upload`。在 NAS 上只共享这个专用文件夹，给客户端写入权限，并确保容器用户可读写和删除客户端创建的文件。不要共享 `data` 或整个部署目录。Compose 不安装或修改 NAS 的 SMB 服务。
 
-   ```bash
-   sudo mkdir -p /srv/smb/quantumark-inbox
-   sudo chown -R 1000:1000 /srv/smb/quantumark-inbox   # 与 QM_UID/QM_GID 一致
-   ```
+有现成专用共享时，在首次部署前把以下示例写入 `.env`。`QM_SMB_SHARE` 仅给 Windows 向导预填共享根，不包含队列名、账号或密码。
 
-   一定要先建目录再启动容器：Docker 发现 bind 源不存在时会用 root 建一个空目录，
-   容器里的 uid 1000 就删不掉文件。
+```ini
+QM_UPLOAD_DIR=/srv/smb/quantumark-inbox
+QM_UPLOAD_DIR_MOUNT=/upload
+QM_SMB_SHARE='\\nas\quantumark-inbox'
+```
 
-2. Samba 导出它，并让写入的文件属主/权限和容器用户一致，否则容器能读不能删：
+**旧部署升级**：程序保留已有投递配置和任务路径。如果以前使用仓库 Compose 默认的 `./data/empty-upload`、`./data/restore`，升级前可显式设置 `QM_UPLOAD_DIR=./data/empty-upload`、`QM_UPLOAD_DIR_MOUNT=/upload` 和 `QM_RESTORE_DIR=./data/restore` 继续使用原目录。不会自动搬运积压文件。已设置绝对路径的旧部署继续沿用同路径映射。手动清除的配置不会在重启时自动恢复。
 
-   ```ini
-   [quantumark-inbox]
-      path = /srv/smb/quantumark-inbox
-      read only = no
-      force user = qm          # uid 1000，与 QM_UID 一致
-      create mask = 0644
-      directory mask = 0775
-   ```
+### 网页接入
 
-3. `.env` 里把可写收件箱指过去，然后重建容器（`docker-compose.yml` 本身不用改）：
+1. 在「目的地」配置 CD2。进入「多设备备份」，接收存储应显示「已就绪」。未就绪时检查可写挂载和权限。
+2. 新建备份计划，填写名称、选择目的地并核对云端目录。默认每小时上传一次。高级设置可调整子目录、排除规则、预算和隔离阈值。
+3. 保存后直接填写设备信息。每台电脑使用唯一设备名，选择操作系统，每行填写一棵源目录。Windows 填写 UNC 共享根，macOS/Linux 先挂载共享并填写实际挂载点。预览云端路径后下载独立脚本，放在备份目录和共享以外。
+4. 在下载目录按网页给出的命令运行。默认仅推送一次，安装定时任务后按选定的间隔自动推送。下表以计划 1、设备 pc 为例。
 
-   ```bash
-   # .env
-   QM_UPLOAD_DIR=/srv/smb/quantumark-inbox
-   ```
+| 系统 | 推送一次 | 安装定时 | 取消定时 |
+| --- | --- | --- | --- |
+| Windows PowerShell | `.\quantumark-1-pc.ps1` | 加 `-Install` | 加 `-Uninstall` |
+| macOS / Linux（Python 3） | `python3 quantumark-1-pc.py` | 加 `--install` | 加 `--uninstall` |
 
-   ```bash
-   docker compose up -d          # 没生效就加 --force-recreate
-   docker compose config | grep -A1 upload   # 复核挂载
-   ```
+定时任务使用当前用户的 Windows 任务计划程序、macOS LaunchAgent 或 Linux systemd 用户定时器。运行时共享必须可访问。安装目录在 Windows 的 `%LOCALAPPDATA%\Quantumark\Quantumark-1-pc` 或其他系统的 `~/.local/share/quantumark/quantumark-1-pc`。可将单独下载的回执配置私密保存为该目录下的 `receipt.json`。取消定时保留脚本和增量清单。修改配置时先取消旧任务，再移走旧安装脚本并重新安装。
 
-4. 打开网页「多设备入站」页，先配**投递目录**，再**新建队列**：
+### 运行与删除
 
-   - **投递目录**：填**可写挂载点**（不是 `/host/...`，那边只读，删不掉文件）。默认「同路径
-     映射」下就是宿主上的真实路径（例如 `/vol1/1000/test/quantumark-inbox`），网页和宿主
-     一致、最不容易混淆；设了 `QM_UPLOAD_DIR_MOUNT=/upload` 的旧部署则填 `/upload`，用
-     `docker inspect` 看实际挂载名。保存时会试写一次，不可写直接报错并说明原因
-   - 同一页还能设**默认参数**（隔离轮数、单轮预算、磁盘保留空间、受压批量），新建队列时用它预填
-   - **队列**：一个队列对应一组设备。填名称（例如 `jin-nas`）、目的地、远端目录
-     （例如 `/backup/inbox`）、调度；共享里的子目录默认按队列名派生（`/upload/jin-nas`），
-     也可以自己填。多个队列共用一个投递目录时，各自占一个子目录，互不干扰
-   - 队列固定「上传成功后删本地」，不支持同步删除与回收目录——这几个开关由模式决定，
-     界面上不出现，也不需要人工判断
-   - 保留默认排除规则（含 `*.part`/`*.tmp`）；如果客户端脚本或日志放在源目录里，把名字补进排除
-   - 调度建议 1–2 小时一次或凌晨多次：投递目录为空时任务几秒就结束，多跑没有额外开销
-
-   「多设备入站」模式做的事：
-
-   - **设备**：队列子目录下第一层目录名就是设备名。首次出现会自动登记，但要到「多设备入站」
-     页点 **确认设备** 之后，这台设备写的删除标记才会被执行（否则一律等人确认）
+   - **设备**：队列子目录下第一层目录名就是设备名。首次出现会自动登记，但要到「多设备备份」
+     页点 **允许自动删除云端文件** 之后，这台设备写的删除标记才会被执行（否则一律等人确认）
    - **删除**：客户端的 `.qm-delete` 先落库成账本再执行；只删「索引里有 + 在本任务目录下 +
      本地本轮已不存在」的路径。**一台设备的标记只能删它自己目录下的文件**，跨设备请求需要
-     人工确认。「仅确认本次删除」不会授予设备长期删除权限，只有「确认设备」会授权。
+     人工确认。「仅确认本次删除」不会授予设备长期删除权限，只有「允许自动删除云端文件」会授权。
      拒绝后，原标记清理前不会重复受理该路径。清理完成后，同一路径可再次提交删除。
      本地又出现同名文件时这次删除会被忽略（可能是重新放回的新版本）
    - **失败隔离**：同一个文件连续失败若干轮后暂停重试（默认 3 轮），内容变化或人工放行后
@@ -337,11 +342,11 @@ Linux / macOS / Windows ──SMB 推送──> Armbian:/srv/smb/quantumark-inbo
      （Finder 直接粘贴不是原子写）；上传途中源文件被改写则回滚本轮结果、下一轮重试
    - **无版本历史**：云端同一路径只保留最新一份。要历史请另建该设备的目录归档任务
 
-   > 客户端退出码 0 只表示文件已写进共享队列，**不代表已到 115**。以「多设备入站」页队列
+   > 客户端退出码 0 只表示文件已写进共享队列，**不代表已到 115**。以「多设备备份」页队列
    > 清零和运行记录成功为准。
 
    > 入站队列在「备份任务」列表里是只读的：能看到运行/停止/日志，但「编辑」会跳到
-   > 「多设备入站」页，避免从通用镜像表单改出不合法的组合。删掉所有队列之前不能清除投递目录。
+   > 「多设备备份」页，避免从通用镜像表单改出不合法的组合。删掉所有队列之前不能清除投递目录。
 
 ### 客户端
 
@@ -389,9 +394,7 @@ python3 qm_push.py --src /user/code --dest /mnt/quantumark-inbox/jin-nas \
 在入站页对这台设备点一次 **重置索引**；否则同 rel、同大小同 mtime 的新文件可能被当成
 “已在云端”而跳过上传，本地副本随后被删掉。
 
-「多设备入站」页的队列详情里有 **生成转移脚本**：填入设备名、客户端共享挂载点和多行源目录，
-就会生成上面这种逐源调用的 `sh` 脚本（不用 `set -e`，某一棵失败不挡住后面的树，退出码取
-最大值）。脚本只是网页里的文本，复制到客户端即可；服务端不保存这些源路径，也不生成文件。
+网页「添加设备」下载的独立脚本已经包含推送程序，保留完整目录层级（例如 `D:\Photos` 映射为 `D/Photos`）。以下是手动使用原始客户端的可选方式。
 
 Linux / macOS（需要 Python 3，无第三方依赖）。`--dest` 指向**队列自己的子目录**
 （默认 `/upload/<队列名>`，`docker inspect` 或入站页能看到确切路径）：
@@ -409,8 +412,8 @@ python3 qm_push.py --src /data/photos --dest /mnt/quantumark-inbox/jin-nas --cli
 Windows：
 
 ```powershell
-.\qm_push.ps1 -Source D:\photos -Dest \\armbian\quantumark-inbox -Client mypc
-.\qm_push.ps1 -Source D:\photos -Dest \\armbian\quantumark-inbox -Client mypc -Subdir 2026\photos
+.\qm_push.ps1 -Source D:\photos -Dest \\armbian\quantumark-inbox -Queue jin-nas -Client mypc
+.\qm_push.ps1 -Source D:\photos -Dest \\armbian\quantumark-inbox -Queue jin-nas -Client mypc -Subdir 2026\photos
 ```
 
 清单默认在 `%LOCALAPPDATA%\quantumark-push`；用 SYSTEM 跑计划任务时加
@@ -592,6 +595,8 @@ age -d -i key.txt media-20261125-030000.tar.zst.age | zstd -d | tar -xf - -C /pa
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `QM_DATA_DIR` | `/data` | 数据目录（SQLite、密钥、运行日志） |
+| `QM_INBOUND_DIR` | `/upload` | 初次启动时检测的容器内投递目录，Compose 按实际挂载点传入 |
+| `QM_SMB_SHARE` | 空 | Windows 设备向导的 UNC 共享根提示，禁止包含凭据 |
 | `QM_BIND` | `0.0.0.0:8790` | 网页监听地址 |
 | `QM_ADMIN_PASSWORD` | 空 | 首次启动的管理员密码；留空则打印一次性设置码 |
 | `QM_LOG` | `quantumark=info` | 日志级别（`RUST_LOG` 风格） |
@@ -602,9 +607,9 @@ age -d -i key.txt media-20261125-030000.tar.zst.age | zstd -d | tar -xf - -C /pa
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `QM_HOST_ROOT` | `/` | 宿主机上挂到 `/host`（只读）的路径，决定网页里能选到哪些目录 |
-| `QM_UPLOAD_DIR` | `./data/empty-upload` | 宿主机上的可写投递目录（“上传后删除本地”要用它）；默认**同路径**挂进容器 |
-| `QM_UPLOAD_DIR_MOUNT` | 同 `QM_UPLOAD_DIR` | 容器内挂载点；默认跟随宿主机路径，想沿用旧的 `/upload` 就设成 `/upload` |
-| `QM_RESTORE_DIR` | `./data/restore` | 宿主机上挂到 `/restore`（可写）的路径，灾难恢复的默认落盘目录 |
+| `QM_UPLOAD_DIR` | `./inbox` | 宿主机上的可写投递目录（“上传后删除本地”要用它）；默认**同路径**挂进容器 |
+| `QM_UPLOAD_DIR_MOUNT` | 未指定宿主目录时为 `/upload`，否则同 `QM_UPLOAD_DIR` | 容器内挂载点；默认跟随宿主机路径，想沿用旧的 `/upload` 就设成 `/upload` |
+| `QM_RESTORE_DIR` | `./restore` | 宿主机上挂到 `/restore`（可写）的路径，灾难恢复的默认落盘目录 |
 | `QM_UID` / `QM_GID` | `1000` | 容器用户；`./data` 必须归它所有 |
 | `QM_PORT` / `QM_PUBLISH` | `8790` / `0.0.0.0` | 网页端口与绑定地址 |
 | `QM_IMAGE` | `ghcr.io/foreverjin/quantumark:latest` | 使用的镜像；本地构建时设为 `quantumark:local` |
@@ -692,7 +697,7 @@ arm64 的编译阶段在构建机上交叉完成，但 runtime 阶段安装 `mar
   不列云端目录
 - 回执按「相对路径 + 大小 + mtime」匹配，区分不了同大小同时间的内容替换；外部手工修改云端
   内容不会反映到索引里
-- 多设备入站的任务不做首次认领：队列里的文件是瞬态副本，按大小认领可能把旧版本当成本轮结果
+- 多设备备份的任务不做首次认领：队列里的文件是瞬态副本，按大小认领可能把旧版本当成本轮结果
 
 ## 开发
 
