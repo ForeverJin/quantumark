@@ -28,7 +28,7 @@ const S = {
   jobDraftSecrets: Object.create(null),
   destDraftSecrets: Object.create(null),
   // source: 全局入站源（投递目录 + 默认参数）；form: 新建/编辑备份计划的表单草稿
-  inbound: { items: [], detail: null, focusJob: null, timer: null, source: null, form: null, plan: null },
+  inbound: { items: [], detail: null, focusJob: null, timer: null, source: null, form: null, plan: null, drafts: new Map() },
   restore: createDefaultRestoreState(),
   restoreSecrets: createDefaultRestoreSecrets(),
   restoreTimer: null,
@@ -255,7 +255,7 @@ function clearWorkspaceState() {
   S.ageKey = null;
   S.error = null;
   S.busy = Object.create(null);
-  S.inbound = { items: [], detail: null, focusJob: null, timer: null, source: null, form: null, plan: null };
+  S.inbound = { items: [], detail: null, focusJob: null, timer: null, source: null, form: null, plan: null, drafts: new Map() };
   S.restore = createDefaultRestoreState();
   S.restoreSecrets = createDefaultRestoreSecrets();
   clearJobDraftSecret();
@@ -1452,7 +1452,7 @@ function viewInboundSource() {
     <div class="inline">
       <h2 style="margin:0">接收存储</h2>
       ${ready ? '<span class="badge ok">已就绪</span>' : '<span class="badge bad">请检查挂载和权限</span>'}
-      <span class="mono">${esc(src.path)}</span>
+      ${ready ? '' : `<span class="mono">${esc(src.path)}</span>`}
     </div>
     <details class="ib-settings" ${!ready || S.localPick?.target === 'inbound-source' ? 'open' : ''}>
     <summary>存储与默认参数</summary>
@@ -1518,10 +1518,25 @@ function viewInboundQueueForm() {
     <div class="warnbox">上传成功后自动清理共享中的副本，电脑原文件保留。云端只保留最新版本。</div>
     <div style="margin-top:16px" class="row-actions">
       <button class="primary" data-act="inbound-save-queue" ${!S.dests.length || S.busy.saveInbound ? 'disabled' : ''}>
-        ${S.busy.saveInbound ? '保存中…' : '保存'}</button>
+        ${S.busy.saveInbound ? '保存中…' : !f.id || S.inbound.plan ? '保存并填写设备' : '保存'}</button>
       <button data-act="inbound-cancel-queue" ${S.busy.saveInbound ? 'disabled' : ''}>取消</button>
     </div>
   </div>`;
+}
+
+function defaultInboundJob(dest) {
+  const name = '多设备备份';
+  return {
+    name, enabled: true, destination_id: dest.id, cron: '0 * * * *',
+    remote_dir: dest.root.replace(/\/+$/, '') + '/backup/inbox/' + name,
+  };
+}
+
+function inboundSteps(step) {
+  return `<ol class="ib-steps" aria-label="备份设置进度">
+    ${['备份位置', '设备与目录', '下载与执行'].map((label, i) =>
+      `<li ${step === i ? 'aria-current="step"' : ''}>${step > i ? '✓' : i + 1} ${label}</li>`).join('')}
+  </ol>`;
 }
 
 function viewInbound() {
@@ -1530,21 +1545,38 @@ function viewInbound() {
   const sourcePanel = viewInboundSource();
   const formPanel = viewInboundQueueForm();
   const newBtn = src && S.inbound.source.writable?.exists && S.inbound.source.writable.writable && !S.inbound.form
-    ? `<button class="primary" data-act="inbound-new-queue" ${S.dests.length ? '' : 'disabled title="先配置目的地"'}>新建备份计划</button>`
+    ? `<button class="small" data-act="inbound-new-queue" ${S.dests.length ? '' : 'disabled title="先配置目的地"'}>新建备份计划</button>`
     : '';
   const picker = S.localPick && S.localPick.target === 'inbound-source' ? viewLocalPicker() : '';
 
+  const p = S.inbound.plan;
+  if (formPanel) return (!items.length || p || !S.inbound.form.id ? inboundSteps(0) : '') + formPanel;
+  if (p) {
+    const job = items.find(it => it.job_id === p.jobId);
+    if (job) return inboundSteps(p.result ? 2 : 1) + viewInboundPlan(job);
+  }
   if (!items.length) {
-    return sourcePanel + formPanel + picker + `<div class="panel">
-      <div class="inline" style="justify-content:space-between">
-        <h2 style="margin:0">备份计划</h2>
-        ${newBtn}
-        ${!S.dests.length ? '请先在「目的地」添加 CD2。' : ''}
-      </div>
-      <div class="empty-state">
-        <p class="hint">${src
-          ? '还没有备份计划。多台电脑可以共用一个计划。'
-          : '配置投递目录之后就能新建备份计划。'}</p>
+    const start = inboundSteps(0) + sourcePanel + picker;
+    if (!newBtn) return start;
+    if (!S.dests.length) {
+      if (S.destForm) return start + viewDestForm(true);
+      return start + `<div class="panel"><h2>连接云端存储</h2>
+        <p>先填写 CD2 地址、根路径和凭据。保存后将在这里继续设置备份位置。</p>
+        <button class="primary" data-act="new-dest">配置 CD2 目的地</button></div>`;
+    }
+    const destinations = S.dests.map(d => {
+      const path = esc(defaultInboundJob(d).remote_dir);
+      return S.dests.length === 1 ? path : `<option value="${d.id}" ${S.inbound.firstDest === d.id ? 'selected' : ''}>${esc(d.name)} · ${path}</option>`;
+    }).join('');
+    return start + `<div class="panel">
+      <h2>确认备份位置</h2>
+      <label>云端目录</label>
+      ${S.dests.length === 1 ? `<div class="mono">${destinations}</div>` : `<select id="ib-first-dest" aria-label="选择目的地">${destinations}</select>`}
+      <p>继续将创建「多设备备份」计划，每小时上传一次。其他电脑可以共用这个计划。</p>
+      <p class="hint">请先通过 SMB 共享中转目录。上传后清理共享副本，电脑原文件保留，云端只保留最新版本。</p>
+      <div class="row-actions">
+        <button class="primary" data-act="inbound-save-queue" data-default="1" ${S.busy.saveInbound ? 'disabled' : ''}>创建计划并填写设备</button>
+        <button data-act="inbound-new-queue" ${S.busy.saveInbound ? 'disabled' : ''}>自定义计划</button>
       </div>
     </div>`;
   }
@@ -1565,12 +1597,15 @@ function viewInbound() {
           ${!it.enabled ? '<span class="badge warn">已停用</span>' : ''}
         </div>
         <div class="row-actions">
-          <button class="small primary" data-act="inbound-plan-open" data-id="${it.job_id}">添加设备</button>
+          <button class="small primary" data-act="inbound-plan-open" data-id="${it.job_id}">${S.inbound.drafts.has(it.job_id) ? '继续设置脚本' : '生成备份脚本'}</button>
           <button class="small" data-act="inbound-focus" data-id="${it.job_id}">${focused ? '收起' : '详情'}</button>
           <button class="small" data-act="inbound-edit" data-id="${it.job_id}">编辑</button>
           <button class="small" data-act="inbound-run" data-id="${it.job_id}" ${it.running ? 'disabled' : ''}>运行</button>
         </div>
       </div>
+      <p class="hint">云端目录 · ${esc(it.remote_dir)}　剩余 · ${snapshot ? fmtBytes(it.backlog_bytes) : '待统计'}　隔离 ${it.quarantined} 个　待确认删除 ${it.pending_deletions} 条</p>
+      ${it.pressure ? '<div class="warnbox">中转目录剩余空间不足，请检查磁盘空间。</div>' : ''}
+      <details class="ib-settings"><summary>运行统计与路径</summary>
       <div class="kv">
         <div><span>源目录</span><span class="mono">${esc(it.source)}</span></div>
         <div><span>远端目录</span><span class="mono">${esc(it.remote_dir)}</span></div>
@@ -1583,18 +1618,17 @@ function viewInbound() {
         <div><span>待确认删除</span><span>${it.pending_deletions} 条</span></div>
         <div><span>最近运行</span><span>${it.last_run ? esc(it.last_run.started_at_text || '') + ' · ' + esc(it.last_run.status || '') : '尚未运行'}</span></div>
       </div>
-      ${it.pressure ? '<div class="warnbox">投递目录剩余空间不足，本轮已放宽预算、减小批量，优先排空队列。请尽快清理或扩容共享。</div>' : ''}
       <p class="hint">剩余量按本轮扫描的待处理文件扣除已上传文件估算，含暂缓和隔离项。扫描后的新投递将在下轮统计。</p>
-      ${viewInboundPlan(it.job_id)}
-      ${focused ? viewInboundDetail() : ''}
+      </details>
+      ${focused ? `<div id="ib-detail">${viewInboundDetail()}</div>` : ''}
     </div>`;
   }).join('');
-  return sourcePanel + formPanel + picker + `<div class="panel">
+  return sourcePanel + picker + `<div class="panel">
     <div class="inline" style="justify-content:space-between;margin-bottom:12px">
       <h2 style="margin:0">备份计划</h2>
       ${newBtn}
     </div>
-    <p class="hint">点击「添加设备」下载推送脚本。首次投递后，设备会自动出现在计划详情里。</p>
+    <p class="hint">每台电脑使用一个独立脚本，可手动运行或注册系统定时任务。首次投递后，设备会自动出现在计划详情里。</p>
   </div>` + cards;
 }
 
@@ -1656,7 +1690,7 @@ function viewInboundDetail() {
       <thead><tr><th>文件</th><th>设备</th><th>失败轮数</th><th>状态</th><th>最后错误</th><th></th></tr></thead>
       <tbody>${failures}</tbody></table></div>` : '<p class="hint">没有失败记录。</p>'}
     <h3 style="margin:16px 0 8px">删除请求</h3>
-    <p class="hint">客户端写的删除标记先落库、再执行；本地仍有同名文件的请求会被忽略（可能是新版本）。跨设备的请求必须人工确认。</p>
+    <p class="hint">脚本写的删除标记先落库、再执行；本地仍有同名文件的请求会被忽略（可能是新版本）。跨设备的请求必须人工确认。</p>
     ${dels ? `<div class="table-wrap"><table>
       <thead><tr><th>路径</th><th>设备</th><th>状态</th><th>原因</th><th></th></tr></thead>
       <tbody>${dels}</tbody></table></div>` : '<p class="hint">没有待处理的删除请求。</p>'}
@@ -1677,14 +1711,14 @@ function clientFile(p) {
   return `quantumark-${p.jobId}-${p.result.device}.${p.platform === 'windows' ? 'ps1' : 'py'}`;
 }
 
-function viewInboundPlan(jobId) {
+function viewInboundPlan(job) {
   const p = S.inbound.plan;
-  if (!p || p.jobId !== jobId) return '';
+  const jobId = job.job_id;
   const win = p.platform === 'windows';
   const r = p.result;
   const commands = r && r.commands && r.commands.length
     ? `<div class="table-wrap" style="margin-top:10px"><table>
-        <thead><tr><th>源目录</th><th>共享内子目录</th><th>客户端目标</th><th>云端路径</th></tr></thead>
+        <thead><tr><th>源目录</th><th>共享内子目录</th><th>共享目标路径</th><th>云端路径</th></tr></thead>
         <tbody>${r.commands.map((c) => `<tr>
           <td class="mono">${esc(c.src)}</td>
           <td class="mono">${esc(c.subdir)}</td>
@@ -1700,10 +1734,13 @@ function viewInboundPlan(jobId) {
   const remove = win ? ' -Uninstall' : ' --uninstall';
   return `<div class="panel ib-device" id="ip-panel">
     <div class="inline" style="justify-content:space-between">
-      <h3 style="margin:0">添加设备</h3>
-      <button class="small" data-act="inbound-plan-close">关闭</button>
+      <h2 style="margin:0">${r ? '核对路径并下载脚本' : '填写设备与备份目录'}</h2>
+      <button class="small" data-act="inbound-plan-pause" ${p.busy ? 'disabled' : ''}>暂存并返回计划</button>
     </div>
-    <p class="hint">每台电脑使用不同的设备名。源目录只用于本次生成，首次投递后自动登记设备。</p>
+    <p class="mono">${esc(job.name)} · ${esc(job.remote_dir)}</p>
+    ${!job.enabled || !job.cron ? '<p class="warnbox">计划未启用定时上传，请修改计划或手动运行。</p>' : ''}
+    ${!r ? `<p>请将 NAS 上的中转目录通过 SMB 共享给这台电脑。默认目录是部署目录下的 inbox，${win ? '填写共享根路径' : '先挂载共享，再填写挂载点'}，无需拼接计划名和设备名。</p>
+    <p class="hint">每台电脑使用不同的设备名。脚本执行完即退出，首次推送后自动登记设备。</p>
     <fieldset ${p.busy ? 'disabled' : ''}>
     <div class="grid2">
       <div><label for="ip-os">操作系统</label><select id="ip-os">
@@ -1714,26 +1751,39 @@ function viewInboundPlan(jobId) {
         <input id="ip-device" value="${esc(p.device)}" placeholder="office-pc"></div>
       <div><label for="ip-mount">${win ? 'SMB 共享根路径' : '电脑上的 SMB 挂载点'}</label>
         <input id="ip-mount" class="mono" value="${esc(p.mount)}" placeholder="${win ? '\\\\nas\\inbox' : clientMount(p.platform)}"></div>
-      <div><label for="ip-minutes">安装定时任务后的推送频率</label><select id="ip-minutes">
+      <div><label for="ip-minutes">执行方式</label><select id="ip-minutes">
+        <option value="0" ${!p.minutes ? 'selected' : ''}>手动执行</option>
         ${[15,30,60,120].map(n => `<option value="${n}" ${n === p.minutes ? 'selected' : ''}>每 ${n} 分钟</option>`).join('')}
       </select></div>
     </div>
     <label for="ip-sources">电脑上的备份目录（每行一个，保留完整层级）</label>
     <textarea id="ip-sources" rows="3" class="mono" placeholder="${win ? 'D:\\Photos&#10;E:\\Documents' : '/home/user/photos'}">${esc(p.sources)}</textarea>
-    <button class="primary" data-act="inbound-plan-generate" data-id="${jobId}">${p.busy ? '生成中…' : '预览并生成客户端'}</button>
+    <p class="hint">草稿只在当前网页中保留，刷新或关闭后需要重填。</p>
+    <div class="row-actions">
+      <button data-act="inbound-edit" data-id="${jobId}">上一步 · 修改计划</button>
+      <button class="primary" data-act="inbound-plan-generate" data-id="${jobId}">${p.busy ? '生成中…' : '下一步 · 核对路径'}</button>
+    </div>
     </fieldset>
-    ${p.error ? `<div class="errbox">${esc(p.error)}</div>` : ''}
-    ${r ? `<div id="ip-output">
+    ${p.error ? `<div class="errbox">${esc(p.error)}</div>` : ''}` : `<div id="ip-output">
+      <p>${esc(p.device)} · ${esc(p.mount)}</p>
       ${commands}${warnings}
       <p class="hint">先${win ? '确认当前用户能访问共享' : '挂载共享并确认已安装 Python 3'}。下载到备份目录以外，在文件所在目录打开${win ? ' PowerShell' : '终端'}。</p>
-      <button class="primary" data-act="inbound-download">下载 ${esc(clientFile(p))}</button>
-      <div class="kv">
-        <div><span>推送一次</span><code>${esc(run)}</code></div>
-        <div><span>安装定时任务</span><code>${esc(run + install)}</code></div>
-        <div><span>取消定时任务</span><code>${esc(run + remove)}</code></div>
+      <button class="primary" data-act="inbound-download">下载脚本 · ${esc(clientFile(p))}</button>
+      <p>${p.minutes ? `注册系统定时任务，每 ${p.minutes} 分钟推送一次` : '手动推送一次'}</p>
+      <div class="inline">
+        <input id="ip-command" class="mono" aria-label="执行命令" readonly value="${esc(p.minutes ? run + install : run)}">
+        <button data-act="copy" data-target="ip-command">复制命令</button>
       </div>
-      <p class="hint">脚本已包含推送程序。切换目录布局可能触发全量重发。投递成功后，请在计划详情核对云端上传结果。</p>
-    </div>` : ''}
+      ${p.minutes ? `<details class="ib-settings"><summary>手动推送和取消定时</summary>
+        <p>推送一次　<code>${esc(run)}</code></p>
+        <p>取消定时任务　<code>${esc(run + remove)}</code></p>
+      </details>` : ''}
+      <p class="hint">首次推送后设备会自动登记。推送成功只表示文件进入了共享目录，完成设置后可在计划详情核对上传结果。</p>
+      <div class="row-actions">
+        <button data-act="inbound-plan-back">上一步 · 修改设备</button>
+        <button data-act="inbound-plan-close">完成并查看计划详情</button>
+      </div>
+    </div>`}
   </div>`;
 }
 
@@ -1768,7 +1818,7 @@ function viewDests() {
     ${S.createdToken ? viewCreatedToken() : ''}`;
 }
 
-function viewDestForm() {
+function viewDestForm(inbound = false) {
   const f = S.destForm;
   return `<div class="panel">
     <h2>${f.id ? '编辑目的地' : '新增目的地'}</h2>
@@ -1788,12 +1838,12 @@ function viewDestForm() {
       ${field('CD2 账号', 'd-user', f.user, '登录 CD2 网页的账号')}
       <div><label for="d-pass">CD2 密码</label><input id="d-pass" type="password" value="${esc(S.destDraftSecrets.password || '')}" autocomplete="new-password" placeholder="仅在没填 Token 时使用"></div>
     </div>
-    <div class="row-actions" style="margin-top:10px">
+    ${inbound ? '' : `<div class="row-actions" style="margin-top:10px">
       <button class="small" data-act="make-token" ${S.busy.makeToken ? 'disabled' : ''}>${S.busy.makeToken ? '生成中…' : '用账号密码生成最小权限 Token'}</button>
-    </div>
+    </div>`}
     <div style="margin-top:16px" class="row-actions">
-      <button class="primary" data-act="save-dest" ${S.busy.saveDest ? 'disabled' : ''}>${S.busy.saveDest ? '保存中…' : '保存'}</button>
-      <button data-act="probe-form" ${S.busy.probeForm ? 'disabled' : ''}>${S.busy.probeForm ? '测试中…' : '测试连接'}</button>
+      <button class="primary" data-act="save-dest" ${S.busy.saveDest ? 'disabled' : ''}>${S.busy.saveDest ? '保存中…' : inbound ? '保存并继续' : '保存'}</button>
+      ${inbound ? '' : `<button data-act="probe-form" ${S.busy.probeForm ? 'disabled' : ''}>${S.busy.probeForm ? '测试中…' : '测试连接'}</button>`}
       <button data-act="cancel-dest" ${S.busy.saveDest ? 'disabled' : ''}>取消</button>
     </div>
   </div>`;
@@ -2683,7 +2733,7 @@ const actions = {
     const input = document.getElementById('f-source');
     if (input) input.value = '/upload';
     render();
-    toast('已填入 /upload。多设备投递请用「多设备备份 → 新建备份计划」，那边会自动处理删本地');
+    toast('已填入 /upload。多设备投递请用「多设备备份 → 生成备份脚本」，那边会自动处理删本地');
   },
 
   async 'new-dest'() {
@@ -3221,7 +3271,6 @@ const actions = {
   },
   'inbound-focus'(elm) {
     const id = Number(elm.dataset.id);
-    S.inbound.plan = null;
     S.inbound.focusJob = S.inbound.focusJob === id ? null : id;
     S.inbound.detail = null;
     loadInbound().then(() => render());
@@ -3278,8 +3327,7 @@ const actions = {
 
   'inbound-new-queue'() {
     snapshotForms();
-    const d = S.dests[0];
-    S.inbound.plan = null;
+    const d = S.dests.find(d => d.id === S.inbound.firstDest) || S.dests[0];
     S.inbound.form = {
       id: null, name: '', enabled: true,
       destination_id: d ? d.id : 0,
@@ -3324,28 +3372,30 @@ const actions = {
     render();
   },
 
-  async 'inbound-save-queue'() {
+  async 'inbound-save-queue'(elm) {
     if (S.busy.saveInbound) return;
     if (!S.dests.length) { toast('请先配置目的地', true); return; }
-    const body = readInboundQueueForm();
+    const first = elm.dataset.default;
+    const select = document.getElementById('ib-first-dest');
+    const dest = select ? S.dests.find(d => d.id === Number(select.value)) : S.dests[0];
+    if (first && !dest) { toast('请选择目的地', true); return; }
+    const body = first ? defaultInboundJob(dest) : readInboundQueueForm();
     if (!body.name) { S.error = '计划名称不能为空'; render(); return; }
     if (!body.destination_id) { S.error = '请选择目的地'; render(); return; }
     S.busy.saveInbound = true;
     S.error = null;
     render();
     try {
-      const payload = {
-        name: body.name,
-        enabled: body.enabled,
-        destination_id: body.destination_id,
-        remote_dir: body.remote_dir,
-        cron: body.cron,
-        subdir: body.subdir,
-        exclude: body.exclude,
-        inbound: body.inbound,
-      };
-      if (body.id) await api('/inbound/' + body.id, 'PUT', payload);
-      else {
+      const { id, ...payload } = body;
+      if (id) {
+        await api('/inbound/' + id, 'PUT', payload);
+        // 修改计划后重新核对路径，避免下载仍指向旧目录的脚本。
+        const draft = S.inbound.drafts.get(id);
+        if (draft) {
+          draft.result = null;
+          draft.downloaded = false;
+        }
+      } else {
         const created = await api('/inbound', 'POST', payload);
         S.inbound.plan = newDevicePlan(created.id);
       }
@@ -3355,9 +3405,11 @@ const actions = {
       toast('已保存');
     } catch (e) {
       S.error = e.message;
+      if (first) toast(e.message, true);
     } finally {
       S.busy.saveInbound = false;
       render();
+      document.querySelector('.ib-steps')?.scrollIntoView({ block: 'start' });
     }
   },
   async 'inbound-run'(elm) {
@@ -3371,7 +3423,7 @@ const actions = {
   },
   async 'receipt-key'(elm) {
     const id = Number(elm.dataset.id);
-    const device = elm.dataset.name || (prompt('输入设备名，与客户端的 --client 参数一致') || '').trim();
+    const device = elm.dataset.name || (prompt('输入设备名，与推送脚本中的设备名一致') || '').trim();
     if (!device) return;
     const existing = S.inbound.detail.devices.find(x => x.name.toLowerCase() === device.toLowerCase());
     if (existing && existing.name !== device) return toast('请使用已登记设备的大小写');
@@ -3445,9 +3497,11 @@ const actions = {
 
   'inbound-plan-open'(elm) {
     snapshotForms();
-    S.inbound.plan = newDevicePlan(Number(elm.dataset.id));
+    const id = Number(elm.dataset.id);
+    S.inbound.plan = S.inbound.drafts.get(id) || newDevicePlan(id);
+    S.inbound.drafts.delete(id);
     render();
-    document.getElementById('ip-panel')?.scrollIntoView({ block: 'nearest' });
+    document.querySelector('.ib-steps')?.scrollIntoView({ block: 'start' });
   },
   'inbound-download'() {
     const p = S.inbound.plan;
@@ -3457,12 +3511,31 @@ const actions = {
     link.href = URL.createObjectURL(new Blob([script], { type: 'application/octet-stream' }));
     link.download = clientFile(p);
     link.click();
+    p.downloaded = true;
     setTimeout(() => URL.revokeObjectURL(link.href), 10000);
   },
-  'inbound-plan-close'() {
-    snapshotForms();
+  'inbound-plan-back'() {
+    const p = S.inbound.plan;
+    p.result = null;
+    p.downloaded = false;
+    render();
+  },
+  'inbound-plan-pause'() {
+    snapshotInboundPlanForm();
+    const p = S.inbound.plan;
+    S.inbound.drafts.set(p.jobId, p);
     S.inbound.plan = null;
     render();
+  },
+  async 'inbound-plan-close'() {
+    const p = S.inbound.plan;
+    if (!p.downloaded && !confirm('还没有下载脚本。完成后会清除本次填写的设备和目录，确定继续？')) return;
+    S.inbound.plan = null;
+    S.inbound.focusJob = p.jobId;
+    S.inbound.detail = null;
+    await loadInbound();
+    render();
+    document.getElementById('ib-detail')?.scrollIntoView({ block: 'start' });
   },
   async 'inbound-plan-generate'(elm) {
     if (!S.inbound.plan || S.inbound.plan.busy) return;
@@ -3479,7 +3552,7 @@ const actions = {
         .map((x) => x.trim())
         .filter(Boolean);
       const res = await api('/inbound/' + id + '/plan', 'POST', {
-        platform: p.platform, minutes: p.minutes,
+        platform: p.platform, minutes: p.minutes || 30,
         device: String(p.device || '').trim(),
         mount: String(p.mount || '').trim(),
         sources,
@@ -3491,6 +3564,7 @@ const actions = {
     } finally {
       p.busy = false;
       render();
+      document.querySelector('.ib-steps')?.scrollIntoView({ block: 'start' });
     }
   },
   async 'reload-runs'() {
@@ -3704,13 +3778,16 @@ document.addEventListener('click', async (ev) => {
 });
 
 document.addEventListener('change', async (ev) => {
+  if (ev.target.id === 'ib-first-dest') S.inbound.firstDest = Number(ev.target.value);
   if (ev.target.id === 'iq-dest') suggestRemote();
   const plan = S.inbound.plan;
   if (plan && ['ip-os', 'ip-minutes'].includes(ev.target.id)) {
     snapshotForms();
     if (ev.target.id === 'ip-os') {
+      plan.mounts ??= {};
+      plan.mounts[plan.platform] = plan.mount;
       plan.platform = ev.target.value;
-      plan.mount = clientMount(plan.platform);
+      plan.mount = plan.mounts[plan.platform] ?? clientMount(plan.platform);
     } else plan.minutes = Number(ev.target.value);
     plan.error = plan.result = null;
     render();
@@ -3829,13 +3906,20 @@ window.addEventListener('hashchange', async () => {
   render();
 });
 
+window.addEventListener('beforeunload', (ev) => {
+  const pending = p => p && !p.downloaded && (p.device || p.sources);
+  if (pending(S.inbound.plan) || [...S.inbound.drafts.values()].some(pending)) {
+    ev.preventDefault();
+    ev.returnValue = true;
+  }
+});
+
 document.addEventListener('input', (ev) => {
   if (ev.target.id === 'iq-name') suggestRemote();
   if (ev.target.id === 'iq-remote' && S.inbound.form) S.inbound.form.autoRemote = !ev.target.value;
   if (ev.target && ['ip-device', 'ip-mount', 'ip-sources'].includes(ev.target.id) && S.inbound.plan) {
     snapshotInboundPlanForm();
-    S.inbound.plan.result = null;
-    document.getElementById('ip-output')?.remove();
+    S.inbound.plan.error = null;
     return;
   }
   if (ev.target && ['s-time', 's-min', 's-dom', 's-cron'].includes(ev.target.id)) {
