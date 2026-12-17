@@ -113,6 +113,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/restore/runs/{id}", get(api::get_restore))
         .route("/api/restore/runs/{id}/log", get(api::restore_log))
         .route("/api/restore/runs/{id}/stop", post(api::stop_restore))
+        .route(
+            "/api/restore/runs/{id}/enable-candidates",
+            get(api::restore_enable_candidates),
+        )
+        .route(
+            "/api/restore/runs/{id}/enable",
+            post(api::enable_restored_jobs),
+        )
         // 任务
         .route("/api/jobs", get(api::list_jobs).post(api::create_job))
         .route(

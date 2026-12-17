@@ -9,14 +9,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::destination::{DestError, Destination, UploadRequest, join_path};
+use crate::destination::{DestError, Destination, UploadRequest, join_path, path_within_root};
 use crate::model::{DestConfig, DestSecret, JobKind, JobSecret, Policy};
 use crate::secrets::Sealer;
 use crate::store::{Store, now};
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
-pub const MANIFEST_DIR_NAME: &str = "_quantumark";
-pub const MANIFEST_FILE_NAME: &str = "manifest.json";
+/// 清单位于 `<目的地根路径>/quantumark/config/quantumark-manifest.json`。
+/// `<根路径>/quantumark/` 是 QuantumArk 保留目录：config/ 放配置，后续其它程序数据也可放其下。
+pub const MANIFEST_REL_DIR: &str = "quantumark/config";
+pub const MANIFEST_FILE_NAME: &str = "quantumark-manifest.json";
+/// 保留目录的首段名（仅根路径直属的这一层）。
+pub const RESERVED_DIR_NAME: &str = "quantumark";
+/// 旧版本清单位置 `<根路径>/_quantumark/manifest.json`：只读回退与清理，不再写入。
+pub const LEGACY_MANIFEST_DIR_NAME: &str = "_quantumark";
+pub const LEGACY_MANIFEST_FILE_NAME: &str = "manifest.json";
 /// 读清单时的上限（正常清单几 KiB，上限 4 MiB 防止误读大文件）。
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
@@ -58,6 +65,12 @@ pub struct SyncRecord {
     pub fingerprint: String,
     pub synced_at: i64,
     pub remote_path: String,
+    /// 旧清单文件还没清理掉时记录（精确路径），下次手动同步再试
+    #[serde(default)]
+    pub pending_cleanup: Vec<String>,
+    /// 需要用户手工处理时的说明（含完整路径与错误）
+    #[serde(default)]
+    pub cleanup_hint: Option<String>,
 }
 
 /// 换机迁移时对清单任务的改写。只作用于本次新导入的任务，不碰本地已有的同名任务。
@@ -136,24 +149,60 @@ pub struct ImportSummary {
     pub mysql_password_saved: bool,
     /// 导入的任务里，启用前需要用户确认的地方
     pub attention: Vec<ImportAttention>,
+    /// 本次导入实际创建的任务 ID（供恢复完成后「核对后一键启用」使用，不含本地已有同名任务）
+    pub job_ids: Vec<i64>,
 }
 
 /// 导入的任务在启用前需要确认的地方（数据恢复完成后才检查，避免误报）。
 #[derive(Clone, Debug, Serialize)]
 pub struct ImportAttention {
+    pub job_id: i64,
     pub job_name: String,
     /// 文件类任务的源目录（启用时必须在本机存在）
     pub source: Option<String>,
     /// 连库导出任务没有可用的数据库密码
     pub missing_mysql_password: bool,
+    /// 远端目录不在目的地根路径下（换机后 root 变深时可能出现）
+    pub remote_dir_outside_root: bool,
+    pub remote_dir: String,
+    /// 连库导出任务的连接信息（补填密码时核对用；不含密码）
+    pub mysql_host: Option<String>,
+    pub mysql_port: Option<u16>,
+    pub mysql_user: Option<String>,
+    /// 禁用项的中文原因（供界面直接展示）
+    pub reasons: Vec<String>,
 }
 
 pub fn manifest_dir(root: &str) -> String {
-    join_path(root, MANIFEST_DIR_NAME)
+    join_path(root, MANIFEST_REL_DIR)
 }
 
 pub fn manifest_path(root: &str) -> String {
     join_path(&manifest_dir(root), MANIFEST_FILE_NAME)
+}
+
+pub fn legacy_manifest_path(root: &str) -> String {
+    join_path(
+        &join_path(root, LEGACY_MANIFEST_DIR_NAME),
+        LEGACY_MANIFEST_FILE_NAME,
+    )
+}
+
+/// `<根路径>/quantumark`：QuantumArk 保留子树（仅根路径直属的这一层）。
+pub fn reserved_subtree(root: &str) -> String {
+    join_path(root, RESERVED_DIR_NAME)
+}
+
+/// `path` 是否落在 `<root>/quantumark/` 保留子树内（等于保留目录本身也算）。
+pub fn is_reserved_path(root: &str, path: &str) -> bool {
+    path_within_root(path, &reserved_subtree(root))
+}
+
+/// 扫描 `remote_dir` 时是否需要跳过顶层的 `quantumark` 保留目录：
+/// 仅当 `remote_dir` 等于根路径（或为根路径的祖先，即覆盖保留路径）时成立。
+/// 用户目录更深层的同名子目录（如 `<root>/media/quantumark`）不受影响。
+pub fn covers_reserved_subtree(root: &str, remote_dir: &str) -> bool {
+    path_within_root(root, remote_dir)
 }
 
 fn sync_setting_key(dest_id: i64) -> String {
@@ -235,71 +284,51 @@ pub fn fingerprint(m: &Manifest) -> String {
     format!("{hash:016x}")
 }
 
-/// 将指定目的地的配置清单同步到云端 `<root>/_quantumark/manifest.json`。
-///
-/// `force = false` 时仅在配置指纹变化或从未同步过才上传；返回是否实际执行了上传。
-pub async fn sync_to_destination(
-    store: &Store,
-    dest: &dyn Destination,
-    dest_id: i64,
-    force: bool,
-) -> Result<(bool, SyncRecord), DestError> {
-    let manifest = build_manifest(store, dest_id).map_err(DestError::Other)?;
-    let fp = fingerprint(&manifest);
-    if !force {
-        if let Some(prev) = get_sync_record(store, dest_id) {
-            if prev.fingerprint == fp {
-                return Ok((false, prev));
-            }
-        }
-    }
-
-    let dir = manifest_dir(&manifest.destination.root);
-    let path = manifest_path(&manifest.destination.root);
-    dest.ensure_dir(&dir).await?;
-
-    let payload = serde_json::to_vec_pretty(&manifest)
-        .map_err(|e| DestError::Other(format!("清单序列化失败: {e}")))?;
-    let len = payload.len() as u64;
-    // 云端有没有旧清单要看云端，不能只看本地有没有同步记录：灾后恢复出来的新实例没有记录，
-    // 但云端留着旧机器写的清单。不先删掉它，临时文件往正式名改名会被同名文件挡住。
-    let expect_existing = dest.stat(&path).await?.is_some();
-
-    dest.upload(UploadRequest {
-        dst_path: &path,
-        reader: Box::new(std::io::Cursor::new(payload)),
-        expected_len: Some(len),
-        expect_existing,
-        progress: Arc::new(AtomicU64::new(0)),
-        cancel: Arc::new(AtomicBool::new(false)),
-        immediate: true,
-    })
-    .await?;
-
-    let rec = SyncRecord {
-        fingerprint: fp,
-        synced_at: manifest.updated_at,
-        remote_path: path,
-    };
-    save_sync_record(store, dest_id, &rec).map_err(DestError::Other)?;
-    Ok((true, rec))
+/// 同步结果：是否实际上传、记录与告警信息。
+#[derive(Clone, Debug)]
+pub struct SyncOutcome {
+    pub uploaded: bool,
+    pub record: SyncRecord,
+    pub warning: Option<String>,
 }
 
-/// 从云端读取配置清单；文件不存在时返回 Ok(None)。
-pub async fn fetch_manifest(
+/// 清单发现结果（始终不致命；RiskControl/Permission 由调用方以 Err 上报）。
+#[derive(Clone, Debug)]
+pub struct ManifestLookup {
+    pub manifest: Option<Manifest>,
+    /// 实际命中路径；未命中时为预期默认路径
+    pub path: String,
+    /// "default" | "legacy" | "none"
+    pub source: &'static str,
+    /// 已检查的候选路径（含因已命中而跳过的说明由调用方展示）
+    pub checked: Vec<String>,
+    pub error: Option<String>,
+    /// 是否发现旧位置清单（命中 legacy）
+    pub legacy_hit: bool,
+}
+
+async fn stat_with_retry(
     dest: &dyn Destination,
-    root: &str,
-) -> Result<Option<Manifest>, DestError> {
-    let path = manifest_path(root);
-    let exists = dest.stat(&path).await?;
-    let Some(entry) = exists else {
-        return Ok(None);
-    };
-    if entry.is_dir {
-        return Ok(None);
+    path: &str,
+) -> Result<Option<crate::destination::RemoteEntry>, DestError> {
+    match dest.stat(path).await {
+        Err(DestError::Transient(_)) => dest.stat(path).await,
+        other => other,
     }
-    let bytes = dest.read_small(&path, MAX_MANIFEST_BYTES).await?;
-    let manifest: Manifest = serde_json::from_slice(&bytes)
+}
+
+async fn read_with_retry(
+    dest: &dyn Destination,
+    path: &str,
+) -> Result<Vec<u8>, DestError> {
+    match dest.read_small(path, MAX_MANIFEST_BYTES).await {
+        Err(DestError::Transient(_)) => dest.read_small(path, MAX_MANIFEST_BYTES).await,
+        other => other,
+    }
+}
+
+fn parse_manifest_bytes(path: &str, bytes: &[u8]) -> Result<Manifest, DestError> {
+    let manifest: Manifest = serde_json::from_slice(bytes)
         .map_err(|e| DestError::Other(format!("云端清单解析失败（{path}）: {e}")))?;
     if manifest.schema_version == 0 || manifest.schema_version > MANIFEST_SCHEMA_VERSION {
         return Err(DestError::Other(format!(
@@ -307,7 +336,474 @@ pub async fn fetch_manifest(
             manifest.schema_version, MANIFEST_SCHEMA_VERSION
         )));
     }
-    Ok(Some(manifest))
+    Ok(manifest)
+}
+
+/// 从云端读取配置清单（结构化结果）：
+/// 1. `stat` 新路径 `<root>/quantumark/config/quantumark-manifest.json`，为文件则读；解析失败/版本
+///    不支持/路径被目录占用直接报错，不回退旧路径；
+/// 2. 未命中时 `stat` 旧路径 `<root>/_quantumark/manifest.json`，命中则读并标 legacy；
+/// 3. 都不存在 → 未找到，列出已检查路径。
+///
+/// 全程不 `list_dir`。`RiskControl`/`Permission` 立即返回 Err；`Transient` 重试一次后降级为
+/// “未找到 + 非空 error”（不阻断手动浏览）。不追认未发布的 `<root>/quantumark-manifest.json`。
+pub async fn discover_manifest(
+    dest: &dyn Destination,
+    root: &str,
+) -> Result<ManifestLookup, DestError> {
+    let default_path = manifest_path(root);
+    let legacy_path = legacy_manifest_path(root);
+    let mut checked = Vec::new();
+
+    checked.push(default_path.clone());
+    match stat_with_retry(dest, &default_path).await {
+        Ok(Some(entry)) if entry.is_dir => {
+            return Ok(ManifestLookup {
+                error: Some(format!(
+                    "云端清单路径 {default_path} 被同名目录占用，无法读取清单"
+                )),
+                manifest: None,
+                path: default_path,
+                source: "none",
+                checked,
+                legacy_hit: false,
+            });
+        }
+        Ok(Some(_)) => {
+            return match read_with_retry(dest, &default_path).await {
+                Ok(bytes) => match parse_manifest_bytes(&default_path, &bytes) {
+                    Ok(m) => Ok(ManifestLookup {
+                        manifest: Some(m),
+                        path: default_path,
+                        source: "default",
+                        checked,
+                        error: None,
+                        legacy_hit: false,
+                    }),
+                    Err(e) => Ok(ManifestLookup {
+                        manifest: None,
+                        path: default_path,
+                        source: "none",
+                        checked,
+                        error: Some(e.message().to_string()),
+                        legacy_hit: false,
+                    }),
+                },
+                Err(e @ (DestError::RiskControl(_) | DestError::Permission(_))) => Err(e),
+                Err(e) => Ok(ManifestLookup {
+                    error: Some(format!(
+                        "读取云端清单 {default_path} 失败（已重试一次）: {e}"
+                    )),
+                    manifest: None,
+                    path: default_path,
+                    source: "none",
+                    checked,
+                    legacy_hit: false,
+                }),
+            };
+        }
+        Ok(None) => {}
+        Err(e @ (DestError::RiskControl(_) | DestError::Permission(_))) => return Err(e),
+        Err(e) => {
+            return Ok(ManifestLookup {
+                error: Some(format!(
+                    "查询云端清单路径 {default_path} 失败（已重试一次）: {e}"
+                )),
+                manifest: None,
+                path: default_path,
+                source: "none",
+                checked,
+                legacy_hit: false,
+            });
+        }
+    }
+
+    // 新路径未命中，回退旧路径
+    checked.push(legacy_path.clone());
+    match stat_with_retry(dest, &legacy_path).await {
+        Ok(Some(entry)) if entry.is_dir => {}
+        Ok(Some(_)) => match read_with_retry(dest, &legacy_path).await {
+            Ok(bytes) => match parse_manifest_bytes(&legacy_path, &bytes) {
+                Ok(m) => {
+                    return Ok(ManifestLookup {
+                        manifest: Some(m),
+                        path: legacy_path,
+                        source: "legacy",
+                        checked,
+                        error: None,
+                        legacy_hit: true,
+                    });
+                }
+                Err(e) => {
+                    return Ok(ManifestLookup {
+                        manifest: None,
+                        path: default_path,
+                        source: "none",
+                        checked,
+                        error: Some(e.message().to_string()),
+                        legacy_hit: false,
+                    });
+                }
+            },
+            Err(e @ (DestError::RiskControl(_) | DestError::Permission(_))) => return Err(e),
+            Err(e) => {
+                return Ok(ManifestLookup {
+                    manifest: None,
+                    path: default_path,
+                    source: "none",
+                    checked,
+                    error: Some(format!(
+                        "读取旧位置云端清单 {legacy_path} 失败（已重试一次）: {e}"
+                    )),
+                    legacy_hit: false,
+                });
+            }
+        },
+        Ok(None) => {}
+        Err(e @ (DestError::RiskControl(_) | DestError::Permission(_))) => return Err(e),
+        Err(e) => {
+            return Ok(ManifestLookup {
+                manifest: None,
+                path: default_path,
+                source: "none",
+                checked,
+                error: Some(format!(
+                    "查询旧位置云端清单 {legacy_path} 失败（已重试一次）: {e}"
+                )),
+                legacy_hit: false,
+            });
+        }
+    }
+
+    Ok(ManifestLookup {
+        manifest: None,
+        path: default_path,
+        source: "none",
+        checked,
+        error: None,
+        legacy_hit: false,
+    })
+}
+
+/// 读回云端清单（新路径优先，回退旧路径）；不存在时返回 Ok(None)，解析/读取失败返回 Err。
+#[cfg(test)]
+pub async fn fetch_manifest(
+    dest: &dyn Destination,
+    root: &str,
+) -> Result<Option<Manifest>, DestError> {
+    let lookup = discover_manifest(dest, root).await?;
+    match (lookup.manifest, lookup.error) {
+        (Some(m), _) => Ok(Some(m)),
+        (None, Some(e)) => Err(DestError::Other(e)),
+        (None, None) => Ok(None),
+    }
+}
+
+async fn upload_manifest(
+    dest: &dyn Destination,
+    dir: &str,
+    path: &str,
+    payload: Vec<u8>,
+    expect_existing: bool,
+) -> Result<(), DestError> {
+    let len = payload.len() as u64;
+    let make_req = |payload: Vec<u8>| UploadRequest {
+        dst_path: path,
+        reader: Box::new(std::io::Cursor::new(payload)),
+        expected_len: Some(len),
+        expect_existing,
+        progress: Arc::new(AtomicU64::new(0)),
+        cancel: Arc::new(AtomicBool::new(false)),
+        immediate: true,
+    };
+    // 正常路径：stage_upload 在父目录缺失时会自动 ensure_dir 并重试；
+    // 若回退后仍失败（或错误不是 NotFound 没触发回退），显式建目录后重试上传一次。
+    match dest.upload(make_req(payload.clone())).await {
+        Ok(_) => Ok(()),
+        Err(e @ DestError::RiskControl(_)) => Err(e),
+        Err(first) => {
+            match dest.ensure_dir(dir).await {
+                Ok(()) => {}
+                Err(e @ DestError::RiskControl(_)) => return Err(e),
+                Err(_) => {}
+            }
+            dest.upload(make_req(payload)).await.map(|_| ()).map_err(|e| {
+                let _ = &first;
+                e
+            })
+        }
+    }
+}
+
+/// 删除一个精确的旧清单文件（best-effort）：必须是文件且能解析为合法清单才删；
+/// 返回 None 表示已处理（删掉或不存在），Some(告警) 表示保留并需手工处理。
+async fn remove_old_manifest_file(dest: &dyn Destination, path: &str) -> Option<String> {
+    let entry = match dest.stat(path).await {
+        Ok(Some(e)) => e,
+        Ok(None) => return None,
+        Err(DestError::NotFound(_)) => return None,
+        Err(e) => return Some(format!("检查旧清单 {path} 失败: {e}（保留，请手工删除）")),
+    };
+    if entry.is_dir {
+        return None;
+    }
+    match dest.read_small(path, MAX_MANIFEST_BYTES).await {
+        Ok(bytes) => {
+            if parse_manifest_bytes(path, &bytes).is_err() {
+                return Some(format!(
+                    "旧清单 {path} 无法解析为合法配置清单，未自动删除，请手工确认后删除"
+                ));
+            }
+        }
+        Err(DestError::NotFound(_)) => return None,
+        Err(e) => {
+            return Some(format!("读取旧清单 {path} 校验失败: {e}（保留，请手工删除）"));
+        }
+    }
+    match dest.delete(path).await {
+        Ok(()) | Err(DestError::NotFound(_)) => None,
+        Err(DestError::RiskControl(m)) => Some(format!("删除旧清单 {path} 遇风控/限流: {m}（保留）")),
+        Err(e) => Some(format!("删除旧清单 {path} 失败: {e}（请手工删除）")),
+    }
+}
+
+/// 删除精确的 `.bmpart` 临时文件（仅 stat 存在即删，不尝试解析）。
+async fn remove_old_tmp_file(dest: &dyn Destination, path: &str) -> Option<String> {
+    match dest.stat(path).await {
+        Ok(Some(e)) if !e.is_dir => match dest.delete(path).await {
+            Ok(()) | Err(DestError::NotFound(_)) => None,
+            Err(DestError::RiskControl(m)) => {
+                Some(format!("删除残留临时文件 {path} 遇风控/限流: {m}（保留）"))
+            }
+            Err(e) => Some(format!("删除残留临时文件 {path} 失败: {e}（请手工删除）")),
+        },
+        Ok(_) => None,
+        Err(DestError::NotFound(_)) => None,
+        Err(e) => Some(format!("检查残留临时文件 {path} 失败: {e}")),
+    }
+}
+
+/// 旧目录清理：仅当旧目录在当前 root 之内、确认是目录且列出来恰好为空才删目录本身。
+/// 目录在当前 root 之外只提示手工删除完整路径，不列目录。
+async fn cleanup_legacy_dir(
+    dest: &dyn Destination,
+    root: &str,
+    dir: &str,
+    hints: &mut Vec<String>,
+) -> bool {
+    let dir = dir.trim_end_matches('/');
+    if dir.is_empty() || dir == "/" {
+        return false;
+    }
+    if !path_within_root(dir, root) {
+        hints.push(format!(
+            "旧配置目录 {dir}/ 位于当前根路径之外，未自动清理，请确认后手工删除"
+        ));
+        return false;
+    }
+    match dest.stat(dir).await {
+        Ok(Some(e)) if e.is_dir => {}
+        Ok(_) => return false,
+        Err(e) => {
+            hints.push(format!("检查旧配置目录 {dir} 失败: {e}（如需清理请手工删除）"));
+            return false;
+        }
+    }
+    match dest.list_dir(dir).await {
+        Ok(entries) if entries.is_empty() => match dest.delete(dir).await {
+            Ok(()) | Err(DestError::NotFound(_)) => true,
+            Err(e) => {
+                hints.push(format!("删除空目录 {dir} 失败: {e}（请手工删除）"));
+                false
+            }
+        },
+        Ok(_) => {
+            hints.push(format!("旧配置目录 {dir} 内仍有文件，未删除，请手工确认"));
+            false
+        }
+        Err(e) => {
+            hints.push(format!("列出旧配置目录 {dir} 失败: {e}（请手工删除）"));
+            false
+        }
+    }
+}
+
+/// 将指定目的地的配置清单同步到云端 `<root>/quantumark/config/quantumark-manifest.json`。
+///
+/// - `force = false`：仅当“指纹相同 + 上次路径等于预期路径 + 云端文件确实存在”三者都满足才跳过；
+///   跳过判定的 stat 遇风控/权限/网络错误只告警跳过，不重传。
+/// - `force = true`（手动「同步清单」）：始终重传，并在有“旧目录待清理”时尝试一次性清理旧目录。
+/// - 写入成功后再更新 `SyncRecord` 并按旧记录精确清理旧清单文件（不可解析的不删，只提示）。
+pub async fn sync_to_destination(
+    store: &Store,
+    dest: &dyn Destination,
+    dest_id: i64,
+    force: bool,
+) -> Result<SyncOutcome, DestError> {
+    let manifest = build_manifest(store, dest_id).map_err(DestError::Other)?;
+    let fp = fingerprint(&manifest);
+    let root = manifest.destination.root.clone();
+    let path = manifest_path(&root);
+    let prev = get_sync_record(store, dest_id);
+
+    if !force {
+        if let Some(p) = &prev {
+            if p.fingerprint == fp && p.remote_path == path {
+                // 云端文件还在才跳过；被误删则重传重建。
+                match dest.stat(&path).await {
+                    Ok(Some(e)) if !e.is_dir => {
+                        return Ok(SyncOutcome {
+                            uploaded: false,
+                            record: p.clone(),
+                            warning: None,
+                        });
+                    }
+                    Ok(Some(_)) => {
+                        // 路径被目录占用：按需要重传处理（上传会报错）
+                    }
+                    Ok(None) | Err(DestError::NotFound(_)) => {}
+                    Err(DestError::RiskControl(m)) => {
+                        return Ok(SyncOutcome {
+                            uploaded: false,
+                            record: p.clone(),
+                            warning: Some(format!(
+                                "检查云端配置清单时遇风控/限流（{m}），本次跳过清单同步（不影响备份）"
+                            )),
+                        });
+                    }
+                    Err(e) => {
+                        return Ok(SyncOutcome {
+                            uploaded: false,
+                            record: p.clone(),
+                            warning: Some(format!(
+                                "检查云端配置清单失败（{e}），本次跳过清单同步（不影响备份）"
+                            )),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let dir = manifest_dir(&root);
+    let payload = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| DestError::Other(format!("清单序列化失败: {e}")))?;
+    // 云端有没有旧清单要看云端，不能只看本地有没有同步记录。
+    let expect_existing = match dest.stat(&path).await {
+        Ok(Some(e)) => !e.is_dir,
+        Ok(None) | Err(DestError::NotFound(_)) | Err(DestError::Transient(_)) | Err(DestError::Other(_)) => false,
+        Err(e) => return Err(e),
+    };
+    upload_manifest(dest, &dir, &path, payload, expect_existing).await?;
+
+    // 写成功后才更新记录 / 清理旧文件
+    let mut warnings: Vec<String> = Vec::new();
+    let mut files_to_clean: Vec<String> = Vec::new();
+    let mut dirs_to_clean: Vec<String> = Vec::new();
+    if let Some(p) = &prev {
+        if p.remote_path != path {
+            files_to_clean.push(p.remote_path.clone());
+            dirs_to_clean.push(
+                crate::destination::split_path(&p.remote_path)
+                    .0
+                    .trim_end_matches('/')
+                    .to_string(),
+            );
+        }
+        // 上次没清理掉的旧文件继续尝试
+        files_to_clean.extend(p.pending_cleanup.iter().cloned());
+    }
+    // 注意：pending_cleanup 里的 "xxx/" 目录项也参与目录提示（见 dirs_from_pending）
+    let pending_dirs: Vec<String> = prev
+        .as_ref()
+        .map(|p| {
+            p.pending_cleanup
+                .iter()
+                .filter(|x| x.ends_with('/'))
+                .map(|x| x.trim_end_matches('/').to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    dirs_to_clean.extend(pending_dirs);
+    let legacy_path = legacy_manifest_path(&root);
+    // 旧目录（_quantumark/）的清理提示只看它是否存在（旧清单文件已被删时也要提示空目录）
+    let legacy_dir = crate::destination::split_path(&legacy_path)
+        .0
+        .trim_end_matches('/')
+        .to_string();
+    if legacy_path != path && !files_to_clean.contains(&legacy_path) {
+        files_to_clean.push(legacy_path.clone());
+        dirs_to_clean.push(legacy_dir.clone());
+    } else if legacy_path != path {
+        dirs_to_clean.push(legacy_dir.clone());
+    }
+    // 去重保序；当前目标路径永不删
+    let mut seen = std::collections::HashSet::new();
+    files_to_clean.retain(|p| p != &path && seen.insert(p.clone()));
+    dirs_to_clean.sort();
+    dirs_to_clean.dedup();
+
+    let mut still_pending: Vec<String> = Vec::new();
+    for old in &files_to_clean {
+        // 先删确切的旧清单文件（不可解析则不删并提示）；再删它的 .bmpart 残留
+        if let Some(w) = remove_old_manifest_file(dest, old).await {
+            warnings.push(w);
+            still_pending.push(old.clone());
+            continue;
+        }
+        if let Some(w) = remove_old_tmp_file(dest, &format!("{old}.bmpart")).await {
+            warnings.push(w);
+            still_pending.push(old.clone());
+        }
+    }
+
+    if force {
+        // 仅用户手动「同步清单」时尝试清理旧 _quantumark 目录（root 内、恰好为空才删）
+        for d in &dirs_to_clean {
+            let (_, dir_name) = crate::destination::split_path(d);
+            if dir_name != LEGACY_MANIFEST_DIR_NAME {
+                continue;
+            }
+            let mut hints = Vec::new();
+            let _ = cleanup_legacy_dir(dest, &root, d, &mut hints).await;
+            if !hints.is_empty() {
+                // 清理未成功：记下目录标记，下次手动同步重试
+                still_pending.push(format!("{d}/"));
+            }
+            warnings.extend(hints);
+        }
+    } else {
+        for d in &dirs_to_clean {
+            let (_, dir_name) = crate::destination::split_path(d);
+            if dir_name == LEGACY_MANIFEST_DIR_NAME {
+                warnings.push(format!(
+                    "旧目录 {d}/ 如为空，可在目的地页点「同步清单」清理，或手工删除"
+                ));
+            }
+        }
+    }
+
+    let rec = SyncRecord {
+        fingerprint: fp,
+        synced_at: manifest.updated_at,
+        remote_path: path,
+        pending_cleanup: still_pending,
+        cleanup_hint: if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join("；"))
+        },
+    };
+    save_sync_record(store, dest_id, &rec).map_err(DestError::Other)?;
+    Ok(SyncOutcome {
+        uploaded: true,
+        record: rec,
+        warning: if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join("；"))
+        },
+    })
 }
 
 /// 将清单里的目的地、任务与策略安全导入本地数据库。
@@ -370,6 +866,7 @@ pub fn import_manifest(
     let mut remapped_jobs = 0u64;
     let mut mysql_password_saved = false;
     let mut attention = Vec::new();
+    let mut job_ids: Vec<i64> = Vec::new();
     for job in &manifest.jobs {
         if let Some(allow) = opts.only_job_names {
             if !allow.iter().any(|n| n == &job.name) {
@@ -398,8 +895,9 @@ pub fn import_manifest(
             None
         };
         let remote_dir = remap_remote_dir(&job.remote_dir, &manifest.destination.root, &norm_root);
+        let outside_root = !path_within_root(&remote_dir, &norm_root);
         // 灾后还原的任务一律停用调度，避免本地目录为空或路径未就绪时自动触发
-        store.insert_job(
+        let new_id = store.insert_job(
             &job.name,
             false,
             &job.kind,
@@ -410,6 +908,7 @@ pub fn import_manifest(
             &opts_json,
             sealed.as_deref(),
         )?;
+        job_ids.push(new_id);
         jobs_created += 1;
         if change.is_some() {
             remapped_jobs += 1;
@@ -426,10 +925,36 @@ pub fn import_manifest(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let missing_pw = is_dump && sealed.is_none();
+        let mut reasons: Vec<String> = Vec::new();
+        if outside_root {
+            reasons.push(format!(
+                "远端目录 {remote_dir} 不在新根路径 {norm_root} 之下，请先把任务远端目录改到新根路径下再启用"
+            ));
+        }
+        if missing_pw {
+            reasons.push("是连库导出任务，启用前请填写数据库密码".to_string());
+        }
+        let (mysql_host, mysql_port, mysql_user) = if is_dump {
+            (
+                options.get("host").and_then(Value::as_str).map(str::to_string),
+                options.get("port").and_then(Value::as_u64).map(|p| p as u16),
+                options.get("user").and_then(Value::as_str).map(str::to_string),
+            )
+        } else {
+            (None, None, None)
+        };
         attention.push(ImportAttention {
+            job_id: new_id,
             job_name: job.name.clone(),
             source: if file_based { source } else { None },
-            missing_mysql_password: is_dump && sealed.is_none(),
+            missing_mysql_password: missing_pw,
+            remote_dir_outside_root: outside_root,
+            remote_dir: remote_dir.clone(),
+            mysql_host,
+            mysql_port,
+            mysql_user,
+            reasons,
         });
     }
 
@@ -448,6 +973,7 @@ pub fn import_manifest(
         remapped_jobs,
         mysql_password_saved,
         attention,
+        job_ids,
     })
 }
 
@@ -558,10 +1084,24 @@ fn apply_remap(
 }
 
 /// 新机器上 CD2 的根路径和清单里不同（比如 /115open → /115）时，把远端目录换到新根路径下。
-fn remap_remote_dir(remote_dir: &str, old_root: &str, new_root: &str) -> String {
+///
+/// 保护：
+/// - `remote_dir` 已经等于 `new_root` 或在其之下（按边界判断）时原样保留，避免
+///   `/115open/backup` → `/115open/backup/backup` 这种重复拼前缀；
+/// - `new_root` 是 `old_root` 的后代、而 `remote_dir` 在 `old_root` 下却不在 `new_root` 下时
+///   （如 `/115open/other` 对 `/115open/backup`），数据不在新根路径下，原样保留由导入关注项提示。
+pub fn remap_remote_dir(remote_dir: &str, old_root: &str, new_root: &str) -> String {
     let old_root = old_root.trim().trim_end_matches('/');
+    let new_root = new_root.trim().trim_end_matches('/');
     let dir = remote_dir.trim().trim_end_matches('/');
     if old_root.is_empty() || old_root == new_root {
+        return remote_dir.to_string();
+    }
+    if path_within_root(remote_dir, new_root) {
+        return remote_dir.to_string();
+    }
+    if path_within_root(new_root, old_root) {
+        // 新根是旧根的后代：只重映射真正在 new_root 下的目录（上面已处理），其余不动
         return remote_dir.to_string();
     }
     match dir.strip_prefix(old_root) {
@@ -614,11 +1154,15 @@ mod tests {
             .unwrap();
 
         let fake = FakeDest::new();
-        let (uploaded, rec1) = sync_to_destination(&store, &fake, dest_id, false)
+        let out = sync_to_destination(&store, &fake, dest_id, false)
             .await
             .unwrap();
-        assert!(uploaded);
-        assert_eq!(rec1.remote_path, "/115open/_quantumark/manifest.json");
+        let rec1 = out.record.clone();
+        assert!(out.uploaded);
+        assert_eq!(
+            rec1.remote_path,
+            "/115open/quantumark/config/quantumark-manifest.json"
+        );
         assert_eq!(fake.upload_count(), 1);
 
         // 校验云端文件内容绝不含任何凭据明文或密文
@@ -629,10 +1173,10 @@ mod tests {
         assert!(!raw.contains(&mysql_sealed));
 
         // 未变动时 force=false 不重复上传
-        let (uploaded2, _) = sync_to_destination(&store, &fake, dest_id, false)
+        let out2 = sync_to_destination(&store, &fake, dest_id, false)
             .await
             .unwrap();
-        assert!(!uploaded2);
+        assert!(!out2.uploaded);
         assert_eq!(fake.upload_count(), 1);
 
         // 读回清单
@@ -660,10 +1204,11 @@ mod tests {
             br#"{"schema_version":1,"jobs":"STALE"}"#,
         );
 
-        let (uploaded, rec) = sync_to_destination(&store, &fake, dest_id, false)
+        let out = sync_to_destination(&store, &fake, dest_id, false)
             .await
             .unwrap();
-        assert!(uploaded);
+        let rec = out.record.clone();
+        assert!(out.uploaded);
         let raw = String::from_utf8(fake.content(&rec.remote_path).unwrap()).unwrap();
         assert!(!raw.contains("STALE"), "云端必须换成新清单: {raw}");
         assert!(raw.contains("schema_version"));
@@ -1024,5 +1569,203 @@ mod tests {
         }
         assert!(store.list_jobs().unwrap().is_empty());
         assert!(store.list_destinations().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn 新路径同步在根路径备份目录下且发现零列目录() {
+        let (_dir, store) = temp_store();
+        let dest_id = store
+            .insert_destination(
+                "cd2",
+                "clouddrive2",
+                r#"{"address":"http://192.168.8.114:19798","root":"/115open/backup"}"#,
+                None,
+            )
+            .unwrap();
+        let fake = FakeDest::new();
+        // 模拟 CD2：父目录不存在时上传先返回 NotFound，由 ensure_dir 回退建目录
+        fake.require_parent_dir
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let out = sync_to_destination(&store, &fake, dest_id, false)
+            .await
+            .unwrap();
+        assert!(out.uploaded);
+        assert_eq!(
+            out.record.remote_path,
+            "/115open/backup/quantumark/config/quantumark-manifest.json"
+        );
+        assert!(fake.exists(&out.record.remote_path));
+        assert!(fake.ensure_dir_calls.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+        assert!(!fake.exists("/115open/backup/quantumark/config/quantumark-manifest.json.bmpart"));
+
+        // 发现：只 stat/读，不列目录
+        let listing_before = fake.list_count();
+        let lookup = discover_manifest(&fake, "/115open/backup").await.unwrap();
+        assert_eq!(lookup.source, "default");
+        assert_eq!(lookup.path, "/115open/backup/quantumark/config/quantumark-manifest.json");
+        assert!(lookup.manifest.is_some());
+        assert_eq!(fake.list_count(), listing_before);
+
+        // 再次同步：目录已存在，不调用 ensure_dir 且跳过上传
+        let enc_before = fake.ensure_dir_calls.load(std::sync::atomic::Ordering::Relaxed);
+        let up_before = fake.upload_count();
+        let out2 = sync_to_destination(&store, &fake, dest_id, false)
+            .await
+            .unwrap();
+        assert!(!out2.uploaded);
+        assert_eq!(fake.upload_count(), up_before);
+        assert_eq!(fake.ensure_dir_calls.load(std::sync::atomic::Ordering::Relaxed), enc_before);
+    }
+
+    #[tokio::test]
+    async fn 云端清单被误删后下次同步会重建() {
+        let (_dir, store) = temp_store();
+        let dest_id = store
+            .insert_destination(
+                "cd2",
+                "clouddrive2",
+                r#"{"address":"http://192.168.8.114:19798","root":"/115open/backup"}"#,
+                None,
+            )
+            .unwrap();
+        let fake = FakeDest::new();
+        let out = sync_to_destination(&store, &fake, dest_id, false)
+            .await
+            .unwrap();
+        assert!(out.uploaded);
+        let path = out.record.remote_path.clone();
+        fake.delete(&path).await.unwrap();
+        assert!(!fake.exists(&path));
+        let out2 = sync_to_destination(&store, &fake, dest_id, false)
+            .await
+            .unwrap();
+        assert!(out2.uploaded, "云端文件被删，指纹/路径未变也必须重传");
+        assert!(fake.exists(&path));
+        // 手动同步(force) 始终重传
+        let out3 = sync_to_destination(&store, &fake, dest_id, true)
+            .await
+            .unwrap();
+        assert!(out3.uploaded);
+    }
+
+    #[tokio::test]
+    async fn 旧路径回退与损坏新路径不回退() {
+        let (_dir, store) = temp_store();
+        let dest_id = store
+            .insert_destination(
+                "cd2",
+                "clouddrive2",
+                r#"{"address":"http://192.168.8.114:19798","root":"/115open/backup"}"#,
+                None,
+            )
+            .unwrap();
+        let fake = FakeDest::new();
+        let out = sync_to_destination(&store, &fake, dest_id, false)
+            .await
+            .unwrap();
+        let good = fake.content(&out.record.remote_path).unwrap();
+
+        // 只有旧路径有清单：命中并标 legacy
+        let fake2 = FakeDest::new();
+        fake2.put("/115open/backup/_quantumark/manifest.json", &good);
+        let lookup = discover_manifest(&fake2, "/115open/backup").await.unwrap();
+        assert_eq!(lookup.source, "legacy");
+        assert!(lookup.legacy_hit);
+        assert!(lookup.manifest.is_some());
+        assert!(lookup.checked.contains(&"/115open/backup/quantumark/config/quantumark-manifest.json".to_string()));
+
+        // 新路径存在但损坏：直接报错，不回退旧路径
+        let fake3 = FakeDest::new();
+        fake3.put("/115open/backup/quantumark/config/quantumark-manifest.json", b"not-json");
+        fake3.put("/115open/backup/_quantumark/manifest.json", &good);
+        let lookup = discover_manifest(&fake3, "/115open/backup").await.unwrap();
+        assert!(lookup.manifest.is_none());
+        assert!(lookup.error.is_some());
+        assert_eq!(lookup.source, "none");
+    }
+
+    #[tokio::test]
+    async fn 迁移清理旧文件且手动同步才清理空旧目录() {
+        let (_dir, store) = temp_store();
+        let dest_id = store
+            .insert_destination(
+                "cd2",
+                "clouddrive2",
+                r#"{"address":"http://192.168.8.114:19798","root":"/115open/backup"}"#,
+                None,
+            )
+            .unwrap();
+        let fake = FakeDest::new();
+        // 旧版本留下的清单 + 用户在旧目录里的其它文件
+        let legacy_ok = serde_json::to_vec_pretty(&build_manifest(&store, dest_id).unwrap()).unwrap();
+        fake.put("/115open/backup/_quantumark/manifest.json", &legacy_ok);
+        fake.put("/115open/backup/_quantumark/other.txt", b"keep");
+
+        // 自动同步：写新路径成功 → 删旧清单文件；非空旧目录保留并告警
+        let out = sync_to_destination(&store, &fake, dest_id, false)
+            .await
+            .unwrap();
+        assert!(out.uploaded);
+        assert!(!fake.exists("/115open/backup/_quantumark/manifest.json"));
+        assert!(fake.exists("/115open/backup/_quantumark/other.txt"));
+        assert!(fake.exists("/115open/backup/_quantumark"), "非空目录不应删除");
+        let hint = out.record.cleanup_hint.unwrap_or_default();
+        assert!(hint.contains("quantumark"), "应提示旧目录待手工处理: {hint}");
+
+        // 空旧目录：手动同步(force) 且旧目录在当前 root 内才删
+        let fake_empty = FakeDest::new();
+        fake_empty.put("/115open/backup/_quantumark/manifest.json", &legacy_ok);
+        let out2 = sync_to_destination(&store, &fake_empty, dest_id, true)
+            .await
+            .unwrap();
+        assert!(out2.uploaded);
+        assert!(!fake_empty.exists("/115open/backup/_quantumark/manifest.json"));
+        assert!(
+            !fake_empty.exists("/115open/backup/_quantumark"),
+            "空旧目录应被清理"
+        );
+
+        // 旧文件不可解析：不自动删除，只提示手工删除
+        let fake_bad = FakeDest::new();
+        fake_bad.put("/115open/backup/_quantumark/manifest.json", b"not-a-manifest");
+        let out3 = sync_to_destination(&store, &fake_bad, dest_id, false)
+            .await
+            .unwrap();
+        assert!(out3.uploaded);
+        assert!(fake_bad.exists("/115open/backup/_quantumark/manifest.json"));
+        let hint3 = out3.record.cleanup_hint.unwrap_or_default();
+        assert!(hint3.contains("/115open/backup/_quantumark/manifest.json"), "{hint3}");
+    }
+
+    #[test]
+    fn 保留目录判断与边界() {
+        assert!(is_reserved_path("/115open/backup", "/115open/backup/quantumark"));
+        assert!(is_reserved_path("/115open/backup", "/115open/backup/quantumark/config/x.json"));
+        assert!(!is_reserved_path("/115open/backup", "/115open/backup/quantumark2"));
+        assert!(!is_reserved_path("/115open/backup", "/115open/backup/media/quantumark"));
+        assert!(covers_reserved_subtree("/115open/backup", "/115open/backup"));
+        assert!(!covers_reserved_subtree("/115open/backup", "/115open/backup/media"));
+    }
+
+    #[test]
+    fn 换机映射保护不重复拼前缀() {
+        // new_root 是 old_root 后代：/115open/backup 已在 new_root 下，原样保留
+        assert_eq!(
+            remap_remote_dir("/115open/backup", "/115open", "/115open/backup"),
+            "/115open/backup"
+        );
+        assert_eq!(
+            remap_remote_dir("/115open/backup/media", "/115open", "/115open/backup"),
+            "/115open/backup/media"
+        );
+        // 不在 new_root 下的旧任务保持原值（不被改写成 /115open/backup/other）
+        assert_eq!(
+            remap_remote_dir("/115open/other", "/115open", "/115open/backup"),
+            "/115open/other"
+        );
+        // 常规 /115open → /115 仍正常替换
+        assert_eq!(
+            remap_remote_dir("/115open/backup/media", "/115open", "/115"),
+            "/115/backup/media"
+        );
     }
 }

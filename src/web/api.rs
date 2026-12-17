@@ -283,6 +283,7 @@ fn dest_view(
         "manifest_synced_at": sync.as_ref().map(|s| s.synced_at),
         "manifest_synced_at_text": sync.as_ref().map(|s| fmt_ts(s.synced_at)),
         "manifest_remote_path": sync.as_ref().map(|s| s.remote_path.clone()),
+        "manifest_cleanup_hint": sync.as_ref().and_then(|s| s.cleanup_hint.clone()),
     })
 }
 
@@ -381,6 +382,25 @@ pub async fn update_destination(
     Json(input): Json<DestInput>,
 ) -> ApiResult<Json<Value>> {
     let (name, root) = validate_dest(&input)?;
+    // 改根路径前确认该目的地所有任务的远端目录都在新根路径之下（且不落入保留目录）
+    let mut outside: Vec<String> = Vec::new();
+    for job in state.store.list_jobs()? {
+        if job.destination_id != id {
+            continue;
+        }
+        if !path_within_root(&job.remote_dir, &root)
+            || manifest::is_reserved_path(&root, &job.remote_dir)
+        {
+            outside.push(format!("{}（{}）", job.name, job.remote_dir));
+        }
+    }
+    if !outside.is_empty() {
+        return Err(ApiError(format!(
+            "以下任务的远端目录不在新根路径 {} 之下，不能保存：{}。请先修改这些任务的远端目录",
+            root,
+            outside.join("、")
+        )));
+    }
     let sealed = match build_secret(&input).map_err(ApiError)? {
         Some(secret) => Some(seal_secret(&state.sealer, &secret)?),
         None => None, // 不改凭据
@@ -816,10 +836,16 @@ fn validate_remote_dir(state: &AppState, dest_id: i64, remote_dir: &str) -> ApiR
     if !dir.starts_with('/') || dir.len() < 2 {
         return Err(ApiError("远端目录要以 / 开头，例如 /115open/backup".into()));
     }
-    if !dir.starts_with(&cfg.root) {
+    if !path_within_root(&dir, &cfg.root) {
         return Err(ApiError(format!(
             "远端目录必须在目的地的根路径 {} 之下（当前: {}）",
             cfg.root, dir
+        )));
+    }
+    if manifest::is_reserved_path(&cfg.root, &dir) {
+        return Err(ApiError(format!(
+            "远端目录 {} 位于 QuantumArk 保留目录 <根路径>/quantumark/ 之下，请换一个目录",
+            dir
         )));
     }
     Ok(dir)
@@ -1376,12 +1402,20 @@ pub async fn inbound_overview(State(state): State<Arc<AppState>>) -> ApiResult<J
             .and_then(|r| r.stats_json.as_deref())
             .and_then(|s| serde_json::from_str::<Value>(s).ok());
         let failures = state.store.list_inbound_failures(job.id, true)?.len();
+        let devices: Vec<Value> = state.store.list_inbound_devices(job.id)?
+            .into_iter()
+            .map(|d| json!({
+                "name": d.name,
+                "last_success": fmt_ts_opt(d.last_success_at),
+            }))
+            .collect();
         let pending = state
             .store
             .list_tombstones(job.id, Some(crate::model::tombstone_status::PENDING_CONFIRM), 500)?
             .len();
         items.push(json!({
             "job_id": job.id,
+            "devices": devices,
             "name": job.name,
             "enabled": job.enabled,
             "source": opts.source,
@@ -2056,20 +2090,22 @@ pub async fn browse_local(Query(q): Query<BrowseQuery>) -> ApiResult<Json<Value>
 
 // ---------- 清单同步与灾难恢复 ----------
 
-/// 手动立即把指定目的地的脱敏配置清单同步到云端 `<root>/_quantumark/manifest.json`。
+/// 手动立即把指定目的地的脱敏配置清单同步到云端 `<root>/quantumark/config/quantumark-manifest.json`。
 pub async fn sync_destination_manifest(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     let dest = destination_for(&state, id).await?;
-    let (_uploaded, rec) = manifest::sync_to_destination(&state.store, &dest, id, true)
+    let out = manifest::sync_to_destination(&state.store, &dest, id, true)
         .await
         .map_err(|e| ApiError(e.to_string()))?;
     Ok(Json(json!({
         "ok": true,
-        "remote_path": rec.remote_path,
-        "synced_at": rec.synced_at,
-        "synced_at_text": fmt_ts(rec.synced_at),
+        "remote_path": out.record.remote_path,
+        "synced_at": out.record.synced_at,
+        "synced_at_text": fmt_ts(out.record.synced_at),
+        "warning": out.warning,
+        "cleanup_hint": out.record.cleanup_hint,
     })))
 }
 
@@ -2163,98 +2199,166 @@ pub async fn restore_inspect(
         })
         .unwrap_or_default();
 
-    let manifest = manifest::fetch_manifest(&dest, &root)
-        .await
-        .map_err(|e| ApiError(format!("读取云端配置清单失败: {e}")))?;
+    let lookup = match manifest::discover_manifest(&dest, &root).await {
+        Ok(l) => l,
+        Err(e @ (crate::destination::DestError::RiskControl(_) | crate::destination::DestError::Permission(_))) => {
+            return Err(ApiError(format!("读取云端配置清单失败: {e}")));
+        }
+        Err(e) => manifest::ManifestLookup {
+            manifest: None,
+            path: manifest::manifest_path(&root),
+            source: "none",
+            checked: vec![manifest::manifest_path(&root), manifest::legacy_manifest_path(&root)],
+            error: Some(format!("读取云端配置清单失败: {e}")),
+            legacy_hit: false,
+        },
+    };
+    let manifest = lookup.manifest.clone();
 
     // 恢复落点推荐要避开「上传后删本地」任务的源目录（投递队列），否则恢复出来的
     // 文件下一轮会被传走并删掉。
     let local_avoid = restore_avoid_dirs(&state);
     let mut inspected_jobs = Vec::new();
+    let mut scan_aborted = false;
+    let mut scan_error: Option<String> = None;
     if let Some(m) = &manifest {
         let list_gap = policy.list_gap_ms.min(1000);
-        for job in &m.jobs {
+        'jobs: for job in &m.jobs {
+            let covers_reserved = manifest::covers_reserved_subtree(&root, &job.remote_dir);
+            let mut job_err: Option<String> = None;
             match job.kind.as_str() {
                 "mirror" => {
                     let orig = job.options["source"].as_str().unwrap_or("");
                     let (suggested, wcheck, note) = suggest_target_dir(orig, &job.name, &local_avoid);
-                    let remote_exists = dest
-                        .stat(&job.remote_dir)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|e| e.is_dir)
-                        .unwrap_or(false);
-                    inspected_jobs.push(json!({
+                    let remote_exists = match dest.stat(&job.remote_dir).await {
+                        Ok(Some(e)) => Some(e.is_dir),
+                        Ok(None) | Err(crate::destination::DestError::NotFound(_)) => Some(false),
+                        Err(crate::destination::DestError::RiskControl(m)) => {
+                            scan_aborted = true;
+                            scan_error = Some(format!("{}: 检查云端目录遇风控/限流: {m}", job.name));
+                            break 'jobs;
+                        }
+                        Err(e) => {
+                            job_err = Some(format!("检查云端目录失败: {e}"));
+                            None
+                        }
+                    };
+                    let mut item = json!({
                         "job": job,
                         "mode": "mirror",
                         "remote_exists": remote_exists,
                         "suggested_target_dir": suggested,
                         "target_writable": wcheck,
                         "target_note": note,
-                    }));
+                    });
+                    attach_scan_error(&mut item, job_err);
+                    inspected_jobs.push(item);
                 }
                 "archive" => {
                     let orig = job.options["source"].as_str().unwrap_or("");
                     let (suggested, wcheck, note) = suggest_target_dir(orig, &job.name, &local_avoid);
-                    let versions = scan_archive_versions(&dest, &job.remote_dir)
-                        .await
-                        .unwrap_or_default();
-                    inspected_jobs.push(json!({
+                    let versions = match scan_archive_versions(&dest, &job.remote_dir).await {
+                        Ok(v) => Some(v),
+                        Err(crate::destination::DestError::RiskControl(m)) => {
+                            scan_aborted = true;
+                            scan_error = Some(format!("{}: 扫描归档版本遇风控/限流: {m}", job.name));
+                            break 'jobs;
+                        }
+                        Err(e) => {
+                            job_err = Some(format!("扫描归档版本失败: {e}"));
+                            None
+                        }
+                    };
+                    let remote_exists = versions.as_ref().map(|v| !v.is_empty());
+                    let mut item = json!({
                         "job": job,
                         "mode": "archive",
-                        "remote_exists": !versions.is_empty(),
-                        "versions": versions,
+                        "remote_exists": remote_exists,
+                        "versions": versions.unwrap_or_default(),
                         "suggested_target_dir": suggested,
                         "target_writable": wcheck,
                         "target_note": note,
-                    }));
+                    });
+                    attach_scan_error(&mut item, job_err);
+                    inspected_jobs.push(item);
                 }
                 "mysql" => {
                     let mode = job.options["mode"].as_str().unwrap_or("dump");
                     if mode == "dump" {
-                        let databases = scan_mysql_dump_versions(&dest, &job.remote_dir, list_gap)
-                            .await
-                            .unwrap_or_default();
-                        inspected_jobs.push(json!({
+                        let databases = match scan_mysql_dump_versions(&dest, &job.remote_dir, list_gap, covers_reserved).await {
+                            Ok(d) => Some(d),
+                            Err(crate::destination::DestError::RiskControl(m)) => {
+                                scan_aborted = true;
+                                scan_error = Some(format!("{}: 扫描 MySQL 版本遇风控/限流: {m}", job.name));
+                                break 'jobs;
+                            }
+                            Err(e) => {
+                                job_err = Some(format!("扫描 MySQL 版本失败: {e}"));
+                                None
+                            }
+                        };
+                        let remote_exists = databases.as_ref().map(|d| !d.is_empty());
+                        let mut item = json!({
                             "job": job,
                             "mode": "mysql_dump",
-                            "remote_exists": !databases.is_empty(),
-                            "databases": databases,
-                        }));
+                            "remote_exists": remote_exists,
+                            "databases": databases.unwrap_or_default(),
+                        });
+                        attach_scan_error(&mut item, job_err);
+                        inspected_jobs.push(item);
                     } else if mode == "archive" {
                         let orig = job.options["source"].as_str().unwrap_or("");
                         let (suggested, wcheck, note) = suggest_target_dir(orig, &job.name, &local_avoid);
-                        let versions = scan_archive_versions(&dest, &job.remote_dir)
-                            .await
-                            .unwrap_or_default();
-                        inspected_jobs.push(json!({
+                        let versions = match scan_archive_versions(&dest, &job.remote_dir).await {
+                            Ok(v) => Some(v),
+                            Err(crate::destination::DestError::RiskControl(m)) => {
+                                scan_aborted = true;
+                                scan_error = Some(format!("{}: 扫描归档版本遇风控/限流: {m}", job.name));
+                                break 'jobs;
+                            }
+                            Err(e) => {
+                                job_err = Some(format!("扫描归档版本失败: {e}"));
+                                None
+                            }
+                        };
+                        let remote_exists = versions.as_ref().map(|v| !v.is_empty());
+                        let mut item = json!({
                             "job": job,
                             "mode": "mysql_archive",
-                            "remote_exists": !versions.is_empty(),
-                            "versions": versions,
+                            "remote_exists": remote_exists,
+                            "versions": versions.unwrap_or_default(),
                             "suggested_target_dir": suggested,
                             "target_writable": wcheck,
                             "target_note": note,
-                        }));
+                        });
+                        attach_scan_error(&mut item, job_err);
+                        inspected_jobs.push(item);
                     } else {
                         let orig = job.options["source"].as_str().unwrap_or("");
                         let (suggested, wcheck, note) = suggest_target_dir(orig, &job.name, &local_avoid);
-                        let remote_exists = dest
-                            .stat(&job.remote_dir)
-                            .await
-                            .ok()
-                            .flatten()
-                            .map(|e| e.is_dir)
-                            .unwrap_or(false);
-                        inspected_jobs.push(json!({
+                        let remote_exists = match dest.stat(&job.remote_dir).await {
+                            Ok(Some(e)) => Some(e.is_dir),
+                            Ok(None) | Err(crate::destination::DestError::NotFound(_)) => Some(false),
+                            Err(crate::destination::DestError::RiskControl(m)) => {
+                                scan_aborted = true;
+                                scan_error = Some(format!("{}: 检查云端目录遇风控/限流: {m}", job.name));
+                                break 'jobs;
+                            }
+                            Err(e) => {
+                                job_err = Some(format!("检查云端目录失败: {e}"));
+                                None
+                            }
+                        };
+                        let mut item = json!({
                             "job": job,
                             "mode": "mysql_mirror",
                             "remote_exists": remote_exists,
                             "suggested_target_dir": suggested,
                             "target_writable": wcheck,
                             "target_note": note,
-                        }));
+                        });
+                        attach_scan_error(&mut item, job_err);
+                        inspected_jobs.push(item);
                     }
                 }
                 _ => {}
@@ -2268,11 +2372,23 @@ pub async fn restore_inspect(
         "root": root,
         "missing_restore_permissions": missing_restore_permissions,
         "manifest_found": manifest.is_some(),
-        "manifest_path": manifest::manifest_path(&root),
+        "manifest_path": lookup.path,
+        "manifest_source": lookup.source,
+        "manifest_checked": lookup.checked,
+        "manifest_error": lookup.error,
+        "manifest_legacy_hit": lookup.legacy_hit,
         "manifest": manifest,
         "inspected_jobs": inspected_jobs,
+        "scan_aborted": scan_aborted,
+        "scan_error": scan_error,
         "shortcuts": detect_local_shortcuts(),
     })))
+}
+
+fn attach_scan_error(item: &mut Value, err: Option<String>) {
+    if let (Some(err), Some(obj)) = (err, item.as_object_mut()) {
+        obj.insert("scan_error".to_string(), Value::String(err));
+    }
 }
 
 #[derive(Deserialize)]
@@ -2309,9 +2425,14 @@ pub async fn restore_browse_remote(
     }
 
     if input.detect_mysql {
-        let dbs = scan_mysql_dump_versions(&dest, &target, policy.list_gap_ms.min(1000))
-            .await
-            .map_err(|e| ApiError(e.to_string()))?;
+        let dbs = scan_mysql_dump_versions(
+            &dest,
+            &target,
+            policy.list_gap_ms.min(1000),
+            manifest::covers_reserved_subtree(&root, &target),
+        )
+        .await
+        .map_err(|e| ApiError(e.to_string()))?;
         return Ok(Json(json!({
             "path": target,
             "databases": dbs,
@@ -2440,11 +2561,7 @@ pub struct RestoreStartReq {
     age_identity: Option<String>,
 }
 
-fn path_within_root(path: &str, root: &str) -> bool {
-    let p = path.trim().trim_end_matches('/');
-    let r = root.trim().trim_end_matches('/');
-    p == r || p.starts_with(&format!("{r}/"))
-}
+use crate::destination::path_within_root;
 
 /// 「上传后删本地」任务的源目录：恢复落进去会被下一轮任务传走并删除。
 ///
@@ -2624,6 +2741,160 @@ async fn restore_view(state: &AppState, r: &RestoreRow) -> Value {
     })
 }
 
+/// 复核一个已还原任务的待确认项（后端权威判断，供「核对后一键启用」使用）：
+/// - 任务必须仍处于停用状态；
+/// - 文件类任务的源目录必须在本机存在；
+/// - 连库导出任务必须已保存数据库密码；
+/// - 远端目录必须仍在目的地根路径之下（且不在保留目录内）。
+fn recheck_restored_job(state: &AppState, job_id: i64) -> Result<(Value, Vec<String>), String> {
+    let Some(job) = state.store.get_job(job_id)? else {
+        return Err("任务已不存在".to_string());
+    };
+    let options: Value =
+        serde_json::from_str(&job.options_json).unwrap_or(Value::Null);
+    let mut reasons: Vec<String> = Vec::new();
+    let is_mysql_dump = job.kind == "mysql"
+        && options
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(|m| m.trim().is_empty() || m.eq_ignore_ascii_case("dump"))
+            .unwrap_or(true);
+    if is_mysql_dump && job.secret_sealed.is_none() {
+        reasons.push("连库导出任务缺少数据库密码，请先在任务编辑页填写".to_string());
+    }
+    // 文件类任务的源目录必须存在
+    let file_based = matches!(job.kind.as_str(), "mirror" | "archive")
+        || (job.kind == "mysql" && !is_mysql_dump);
+    if file_based {
+        if let Some(src) = options.get("source").and_then(Value::as_str) {
+            if !std::path::Path::new(src).is_dir() {
+                reasons.push(format!("源目录 {src} 在本机不存在，请先修改源目录"));
+            }
+        }
+    }
+    // 远端目录必须在目的地根路径下、且不在保留目录内
+    if let Some(dest) = state.store.get_destination(job.destination_id)? {
+        if let Ok(cfg) = dest.config() {
+            if !path_within_root(&job.remote_dir, &cfg.root) {
+                reasons.push(format!(
+                    "远端目录 {} 不在根路径 {} 之下，请先把任务远端目录改到新根路径下",
+                    job.remote_dir, cfg.root
+                ));
+            } else if manifest::is_reserved_path(&cfg.root, &job.remote_dir) {
+                reasons.push(format!(
+                    "远端目录 {} 位于 QuantumArk 保留目录下，请改到其它目录",
+                    job.remote_dir
+                ));
+            }
+        }
+    }
+    let view = json!({
+        "id": job.id,
+        "name": job.name,
+        "enabled": job.enabled,
+        "kind": job.kind,
+        "remote_dir": job.remote_dir,
+        "reasons": reasons,
+        "can_enable": reasons.is_empty() && !job.enabled,
+    });
+    Ok((view, reasons))
+}
+
+/// 恢复记录完成后：列出本次实际创建的任务及其复核结果，供「核对后一键启用」。
+pub async fn restore_enable_candidates(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let row = state
+        .store
+        .restore_by_id(id)?
+        .ok_or_else(|| ApiError("恢复记录不存在".into()))?;
+    let stats: crate::model::RestoreStats = row
+        .stats_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let cooldown = crate::runner::get_cooldown(&state.store).filter(|t| *t > crate::store::now());
+    let mut items = Vec::new();
+    for job_id in &stats.imported_job_ids {
+        match recheck_restored_job(&state, *job_id) {
+            Ok((view, _)) => items.push(view),
+            Err(e) => items.push(json!({
+                "id": job_id,
+                "name": format!("任务 #{job_id}"),
+                "can_enable": false,
+                "reasons": [e],
+            })),
+        }
+    }
+    Ok(Json(json!({
+        "restore_id": id,
+        "status": row.status,
+        "cooldown_until": cooldown.map(fmt_ts),
+        "jobs": items,
+        "attention": stats.attention,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct EnableRestoredInput {
+    job_ids: Vec<i64>,
+}
+
+/// 「核对后一键启用已还原任务」：只允许启用**本次恢复记录实际创建**、且复核无待确认项的任务；
+/// 只改启用状态，不触发立即运行；备份队列在冷却期时拒绝（与定时/手动运行语义一致）。
+pub async fn enable_restored_jobs(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(input): Json<EnableRestoredInput>,
+) -> ApiResult<Json<Value>> {
+    let row = state
+        .store
+        .restore_by_id(id)?
+        .ok_or_else(|| ApiError("恢复记录不存在".into()))?;
+    let stats: crate::model::RestoreStats = row
+        .stats_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    if let Some(until) = crate::runner::get_cooldown(&state.store) {
+        if until > crate::store::now() {
+            return Err(ApiError(format!(
+                "系统正处于风控冷却期（到 {}），暂时不能启用任务",
+                fmt_ts(until)
+            )));
+        }
+    }
+    let mut enabled: Vec<i64> = Vec::new();
+    let mut refused: Vec<Value> = Vec::new();
+    for job_id in &input.job_ids {
+        if !stats.imported_job_ids.contains(job_id) {
+            refused.push(json!({"id": job_id, "reason": "不是本次恢复创建的任务"}));
+            continue;
+        }
+        let (view, reasons) = recheck_restored_job(&state, *job_id).map_err(ApiError)?;
+        let already = view["enabled"].as_bool().unwrap_or(false);
+        if already {
+            continue;
+        }
+        if !reasons.is_empty() {
+            refused.push(json!({"id": job_id, "name": view["name"], "reasons": reasons}));
+            continue;
+        }
+        if state.runner.is_active(*job_id).await {
+            refused.push(json!({"id": job_id, "name": view["name"], "reasons": ["任务正在运行或排队中"]}));
+            continue;
+        }
+        state.store.set_job_enabled(*job_id, true)?;
+        enabled.push(*job_id);
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "enabled": enabled,
+        "refused": refused,
+    })))
+}
+
 #[derive(Deserialize)]
 pub struct RestoresQuery {
     #[serde(default)]
@@ -2704,6 +2975,55 @@ pub async fn stop_restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn 保留目录与边界校验拒绝非法远端目录() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            crate::store::Store::open(&dir.path().join("t.db")).unwrap(),
+        );
+        let sealer = std::sync::Arc::new(crate::secrets::Sealer::from_key([1u8; 32]));
+        let config = crate::config::Config {
+            data_dir: dir.path().to_path_buf(),
+            inbound_dir: "/upload".to_string(),
+            smb_share: None,
+            bind: "127.0.0.1:0".to_string(),
+            admin_password: None,
+            log_level: "warn".to_string(),
+        };
+        let runner = crate::runner::Runner::start(store.clone(), sealer.clone(), config.clone());
+        let state = AppState {
+            store: store.clone(),
+            sealer: sealer.clone(),
+            runner,
+            config,
+            setup_code: None,
+        };
+        let dest_id = store
+            .insert_destination(
+                "d",
+                "clouddrive2",
+                r#"{"address":"http://127.0.0.1:19798","root":"/115open/backup"}"#,
+                None,
+            )
+            .unwrap();
+        // 合法：根路径本身与普通子目录
+        assert!(validate_remote_dir(&state, dest_id, "/115open/backup").is_ok());
+        assert!(validate_remote_dir(&state, dest_id, "/115open/backup/media").is_ok());
+        // 保留目录（含其子目录）拒绝
+        for bad in [
+            "/115open/backup/quantumark",
+            "/115open/backup/quantumark/config",
+            "/115open/backup/quantumark/config/x",
+        ] {
+            let err = validate_remote_dir(&state, dest_id, bad).unwrap_err();
+            assert!(err.0.contains("保留"), "{bad}: {}", err.0);
+        }
+        // 更深层同名目录不算保留
+        assert!(validate_remote_dir(&state, dest_id, "/115open/backup/media/quantumark").is_ok());
+        // 边界：前缀相似不算在根路径下
+        assert!(validate_remote_dir(&state, dest_id, "/115open/backup2").is_err());
+    }
 
     fn source(path: &str) -> InboundSource {
         InboundSource {

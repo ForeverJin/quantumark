@@ -39,7 +39,7 @@ function createDefaultRestoreState() {
     mode: 'direct',
     destination_id: '',
     address: '',
-    root: '/115open',
+    root: '',
     user: '',
     inspect: null,
     inspectError: null,
@@ -55,6 +55,7 @@ function createDefaultRestoreState() {
     mysql: { host: '127.0.0.1', port: 3306, user: 'root', testResult: null, testError: null },
     remotePick: null,
     runs: [],
+    enablePanel: null,
     log: { restoreId: null, offset: 0, timer: null, text: '' },
   };
 }
@@ -1335,14 +1336,16 @@ function readInboundSourceForm() {
   };
 }
 
+function inboundRemoteRoot(dest) {
+  return dest.root.replace(/\/+$/, '') + '/backup';
+}
+
 function suggestRemote() {
   const f = S.inbound.form;
   if (!f?.autoRemote || f.id) return;
   const dest = S.dests.find(d => d.id === Number(document.getElementById('iq-dest').value));
   if (!dest) return;
-  const segment = document.getElementById('iq-name').value.trim()
-    .replace(/[\\/:*?"<>|\s]/g, '_').replace(/^[._]+|[._]+$/g, '');
-  f.remote_dir = dest.root + '/backup/inbox' + (segment ? '/' + segment : '');
+  f.remote_dir = inboundRemoteRoot(dest);
   document.getElementById('iq-remote').value = f.remote_dir;
 }
 
@@ -1495,8 +1498,9 @@ function viewInboundQueueForm() {
     <div class="grid2">
       ${field('计划名称', 'iq-name', f.name, '例如：jin-nas')}
       <div><label for="iq-dest">目的地</label><select id="iq-dest">${destOptions || '<option value="">（先配置目的地）</option>'}</select></div>
-      ${field('远端目录', 'iq-remote', f.remote_dir, '/115open/backup/inbox')}
+      ${field('远端目录', 'iq-remote', f.remote_dir, '/115open/backup')}
     </div>
+    <p class="hint">云端目录下直接按设备名存放。多个计划共用同一云端目录时，请使用不同的设备名。</p>
     ${renderSchedule(f.cron || '')}
     <details class="ib-settings" id="iq-advanced" ${f.advanced ? 'open' : ''}>
     <summary>高级设置</summary>
@@ -1528,7 +1532,7 @@ function defaultInboundJob(dest) {
   const name = '多设备备份';
   return {
     name, enabled: true, destination_id: dest.id, cron: '0 * * * *',
-    remote_dir: dest.root.replace(/\/+$/, '') + '/backup/inbox/' + name,
+    remote_dir: inboundRemoteRoot(dest),
   };
 }
 
@@ -1545,7 +1549,7 @@ function viewInbound() {
   const sourcePanel = viewInboundSource();
   const formPanel = viewInboundQueueForm();
   const newBtn = src && S.inbound.source.writable?.exists && S.inbound.source.writable.writable && !S.inbound.form
-    ? `<button class="small" data-act="inbound-new-queue" ${S.dests.length ? '' : 'disabled title="先配置目的地"'}>新建备份计划</button>`
+    ? `<button class="small" data-act="inbound-new-queue" ${S.dests.length ? '' : 'disabled title="先配置目的地"'}>另建独立计划</button>`
     : '';
   const picker = S.localPick && S.localPick.target === 'inbound-source' ? viewLocalPicker() : '';
 
@@ -1572,38 +1576,49 @@ function viewInbound() {
       <h2>确认备份位置</h2>
       <label>云端目录</label>
       ${S.dests.length === 1 ? `<div class="mono">${destinations}</div>` : `<select id="ib-first-dest" aria-label="选择目的地">${destinations}</select>`}
-      <p>继续将创建「多设备备份」计划，每小时上传一次。其他电脑可以共用这个计划。</p>
+      <p>每小时整点上传，云端目录下按设备名分开存放，例如 <span class="mono">pc-test/D/</span>。</p>
       <p class="hint">请先通过 SMB 共享中转目录。上传后清理共享副本，电脑原文件保留，云端只保留最新版本。</p>
       <div class="row-actions">
-        <button class="primary" data-act="inbound-save-queue" data-default="1" ${S.busy.saveInbound ? 'disabled' : ''}>创建计划并填写设备</button>
-        <button data-act="inbound-new-queue" ${S.busy.saveInbound ? 'disabled' : ''}>自定义计划</button>
+        <button class="primary" data-act="inbound-save-queue" data-default="1" ${S.busy.saveInbound ? 'disabled' : ''}>下一步 · 创建计划并添加设备</button>
       </div>
+      <details class="ib-settings"><summary>自定义云端目录或上传时间</summary>
+        <button data-act="inbound-new-queue" ${S.busy.saveInbound ? 'disabled' : ''}>自定义计划</button>
+      </details>
     </div>`;
   }
   const cards = items.map((it) => {
     const focused = S.inbound.focusJob === it.job_id;
+    const devices = it.devices || [];
+    const schedule = it.enabled ? (it.cron === '0 * * * *' ? '每小时整点' : describeCronExpr(it.cron)) : '已暂停';
     const st = it.stats || {};
     const snapshot = it.scan_at && !it.running && !st.scan_incomplete &&
       (st.scanned === 0 || st.initial_backlog > 0 || st.skipped === st.scanned);
     return `<div class="panel">
       <div class="inline" style="justify-content:space-between">
         <div class="inline">
-          <h2 style="margin:0">${esc(it.name)}</h2>
+          <h2 style="margin:0">计划 · ${esc(it.name)}</h2>
           ${st.scan_incomplete ? '<span class="badge bad">扫描不完整</span>' :
             it.last_run && !it.running && it.last_run.status !== 'success' ? '<span class="badge warn">上轮未全部成功</span>' :
-            !it.last_run ? '<span class="badge warn">尚未运行</span>' :
+            !devices.length && !it.running && !it.pending_deletions && !it.quarantined && !it.pressure
+              ? '<span class="badge">等待首次推送</span>' :
             inboundBadge(it.pressure, it.quarantined, it.pending_deletions)}
           ${it.running ? '<span class="badge run">运行中</span>' : ''}
           ${!it.enabled ? '<span class="badge warn">已停用</span>' : ''}
         </div>
         <div class="row-actions">
-          <button class="small primary" data-act="inbound-plan-open" data-id="${it.job_id}">${S.inbound.drafts.has(it.job_id) ? '继续设置脚本' : '生成备份脚本'}</button>
-          <button class="small" data-act="inbound-focus" data-id="${it.job_id}">${focused ? '收起' : '详情'}</button>
-          <button class="small" data-act="inbound-edit" data-id="${it.job_id}">编辑</button>
-          <button class="small" data-act="inbound-run" data-id="${it.job_id}" ${it.running ? 'disabled' : ''}>运行</button>
+          <button class="small primary" data-act="inbound-plan-open" data-id="${it.job_id}">${S.inbound.drafts.has(it.job_id) ? '继续设置脚本' : '添加设备 · 生成脚本'}</button>
+          <button class="small" data-act="inbound-focus" data-id="${it.job_id}">${focused ? '收起' : '设备管理'}</button>
+          <button class="small" data-act="inbound-edit" data-id="${it.job_id}">计划设置</button>
+          <button class="small" data-act="inbound-run" data-id="${it.job_id}" ${it.running ? 'disabled' : ''}>立即上传本计划</button>
         </div>
       </div>
-      <p class="hint">云端目录 · ${esc(it.remote_dir)}　剩余 · ${snapshot ? fmtBytes(it.backlog_bytes) : '待统计'}　隔离 ${it.quarantined} 个　待确认删除 ${it.pending_deletions} 条</p>
+      <p class="hint">NAS 上传 · ${esc(schedule)}　云端目录 · ${esc(it.remote_dir)}</p>
+      ${devices.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>设备名</th><th>最近成功上传</th><th>所属计划</th></tr></thead>
+        <tbody>${devices.map(d => `<tr><td><strong>${esc(d.name)}</strong></td>
+          <td>${esc(d.last_success || '暂无成功记录')}</td><td>${esc(it.name)}</td></tr>`).join('')}</tbody>
+      </table></div>` : '<p>在电脑上运行下载的脚本，再等待定时上传或点击「立即上传本计划」。NAS 扫描后会自动显示设备。</p>'}
+      ${it.quarantined || it.pending_deletions ? `<p class="warnbox">隔离 ${it.quarantined} 个 · 待确认删除 ${it.pending_deletions} 条，请在「设备管理」处理。</p>` : ''}
       ${it.pressure ? '<div class="warnbox">中转目录剩余空间不足，请检查磁盘空间。</div>' : ''}
       <details class="ib-settings"><summary>运行统计与路径</summary>
       <div class="kv">
@@ -1623,13 +1638,12 @@ function viewInbound() {
       ${focused ? `<div id="ib-detail">${viewInboundDetail()}</div>` : ''}
     </div>`;
   }).join('');
-  return sourcePanel + picker + `<div class="panel">
-    <div class="inline" style="justify-content:space-between;margin-bottom:12px">
-      <h2 style="margin:0">备份计划</h2>
-      ${newBtn}
-    </div>
-    <p class="hint">每台电脑使用一个独立脚本，可手动运行或注册系统定时任务。首次投递后，设备会自动出现在计划详情里。</p>
-  </div>` + cards;
+  const more = newBtn ? `<details class="panel ib-settings">
+    <summary>高级设置 · 多个备份计划</summary>
+    <p class="hint">添加电脑请用「添加设备」。只有需要单独的云端目录或上传时间时才需要另建计划。</p>
+    ${newBtn}
+  </details>` : '';
+  return newBtn ? cards + more + sourcePanel + picker : sourcePanel + picker + cards;
 }
 
 function viewInboundDetail() {
@@ -1708,7 +1722,7 @@ function newDevicePlan(jobId) {
 }
 
 function clientFile(p) {
-  return `quantumark-${p.jobId}-${p.result.device}.${p.platform === 'windows' ? 'ps1' : 'py'}`;
+  return `quantumark-${p.jobId}-${p.result.device}.${p.platform === 'windows' ? 'cmd' : 'py'}`;
 }
 
 function viewInboundPlan(job) {
@@ -1737,10 +1751,10 @@ function viewInboundPlan(job) {
       <h2 style="margin:0">${r ? '核对路径并下载脚本' : '填写设备与备份目录'}</h2>
       <button class="small" data-act="inbound-plan-pause" ${p.busy ? 'disabled' : ''}>暂存并返回计划</button>
     </div>
-    <p class="mono">${esc(job.name)} · ${esc(job.remote_dir)}</p>
+    <p>所属计划 · <strong>${esc(job.name)}</strong>　云端目录 · <span class="mono">${esc(job.remote_dir)}</span></p>
     ${!job.enabled || !job.cron ? '<p class="warnbox">计划未启用定时上传，请修改计划或手动运行。</p>' : ''}
     ${!r ? `<p>请将 NAS 上的中转目录通过 SMB 共享给这台电脑。默认目录是部署目录下的 inbox，${win ? '填写共享根路径' : '先挂载共享，再填写挂载点'}，无需拼接计划名和设备名。</p>
-    <p class="hint">每台电脑使用不同的设备名。脚本执行完即退出，首次推送后自动登记设备。</p>
+    <p class="hint">给这台电脑取一个唯一的设备名，无需再为它创建计划。</p>
     <fieldset ${p.busy ? 'disabled' : ''}>
     <div class="grid2">
       <div><label for="ip-os">操作系统</label><select id="ip-os">
@@ -1767,21 +1781,21 @@ function viewInboundPlan(job) {
     ${p.error ? `<div class="errbox">${esc(p.error)}</div>` : ''}` : `<div id="ip-output">
       <p>${esc(p.device)} · ${esc(p.mount)}</p>
       ${commands}${warnings}
-      <p class="hint">先${win ? '确认当前用户能访问共享' : '挂载共享并确认已安装 Python 3'}。下载到备份目录以外，在文件所在目录打开${win ? ' PowerShell' : '终端'}。</p>
+      <p class="hint">请将脚本保存到备份目录以外。${win ? '确认能访问共享后，双击 .cmd 即可推送一次，窗口会保留运行结果。' : '挂载共享并确认已安装 Python 3，在脚本所在目录打开终端。'}</p>
       <button class="primary" data-act="inbound-download">下载脚本 · ${esc(clientFile(p))}</button>
-      <p>${p.minutes ? `注册系统定时任务，每 ${p.minutes} 分钟推送一次` : '手动推送一次'}</p>
+      ${win && !p.minutes ? '' : `<p>${p.minutes ? `${win ? '在脚本所在目录打开 PowerShell，执行以下命令' : ''}注册系统定时任务，每 ${p.minutes} 分钟推送一次` : '手动推送一次'}</p>
       <div class="inline">
         <input id="ip-command" class="mono" aria-label="执行命令" readonly value="${esc(p.minutes ? run + install : run)}">
         <button data-act="copy" data-target="ip-command">复制命令</button>
-      </div>
+      </div>`}
       ${p.minutes ? `<details class="ib-settings"><summary>手动推送和取消定时</summary>
         <p>推送一次　<code>${esc(run)}</code></p>
         <p>取消定时任务　<code>${esc(run + remove)}</code></p>
       </details>` : ''}
-      <p class="hint">首次推送后设备会自动登记。推送成功只表示文件进入了共享目录，完成设置后可在计划详情核对上传结果。</p>
+      <p class="hint">电脑推送到共享后，回到「${esc(job.name)}」点击「立即上传本计划」或等待定时上传。</p>
       <div class="row-actions">
         <button data-act="inbound-plan-back">上一步 · 修改设备</button>
-        <button data-act="inbound-plan-close">完成并查看计划详情</button>
+        <button data-act="inbound-plan-close">完成并返回设备列表</button>
       </div>
     </div>`}
   </div>`;
@@ -1791,7 +1805,9 @@ function viewDests() {
   const rows = S.dests.map((d) => `<tr>
       <td>${esc(d.name)}</td>
       <td class="mono">${esc(d.address)}</td>
-      <td class="mono">${esc(d.root)}<div class="sortcell">${d.manifest_synced_at_text ? '清单已同步：' + esc(d.manifest_synced_at_text) : '清单尚未同步'}</div></td>
+      <td class="mono">${esc(d.root)}<div class="sortcell">${d.manifest_synced_at_text ? '清单已同步：' + esc(d.manifest_synced_at_text) : '清单尚未同步'}</div>
+        <div class="sortcell mono">${esc(d.manifest_remote_path || (d.root.replace(/\/+$/, '') + '/quantumark/config/quantumark-manifest.json'))}</div>
+        ${d.manifest_cleanup_hint ? `<div class="sortcell">${esc(d.manifest_cleanup_hint)}</div>` : ''}</td>
       <td>${esc(d.secret_masked)}</td>
       <td><div class="row-actions">
         <button class="small" data-act="probe" data-id="${d.id}" ${S.busy['probe-' + d.id] ? 'disabled' : ''}>${S.busy['probe-' + d.id] ? '测试中…' : '测试连接'}</button>
@@ -1810,7 +1826,8 @@ function viewDests() {
       </div>
       ${S.dests.length ? `<div class="table-wrap"><table><thead><tr><th>名称</th><th>CD2 地址</th><th>根路径 / 清单</th><th>凭据</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
         : '<p class="hint">还没有目的地。首版只支持 CD2，填好地址和 API Token 即可。</p>'}
-      <p class="hint">说明：备份管理器只认识 CD2 的地址和令牌，115 的读写都由 CD2 完成。点「同步清单」会把脱敏后的任务配置写入 <span class="mono">&lt;根路径&gt;/_quantumark/manifest.json</span>（不含密码与令牌），备份成功后也会按变更自动同步。</p>
+      <p class="hint">说明：备份管理器只认识 CD2 的地址和令牌，115 的读写都由 CD2 完成。点「同步清单」会把脱敏后的任务配置写入 <span class="mono">&lt;根路径&gt;/quantumark/config/quantumark-manifest.json</span>（不含密码与令牌），备份成功后也会按变更自动同步。根路径建议填备份根目录，例如 <span class="mono">/115open/backup</span>，清单与所有备份都在这里。清单请勿改名或删除，误删后点一次「同步清单」或下次同步会自动重建。</p>
+      <p class="hint"><span class="mono">&lt;根路径&gt;/quantumark/</span> 是 QuantumArk 保留目录：勿把用户备份放进去，也勿改名或删除其中内容（含 <span class="mono">config/</span>）。</p>
     </div>
     ${S.destForm ? viewDestForm() : ''}
     ${S.probe ? viewProbe() : ''}
@@ -1826,8 +1843,9 @@ function viewDestForm(inbound = false) {
     <div class="grid2">
       ${field('名称', 'd-name', f.name, 'nas-cd2')}
       ${field('CD2 地址', 'd-address', f.address, 'http://192.168.8.114:19798')}
-      ${field('根路径', 'd-root', f.root, '/115open')}
+      ${field('根路径', 'd-root', f.root, '/115open/backup')}
     </div>
+    <p class="hint">根路径建议填<strong>备份根目录</strong>，例如 <span class="mono">/115open/backup</span>：配置清单会写到 <span class="mono">&lt;根路径&gt;/quantumark/config/quantumark-manifest.json</span>，与所有备份同处一处。改根路径前请确认该目的地所有任务的远端目录都在新根路径之下（保存时会校验）；旧根路径下的清单不会被自动删除，会在改完后下一次同步时按记录清理或提示手工删除。</p>
     <div class="sep"></div>
     <label for="d-token">API Token（推荐）</label>
     <input id="d-token" type="password" value="${esc(S.destDraftSecrets.token || '')}" autocomplete="new-password" placeholder="${f.id && f.has_secret ? '已设置，留空不修改' : '在 CD2 网页 → 令牌管理里创建'}">
@@ -2085,7 +2103,7 @@ function viewRestore() {
   ` : `
     <div class="grid2">
       ${field('CD2 地址', 'r-address', r.address, 'http://192.168.8.114:19798')}
-      ${field('云端根路径', 'r-root', r.root, '/115open')}
+      ${field('云端根路径（建议填备份根目录，如 /115open/backup）', 'r-root', r.root, '/115open/backup')}
     </div>
     <label for="r-token">CD2 API Token（推荐，需包含列目录与读取权限）</label>
     <input id="r-token" type="password" value="${esc(S.restoreSecrets.token || '')}" autocomplete="new-password" placeholder="填 API Token（或留空改填下方 CD2 账号密码）">
@@ -2122,14 +2140,22 @@ function viewRestoreInspectStatus(ins) {
   const rep = ins.probe || {};
   const miss = ins.missing_restore_permissions || [];
   const m = ins.manifest;
+  const checked = (ins.manifest_checked || []).map((p) => `<span class="mono">${esc(p)}</span>`).join('、');
+  const legacy = ins.manifest_source === 'legacy' || ins.manifest_legacy_hit;
+  const err = ins.manifest_error;
+  const scanWarn = ins.scan_aborted
+    ? `<div class="warnbox" style="margin-top:8px">扫描剩余任务时遇到风控/限流，已提前停止（${esc(ins.scan_error || '')}）。已扫描到的结果仍可选择恢复，未扫描的任务请稍后重试或手动浏览。</div>`
+    : (ins.scan_error ? `<div class="warnbox" style="margin-top:8px">扫描任务时有错误：${esc(ins.scan_error)}</div>` : '');
   return `
     <div class="okbox" style="margin-top:12px">
       已连接 ${esc(rep.product || 'CloudDrive')} ${esc(rep.version || '')}，根路径 <span class="mono">${esc(ins.root)}</span> 正常。
     </div>
     ${miss.length ? `<div class="warnbox" style="margin-top:8px">令牌缺少恢复所需权限：<strong>${esc(miss.join('、'))}</strong>。请先在 CD2 网页 → 令牌管理里勾选对应权限，否则下载会失败。</div>` : ''}
     ${ins.manifest_found && m
-      ? `<div class="okbox" style="margin-top:8px">已发现云端配置清单（${esc(ins.manifest_path)}，更新时间 ${esc(fmtTime(m.updated_at))}，包含 ${(m.jobs || []).length} 个备份任务）。</div>`
-      : `<div class="warnbox" style="margin-top:8px">未在 <span class="mono">${esc(ins.manifest_path)}</span> 找到配置清单（旧备份或尚未同步过清单）。可点击上方「手动浏览云端目录」直接选择需要恢复的目录、归档包或 MySQL 转储。</div>`}
+      ? `<div class="okbox" style="margin-top:8px">已发现云端配置清单（${esc(ins.manifest_path)}${legacy ? '，旧位置，下次同步清单后迁移' : ''}，更新时间 ${esc(fmtTime(m.updated_at))}，包含 ${(m.jobs || []).length} 个备份任务）。</div>`
+      : `<div class="warnbox" style="margin-top:8px">未找到配置清单。已检查：${checked || esc(ins.manifest_path)}。${err ? `失败原因：${esc(err)}。` : ''}
+        可能原因：旧备份或尚未同步过清单；若备份根目录是当前根路径的子目录（如 <span class="mono">${esc((ins.root || '').replace(/\/+$/, ''))}/backup</span>），请把「云端根路径」改成那个备份根目录后重试（清单与备份都在那里）。也可点击上方「手动浏览云端目录」直接选择需要恢复的目录、归档包或 MySQL 转储。</div>`}
+    ${scanWarn}
   `;
 }
 
@@ -2394,6 +2420,7 @@ function viewRestoreRuns() {
       <td class="error-cell" title="${esc(r.error || '')}">${esc(r.error ? truncateText(r.error, 40) : '—')}</td>
       <td><div class="row-actions">
         <button class="small" data-act="open-restore-log" data-id="${r.id}">日志</button>
+        ${!r.active && st.imported_job_ids && st.imported_job_ids.length ? `<button class="small" data-act="restore-enable-candidates" data-id="${r.id}">核对后一键启用</button>` : ''}
         ${r.active ? `<button class="small danger" data-act="stop-restore" data-id="${r.id}">停止</button>` : ''}
       </div></td>
     </tr>`;
@@ -2418,7 +2445,41 @@ function viewRestoreRuns() {
     ${runs.length
       ? `<div class="table-wrap"><table><thead><tr><th>#</th><th>状态</th><th>来源</th><th>进度</th><th>开始时间</th><th>说明</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
       : '<p class="hint">还没有恢复记录。</p>'}
-  </div>${logBox}`;
+  </div>${viewRestoreEnablePanel()}${logBox}`;
+}
+
+function viewRestoreEnablePanel() {
+  const p = S.restore.enablePanel;
+  if (!p) return '';
+  const att = p.attention || [];
+  const jobs = p.jobs || [];
+  const enableRows = jobs.map((j) => {
+    const reasons = j.reasons || [];
+    const can = !!j.can_enable;
+    return `<tr>
+      <td>${can ? `<input type="checkbox" class="r-enable-job" value="${j.id}" checked>` : ''}</td>
+      <td>${esc(j.name || '')}${j.enabled ? ' <span class="badge">已启用</span>' : ''}</td>
+      <td class="mono">${esc(j.remote_dir || '')}</td>
+      <td>${j.enabled ? '已在启用状态' : (reasons.length ? `<span class="badge warn">待处理</span> ${esc(reasons.join('；'))}` : '可启用')}</td>
+    </tr>`;
+  }).join('');
+  const attRows = att.map((a) => `<div class="kv" style="margin:4px 0"><div>${esc(a.job_name)}</div><div>${a.missing_mysql_password ? `缺数据库密码${a.mysql_host ? `（连接 ${esc(a.mysql_host)}:${esc(String(a.mysql_port || 3306))} 用户 ${esc(a.mysql_user || '')}）` : ''}` : ''}${a.remote_dir_outside_root ? ` · 远端目录 ${esc(a.remote_dir)} 不在新根路径下` : ''}${(a.reasons || []).length ? ' · ' + esc(a.reasons.join('；')) : ''}</div></div>`).join('');
+  const enableCount = jobs.filter((j) => j.can_enable).length;
+  return `<div class="panel" style="margin-top:12px">
+    <div class="inline" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+      <div>
+        <h3 style="margin:0">核对后一键启用已还原任务（恢复 #${p.restore_id}）</h3>
+        <div class="hint">仅列出本次恢复实际创建的任务；只启用没有待确认项的任务。有问题的任务请在任务页逐个处理后再启用。${p.cooldown_until ? `<span class="badge bad">风控冷却至 ${esc(p.cooldown_until)}</span>` : ''}</div>
+      </div>
+      <button class="small" data-act="restore-enable-close">关闭</button>
+    </div>
+    ${p.attention && p.attention.length ? `<div class="warnbox" style="margin-top:8px"><strong>需要补填凭据 / 处理的项：</strong>${attRows}</div>` : ''}
+    ${enableRows
+      ? `<div class="table-wrap"><table><thead><tr><th></th><th>任务</th><th>远端目录</th><th>核对</th></tr></thead><tbody>${enableRows}</tbody></table></div>`
+      : '<p class="hint">本次恢复没有创建新任务。</p>'}
+    ${enableCount ? `<p class="hint">提示：启用前请先确认任务源目录已就绪、容器挂载范围正确、目标目录可写。启用只改变启用状态，不会立即运行；首次运行仍按定时/手动触发规则。</p>
+      <button class="primary" data-act="restore-enable-confirm">启用勾选的任务（${enableCount}）</button>` : ''}
+  </div>`;
 }
 
 async function loadRestoreRuns() {
@@ -3108,6 +3169,33 @@ const actions = {
     }
   },
 
+  async 'restore-enable-candidates'(elm) {
+    const id = Number(elm.dataset.id);
+    try {
+      const res = await api(`/restore/runs/${id}/enable-candidates`);
+      S.restore.enablePanel = Object.assign({ restore_id: id }, res);
+    } catch (e) { toast(e.message, true); }
+    render();
+  },
+
+  'restore-enable-close'() { S.restore.enablePanel = null; render(); },
+
+  async 'restore-enable-confirm'() {
+    const p = S.restore.enablePanel;
+    if (!p) return;
+    const ids = Array.from(document.querySelectorAll('.r-enable-job:checked')).map((el) => Number(el.value));
+    if (!ids.length) { toast('请先勾选要启用的任务', true); return; }
+    if (!confirm(`确认启用这 ${ids.length} 个已还原任务？\n\n启用前请确认：源目录已就绪、挂载范围正确、目标目录可写。启用只改变启用状态，不会立即运行。`)) return;
+    try {
+      const res = await api(`/restore/runs/${p.restore_id}/enable`, 'POST', { job_ids: ids });
+      toast(`已启用 ${(res.enabled || []).length} 个任务${(res.refused || []).length ? `，${res.refused.length} 个被拒绝` : ''}`);
+      const res2 = await api(`/restore/runs/${p.restore_id}/enable-candidates`);
+      S.restore.enablePanel = Object.assign({ restore_id: p.restore_id }, res2);
+      await loadAll();
+    } catch (e) { toast(e.message, true); }
+    render();
+  },
+
   async 'restore-start'() {
     if (S.busy.restoreStart) return;
     snapshotRestoreForm();
@@ -3331,7 +3419,7 @@ const actions = {
     S.inbound.form = {
       id: null, name: '', enabled: true,
       destination_id: d ? d.id : 0,
-      remote_dir: d ? d.root + '/backup/inbox' : '',
+      remote_dir: d ? inboundRemoteRoot(d) : '',
       autoRemote: true,
       cron: '0 * * * *', subdir: '', exclude: [],
       inbound: inboundDefaults(),
@@ -3506,7 +3594,7 @@ const actions = {
   'inbound-download'() {
     const p = S.inbound.plan;
     if (!p?.result) return;
-    const script = p.platform === 'windows' ? '\uFEFF' + p.result.script : p.result.script;
+    const script = p.result.script;
     const link = document.createElement('a');
     link.href = URL.createObjectURL(new Blob([script], { type: 'application/octet-stream' }));
     link.download = clientFile(p);
@@ -3531,11 +3619,11 @@ const actions = {
     const p = S.inbound.plan;
     if (!p.downloaded && !confirm('还没有下载脚本。完成后会清除本次填写的设备和目录，确定继续？')) return;
     S.inbound.plan = null;
-    S.inbound.focusJob = p.jobId;
+    S.inbound.focusJob = null;
     S.inbound.detail = null;
     await loadInbound();
     render();
-    document.getElementById('ib-detail')?.scrollIntoView({ block: 'start' });
+    document.querySelector(`[data-act="inbound-plan-open"][data-id="${p.jobId}"]`)?.scrollIntoView({ block: 'center' });
   },
   async 'inbound-plan-generate'(elm) {
     if (!S.inbound.plan || S.inbound.plan.busy) return;
@@ -3915,7 +4003,6 @@ window.addEventListener('beforeunload', (ev) => {
 });
 
 document.addEventListener('input', (ev) => {
-  if (ev.target.id === 'iq-name') suggestRemote();
   if (ev.target.id === 'iq-remote' && S.inbound.form) S.inbound.form.autoRemote = !ev.target.value;
   if (ev.target && ['ip-device', 'ip-mount', 'ip-sources'].includes(ev.target.id) && S.inbound.plan) {
     snapshotInboundPlanForm();

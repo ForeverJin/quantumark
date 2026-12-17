@@ -19,7 +19,7 @@
 - **运行记录**：每轮的统计与完整日志，可在网页里看；失败会带上原因
 - **上传校验**：只核对大小（不计算 SHA1）；先传临时名、校验通过再改成正式名，旧版本在此之前一直保留
 - **风控保护**：全局串行、文件/列目录/删除最小间隔、连续失败次数上限、触发风控后自动冷却
-- **灾难恢复**：网页内「灾难恢复」向导 + 云端脱敏配置清单同步（`<根路径>/_quantumark/manifest.json`，不含密码/令牌），本地数据与 `/data` 全部丢失后，在新实例上填 CD2 连接即可一键还原任务配置、目录镜像、归档包与 MySQL 逻辑转储
+- **灾难恢复**：网页内「灾难恢复」向导 + 云端脱敏配置清单同步（`<根路径>/quantumark/config/quantumark-manifest.json`，不含密码/令牌），本地数据与 `/data` 全部丢失后，在新实例上填 CD2 连接即可一键还原任务配置、目录镜像、归档包与 MySQL 逻辑转储
 - **目的地可扩展**：代码里是 `Destination` trait，首版实现 CD2
 
 ## 快速开始
@@ -47,15 +47,17 @@ services:
     cap_drop: [ALL]
     cap_add: [CHOWN]
     security_opt: ["no-new-privileges:true"]
+    environment:
+      QM_INBOUND_DIR: ${QM_UPLOAD_DIR_MOUNT:-${QM_UPLOAD_DIR:-/upload}}
     volumes:
       - ./data:/data
-      - ${QM_UPLOAD_DIR:-./inbox}:/upload
+      - ${QM_UPLOAD_DIR:-./inbox}:${QM_UPLOAD_DIR_MOUNT:-${QM_UPLOAD_DIR:-/upload}}:rw
       - ${QM_RESTORE_DIR:-./restore}:/restore
     command:
       - sh
       - -ec
       - |
-        for dir in /data /upload /restore; do
+        for dir in /data "$$QM_INBOUND_DIR" /restore; do
           if [ "$$(stat -c %u "$$dir")" = 0 ] && entries=$$(ls -A "$$dir") && [ -z "$$entries" ]; then
             chown "${QM_UID:-1000}:${QM_GID:-1000}" "$$dir"
           fi
@@ -307,7 +309,6 @@ Linux / macOS / Windows ──SMB 推送──> NAS 部署目录下的 inbox
 
 ```ini
 QM_UPLOAD_DIR=/srv/smb/quantumark-inbox
-QM_UPLOAD_DIR_MOUNT=/upload
 QM_SMB_SHARE='\\nas\quantumark-inbox'
 ```
 
@@ -317,9 +318,9 @@ QM_SMB_SHARE='\\nas\quantumark-inbox'
 
 进入「多设备备份」后，按页面顶部的三个步骤操作。
 
-1. **备份位置**。检查接收存储是否已就绪。未配置 CD2 时，点「配置 CD2 目的地」在当前页填写并保存。核对目的地和云端目录，点「创建计划并填写设备」，默认每小时上传到目的地下的 `backup/inbox/多设备备份`。需要调整目录或时间时选「自定义计划」。后续电脑可直接在已有计划上点「生成备份脚本」。
+1. **备份位置**。检查接收存储是否已就绪。未配置 CD2 时，点「配置 CD2 目的地」在当前页填写并保存。核对目的地和云端目录，点「下一步 · 创建计划并添加设备」，默认每小时上传到目的地下的 `backup/<设备名>/`。例如设备 `pc-test` 的 `D:\Photos` 会上传到 `/115open/backup/pc-test/D/Photos`。计划名只用于区分本地投递队列。多个计划共用同一云端目录时，设备名须互不重复。需要调整目录或时间时展开「自定义云端目录或上传时间」。后续电脑直接在已有计划上点「添加设备 · 生成脚本」。只有需要不同的上传时间或目的地时，才在「高级设置 · 多个备份计划」里另建计划。
 2. **设备与目录**。核对操作系统，给每台电脑填写唯一设备名。Windows 填写 UNC 共享根，macOS/Linux 先挂载共享并填写实际挂载点。每行填写一个源目录，选择手动执行或定时推送（默认每 30 分钟），点「下一步 · 核对路径」。
-3. **下载与执行**。核对路径后将脚本下载到备份目录和共享以外，在脚本所在目录执行页面提供的命令。直接运行只推送一次，注册定时任务后由系统调用脚本。首次推送后设备自动登记，点「完成并查看计划详情」检查上传结果。
+3. **下载与执行**。核对路径后将脚本下载到备份目录和共享以外。Windows 双击下载的单个 `.cmd` 文件即可推送一次，窗口会保留结果，按任意键关闭。macOS/Linux 在脚本所在目录执行页面提供的命令。需要定时推送时，单独执行注册命令。点「完成并返回设备列表」，等待定时上传或点击「立即上传本计划」。NAS 扫描到文件后会自动登记设备，列表显示所属计划和最近成功上传时间。
 
 可用「上一步」修改设置，或点「暂存并返回计划」，稍后在同一计划点「继续设置脚本」。每个计划可暂存一份设备草稿，仅保留在当前网页内存中。刷新浏览器、关闭网页或退出登录后草稿会清除，已保存的计划仍在。
 
@@ -327,13 +328,14 @@ QM_SMB_SHARE='\\nas\quantumark-inbox'
 
 | 系统 | 推送一次 | 注册定时 | 取消定时 |
 | --- | --- | --- | --- |
-| Windows PowerShell | `.\quantumark-1-pc.ps1` | 加 `-Install` | 加 `-Uninstall` |
+| Windows | 双击 `quantumark-1-pc.cmd` | PowerShell 执行 `.\quantumark-1-pc.cmd -Install` | `.\quantumark-1-pc.cmd -Uninstall` |
 | macOS / Linux（Python 3） | `python3 quantumark-1-pc.py` | 加 `--install` | 加 `--uninstall` |
 
 定时任务使用当前用户的 Windows 任务计划程序、macOS LaunchAgent 或 Linux systemd 用户定时器。运行时共享必须可访问。安装目录在 Windows 的 `%LOCALAPPDATA%\Quantumark\Quantumark-1-pc` 或其他系统的 `~/.local/share/quantumark/quantumark-1-pc`。可将单独下载的回执配置私密保存为该目录下的 `receipt.json`。取消定时保留脚本和增量清单。修改配置时先取消旧任务，再移走旧安装脚本并重新安装。
 
 ### 运行与删除
 
+   - **首次推送前**：新计划尚无设备、队列子目录尚未创建且父目录可读时，运行日志提示等待首次推送。已登记设备的队列目录丢失时仍会报错。
    - **设备**：队列子目录下第一层目录名就是设备名。首次出现会自动登记，但要到「多设备备份」
      页点 **允许自动删除云端文件** 之后，这台设备写的删除标记才会被执行（否则一律等人确认）
    - **删除**：客户端的 `.qm-delete` 先落库成账本再执行；只删「索引里有 + 在本任务目录下 +
@@ -523,11 +525,15 @@ Windows 等价写法：`-Queue jin-nas`、`-ReceiptConfig <路径>`、`-Interval
 ### 方式一：网页「灾难恢复」向导（推荐）
 
 1. **云端配置清单（平时自动维护）**：
-   - 备份任务成功后，程序会自动把脱敏后的目的地、任务与策略清单增量同步到 `<根路径>/_quantumark/manifest.json`（也可在「目的地」页点 **同步清单** 立即上传）。
+   - 备份任务成功后，程序会自动把脱敏后的目的地、任务与策略清单增量同步到 `<根路径>/quantumark/config/quantumark-manifest.json`（也可在「目的地」页点 **同步清单** 立即上传）。
    - 清单**绝不包含**任何 CD2 令牌、CD2 密码、MySQL 密码或 `age` 私钥。
+   - **存放约定**：清单由目的地根路径推导，推荐的根路径是**备份根目录**（如 `/115open/backup`），此时清单位于 `/115open/backup/quantumark/config/quantumark-manifest.json`，与所有备份同处一处。`<根路径>/quantumark/` 是 QuantumArk 保留目录（`config/` 放配置，未来其它 QuantumArk 数据也可放其下），请不要把用户备份放进去，也不要手工改名或删除其中的内容。清单被误删后点一次「同步清单」或下次同步会自动重建。
+   - **旧位置兼容与迁移**：旧版本写在 `<根路径>/_quantumark/manifest.json` 的清单仍会被读取（界面标注“旧位置，下次同步后迁移”），但不会自动向上级目录探测。从旧版本升级、或把目的地根路径从 `/115open` 改为 `/115open/backup` 时，建议顺序：先在原根路径点一次「同步清单」→ 在目的地编辑页改根路径为 `/115open/backup`（保存时会校验该目的地所有任务的远端目录都在新根路径之下）→ 再点一次「同步清单」→ 确认新文件存在 → 手工删除旧的 `/115open/_quantumark/`（或空目录由手动同步清理，界面会给出完整路径提示）。
 2. **新实例一键恢复**：
    - 打开网页（空实例仪表盘直接有「从云盘灾难恢复」入口，或点侧栏「灾难恢复」）。
-   - **连接云盘**：填写 `CD2 地址`、`根路径`（如 `/115open`）和 `API Token`（需含「列目录」与「读取」权限），点 **连接并扫描云端备份**。
+   - **连接云盘**：填写 `CD2 地址`、`根路径`（建议填备份根目录，如 `/115open/backup`，清单与所有备份都在这里）和 `API Token`（需含「列目录」与「读取」权限），点 **连接并扫描云端备份**。若没找到清单，界面会列出已检查的候选路径与原因，并提示可把根路径改成备份根目录；「手动浏览云端目录」始终可用。
+   - 扫描遇到风控/限流会立即停止剩余任务并提示（不会继续放大请求）；清单损坏时应可用手动浏览继续恢复。
+   - **凭据须另行保管**：云端清单不含 CD2 Token、MySQL 密码和 `age` 私钥。灾前请把管理员密码（或 `QM_ADMIN_PASSWORD` / 获取设置码的方法）、CD2 Token、MySQL 密码、`age` 私钥单独妥善保存；`age` 私钥丢失则加密归档/转储无法解密。
    - **选择恢复内容**：
      - 检测到云端清单后，自动列出所有可恢复的任务以及归档 / MySQL 各库的历史版本（默认选中最新）；可勾选「同时还原 QuantumArk 目的地与任务配置」（还原后的任务**默认停用定时调度**，防止空目录误运行）。
      - 若是旧备份尚无清单，可直接点「手动浏览云端目录」逐层选择目录镜像、`.tar.zst[.age]` 归档或按 MySQL 多库扫描目录。

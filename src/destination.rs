@@ -266,6 +266,17 @@ pub trait Destination: Send + Sync {
     ) -> Result<u64, DestError>;
 }
 
+/// 路径 `path` 是否等于 `root` 或位于其下（按路径段边界判断，`/115open/backup2` 不算在
+/// `/115open/backup` 下）。
+pub fn path_within_root(path: &str, root: &str) -> bool {
+    let p = path.trim().trim_end_matches('/');
+    let r = root.trim().trim_end_matches('/');
+    if r.is_empty() {
+        return false;
+    }
+    p == r || p.starts_with(&format!("{r}/"))
+}
+
 /// 拼接 CD2 路径。parent 的末尾斜杠会被吃掉。
 pub fn join_path(parent: &str, name: &str) -> String {
     format!("{}/{}", parent.trim_end_matches('/'), name)

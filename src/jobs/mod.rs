@@ -354,6 +354,20 @@ pub fn remote_path_of(remote_dir: &str, rel: &str) -> String {
     join_path(remote_dir, rel)
 }
 
+/// 任务所属目的地的根路径（查不到时 None）。
+pub fn destination_root(store: &Store, job_id: i64) -> Option<String> {
+    let job = store.get_job(job_id).ok().flatten()?;
+    let dest = store.get_destination(job.destination_id).ok().flatten()?;
+    dest.config().ok().map(|c| c.root)
+}
+
+/// 该远端路径是否位于任务目的地的 `<root>/quantumark/` 保留子树内。
+pub fn is_reserved_target(store: &Store, job_id: i64, remote_path: &str) -> bool {
+    destination_root(store, job_id)
+        .map(|root| crate::manifest::is_reserved_path(&root, remote_path))
+        .unwrap_or(false)
+}
+
 // ---------- 各任务共用的步骤 ----------
 
 /// 清理上次中断留下的 .bmpart 临时文件。

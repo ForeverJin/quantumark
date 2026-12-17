@@ -115,7 +115,7 @@ web (axum)  ──enqueue──>  Runner（单工作协程，全局串行）
 | `src/destination.rs` | `Destination` trait、`DestError` 分类、路径工具；新目的地实现这个 trait 并在 `runner.rs` 按 `kind` 构造 |
 | `src/cd2/client.rs` | 鉴权（Token 直用 / 账号密码换 JWT 并自动重取）、`Gate` 限速、错误分类、流式写入 |
 | `src/cd2/destination.rs` | 上传流程编排、等待 CD2 传完（读 CD2 本地任务列表，不走 115）、`probe` / 自检读回 |
-| `src/manifest.rs` | 云端脱敏配置清单（`<root>/_quantumark/manifest.json`）增量同步、读取与安全导入（新任务默认停用；换机迁移时可改写新导入任务的源目录 / 数据库地址） |
+| `src/manifest.rs` | 云端脱敏配置清单（`<root>/quantumark/config/quantumark-manifest.json`）增量同步、读取与安全导入（新任务默认停用；换机迁移时可改写新导入任务的源目录 / 数据库地址） |
 | `src/jobs/` | `mod.rs` 公共设施（扫描、`RunCtx`、目录缓存、保留份数）+ 各任务与灾难恢复引擎（`restore.rs`、`SinkPipeline`）+ 入站纯逻辑与多根目录脚本渲染（`inbound.rs`）+ `fake.rs` |
 | `src/web/` | axum 路由、Cookie 会话 + CSRF 头校验、JSON 接口、内嵌界面（`ui/`） |
 | `proto/clouddrive.proto` | CD2 官方 proto，升级时整份替换并用 `--cd2-check` + 自检确认兼容 |

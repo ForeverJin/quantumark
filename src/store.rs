@@ -579,6 +579,21 @@ impl Store {
         Ok(())
     }
 
+    /// 只切换任务的启用状态（「核对后一键启用」用；不改其它字段、不触发运行）。
+    pub fn set_job_enabled(&self, id: i64, enabled: bool) -> Result<(), String> {
+        let conn = self.lock();
+        let changed = conn
+            .execute(
+                "UPDATE jobs SET enabled=?1, updated_at=?2 WHERE id=?3",
+                params![enabled as i64, now(), id],
+            )
+            .map_err(|e| format!("更新任务启用状态失败: {e}"))?;
+        if changed == 0 {
+            return Err(format!("任务不存在: {id}"));
+        }
+        Ok(())
+    }
+
     pub fn delete_job(&self, id: i64) -> Result<(), String> {
         let conn = self.lock();
         conn.execute("DELETE FROM files WHERE job_id = ?1", params![id])

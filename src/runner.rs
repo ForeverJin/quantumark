@@ -349,10 +349,20 @@ impl Runner {
                 )
                 .await
                 {
-                    Ok((true, rec)) => {
-                        ctx.info(format!("已自动同步配置清单到云端 {}", rec.remote_path))
+                    Ok(out) => {
+                        if out.uploaded {
+                            ctx.info(format!(
+                                "已自动同步配置清单到云端 {}",
+                                out.record.remote_path
+                            ));
+                        }
+                        if let Some(hint) = &out.record.cleanup_hint {
+                            ctx.warn(format!("配置清单旧文件/目录清理：{hint}"));
+                        }
+                        if let Some(w) = &out.warning {
+                            ctx.warn(format!("自动同步配置清单：{w}"));
+                        }
                     }
-                    Ok((false, _)) => {}
                     Err(e) => {
                         ctx.warn(format!("自动同步配置清单到云端失败（不影响本次备份）：{e}"))
                     }

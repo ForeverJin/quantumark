@@ -34,6 +34,14 @@ pub struct FakeDest {
     pub deletes: Mutex<Vec<String>>,
     pub downloads: Mutex<Vec<String>>,
     pub list_calls: AtomicU64,
+    /// stat / ensure_dir / read_small 调用次数（测试断言用）
+    pub stat_calls: AtomicU64,
+    pub ensure_dir_calls: AtomicU64,
+    pub read_calls: AtomicU64,
+    /// 路径含该子串时 stat 返回风控错误
+    pub risk_stat_on: Mutex<Option<String>>,
+    /// 模拟 CD2 行为：父目录不存在时 stage_upload 返回 NotFound（需先 ensure_dir）
+    pub require_parent_dir: std::sync::atomic::AtomicBool,
 }
 
 impl FakeDest {
@@ -144,6 +152,12 @@ impl Destination for FakeDest {
     }
 
     async fn stat(&self, path: &str) -> Result<Option<RemoteEntry>, DestError> {
+        self.stat_calls.fetch_add(1, Ordering::Relaxed);
+        if let Some(pat) = self.risk_stat_on.lock().unwrap().clone() {
+            if path.contains(&pat) {
+                return Err(DestError::RiskControl("770004".to_string()));
+            }
+        }
         if let Some(content) = self.files.lock().unwrap().get(path) {
             return Ok(Some(RemoteEntry {
                 name: split_path(path).1,
@@ -166,6 +180,7 @@ impl Destination for FakeDest {
     }
 
     async fn ensure_dir(&self, path: &str) -> Result<(), DestError> {
+        self.ensure_dir_calls.fetch_add(1, Ordering::Relaxed);
         self.ensure_parents(path.trim_end_matches('/'));
         Ok(())
     }
@@ -212,6 +227,11 @@ impl Destination for FakeDest {
             }
         }
         let (dir, name) = split_path(req.dst_path);
+        if self.require_parent_dir.load(Ordering::Relaxed)
+            && !self.dirs.lock().unwrap().contains(&dir)
+        {
+            return Err(DestError::NotFound(format!("父目录不存在: {dir}")));
+        }
         self.ensure_parents(&dir);
         // 阶段一只写临时名，正式名留到结算时才出现（和 CD2 的行为一致）
         let temp_path = crate::destination::join_path(&dir, &format!("{name}.bmpart"));
@@ -298,6 +318,7 @@ impl Destination for FakeDest {
     }
 
     async fn read_small(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, DestError> {
+        self.read_calls.fetch_add(1, Ordering::Relaxed);
         match self.content(path) {
             Some(c) if c.len() <= max_bytes => Ok(c),
             Some(_) => Err(DestError::Other("超过读取上限".to_string())),

@@ -1,9 +1,13 @@
 # 默认推送一次。-Install 安装定时任务，-Uninstall 仅取消定时。
 param([switch]$Install, [switch]$Uninstall, [string]$ReceiptConfig)
 $ErrorActionPreference = 'Stop'
-$config = @'
-__CONFIG__
-'@ | ConvertFrom-Json
+# 配置是 UTF-8 JSON 的十六进制编码，兼容 Windows PowerShell 5.1。
+$hex = '__CONFIG__'
+$bytes = [byte[]]::new($hex.Length / 2)
+for ($i = 0; $i -lt $bytes.Length; $i++) {
+    $bytes[$i] = [Convert]::ToByte($hex.Substring(2 * $i, 2), 16)
+}
+$config = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
 $name = 'Quantumark-' + $config.key
 $dir = Join-Path $env:LOCALAPPDATA "Quantumark\$name"
 $runner = Join-Path $dir 'device.ps1'
@@ -37,12 +41,18 @@ __CLIENT__
 $temp = Join-Path ([IO.Path]::GetTempPath()) ("qm-" + [guid]::NewGuid() + ".ps1")
 $code = 0
 try {
-    [IO.File]::WriteAllText($temp, $client, [Text.UTF8Encoding]::new($true))
+    # 内嵌脚本本身带 BOM，写入时仅保留编码器生成的一个。
+    [IO.File]::WriteAllText($temp, $client.TrimStart([char]0xFEFF), [Text.UTF8Encoding]::new($true))
     foreach ($item in $config.sources) {
         & $temp -Source $item.src -Subdir $item.subdir -Dest $config.mount -Queue $config.queue -Client $config.device -ReceiptConfig $ReceiptConfig
         $code = [Math]::Max($code, [int]$LASTEXITCODE)
     }
 } finally {
     Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue
+}
+if ($code -eq 0) {
+    Write-Host '推送完成。请在「多设备备份」中查看云端上传结果。' -ForegroundColor Green
+} else {
+    Write-Host '推送未完成，请查看上方的错误信息。' -ForegroundColor Red
 }
 exit $code

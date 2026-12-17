@@ -260,6 +260,9 @@ pub fn validate_device_name(name: &str) -> Result<(), String> {
     if name == "." || name == ".." {
         return Err("设备名不能是 . 或 ..".into());
     }
+    if name == crate::manifest::RESERVED_DIR_NAME {
+        return Err("设备名 quantumark 是 QuantumArk 保留目录名，请换一个名称".into());
+    }
     if !name
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -434,9 +437,14 @@ pub fn windows_share(raw: &str) -> Result<String, String> {
 pub fn device_script(windows: bool, config: &serde_json::Value) -> String {
     let encoded = hex::encode(config.to_string());
     if windows {
-        include_str!("../../scripts/client-push/device.ps1.in")
+        let script = include_str!("../../scripts/client-push/device.ps1.in")
             .replace("__CONFIG__", &encoded)
-            .replace("__CLIENT__", include_str!("../../scripts/client-push/qm_push.ps1"))
+            .replace("__CLIENT__", include_str!("../../scripts/client-push/qm_push.ps1"));
+        // 批处理入口必须从首字节开始，使用 Windows 换行，内嵌脚本按 UTF-8 读取。
+        include_str!("../../scripts/client-push/device.cmd.in")
+            .replace("__SCRIPT__", &script)
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n")
     } else {
         include_str!("../../scripts/client-push/device.py.in")
             .replace("__CONFIG__", &encoded)
@@ -723,6 +731,9 @@ mod tests {
             assert!(validate_device_name(bad).is_err(), "{bad:?} 应该被拒绝");
         }
         assert!(validate_device_name(&"a".repeat(65)).is_err());
+        // quantumark 是 QuantumArk 保留目录名
+        let err = validate_device_name("quantumark").unwrap_err();
+        assert!(err.contains("保留"), "{err}");
     }
 
     #[test]

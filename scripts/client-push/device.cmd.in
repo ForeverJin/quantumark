@@ -1,0 +1,16 @@
+@echo off
+setlocal DisableDelayedExpansion
+set "QM_SCRIPT=%~f0"
+set "QM_MODE=push"
+if /i "%~1"=="-Install" set "QM_MODE=install"
+if /i "%~1"=="-Uninstall" set "QM_MODE=uninstall"
+if not "%~1"=="" if "%QM_MODE%"=="push" exit /b 2
+echo QuantumArk - %QM_MODE%
+powershell.exe -NoLogo -NoProfile -Command "$ErrorActionPreference='Stop'; $file=[IO.File]::ReadAllText($env:QM_SCRIPT); $body=($file -split '(?m)^:QM_POWERSHELL\r?\n',2)[1]; $tmp=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()+'.ps1'); try { [IO.File]::WriteAllText($tmp,$body,[Text.UTF8Encoding]::new($true)); $global:LASTEXITCODE=0; & $tmp -Install:($env:QM_MODE -eq 'install') -Uninstall:($env:QM_MODE -eq 'uninstall'); $rc=$LASTEXITCODE } finally { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }; exit $rc"
+set "QM_RC=%ERRORLEVEL%"
+echo.
+if not "%QM_RC%"=="0" echo QuantumArk - ERROR %QM_RC%
+if "%QM_MODE%"=="push" pause
+exit /b %QM_RC%
+:QM_POWERSHELL
+__SCRIPT__

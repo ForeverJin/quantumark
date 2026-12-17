@@ -404,6 +404,27 @@ pub struct RestoreStats {
     /// 回填到备份任务索引的文件数（之后首次备份不必再做云端认领）
     #[serde(default)]
     pub files_indexed: u64,
+    /// 本次恢复实际创建的任务 ID 列表（「核对后一键启用」只作用于这些任务）
+    #[serde(default)]
+    pub imported_job_ids: Vec<i64>,
+    /// 导入任务时的待确认项（缺密码、远端目录不在新根路径下等）
+    #[serde(default)]
+    pub attention: Vec<RestoreAttention>,
+}
+
+/// 恢复导入任务的待确认项（脱敏：不含凭据，仅位置与原因）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RestoreAttention {
+    pub job_id: i64,
+    pub job_name: String,
+    pub source: Option<String>,
+    pub missing_mysql_password: bool,
+    pub remote_dir_outside_root: bool,
+    pub remote_dir: String,
+    pub mysql_host: Option<String>,
+    pub mysql_port: Option<u16>,
+    pub mysql_user: Option<String>,
+    pub reasons: Vec<String>,
 }
 
 impl RestoreStats {

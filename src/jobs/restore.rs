@@ -124,6 +124,9 @@ pub struct RestoreItemSummary {
     pub label: String,
     pub remote: String,
     pub target: String,
+    /// 加密备份（.age）：恢复时需要 age 私钥
+    #[serde(default)]
+    pub encrypted: bool,
 }
 
 impl RestorePlan {
@@ -148,6 +151,7 @@ impl RestorePlan {
                         label: label.clone(),
                         remote,
                         target: target_dir.clone(),
+                        encrypted: false,
                     }
                 }
                 RestoreItem::Archive {
@@ -164,6 +168,7 @@ impl RestorePlan {
                     label: label.clone(),
                     remote: remote_file.clone(),
                     target: target_dir.clone(),
+                    encrypted: remote_file.ends_with(".age"),
                 },
                 RestoreItem::MysqlDump {
                     label,
@@ -177,6 +182,7 @@ impl RestorePlan {
                     label: label.clone(),
                     remote: remote_file.clone(),
                     target: format!("{host}:{port}/{database}"),
+                    encrypted: remote_file.ends_with(".age"),
                 },
             })
             .collect();
@@ -202,6 +208,8 @@ struct RestoreCtxInner {
     stats: Mutex<RestoreStats>,
     log: Mutex<std::fs::File>,
     store: Option<Arc<Store>>,
+    /// 导入任务时记录的待确认项（恢复完成后供「核对后一键启用」复核）
+    attention: Mutex<Vec<manifest::ImportAttention>>,
 }
 
 impl RestoreCtx {
@@ -220,8 +228,24 @@ impl RestoreCtx {
                 stats: Mutex::new(RestoreStats::default()),
                 log: Mutex::new(log_file),
                 store,
+                attention: Mutex::new(Vec::new()),
             }),
         }
+    }
+
+    pub fn set_attention(&self, attention: Vec<manifest::ImportAttention>) {
+        if let Ok(mut a) = self.inner.attention.lock() {
+            *a = attention;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn attention_snapshot(&self) -> Vec<manifest::ImportAttention> {
+        self.inner
+            .attention
+            .lock()
+            .map(|a| a.clone())
+            .unwrap_or_default()
     }
 
     pub fn policy(&self) -> &Policy {
@@ -598,6 +622,7 @@ pub async fn scan_mysql_dump_versions(
     dest: &dyn Destination,
     remote_dir: &str,
     list_gap_ms: u64,
+    skip_reserved_top: bool,
 ) -> Result<Vec<MysqlDbBackups>, DestError> {
     let entries = match dest.list_dir(remote_dir).await {
         Ok(e) => e,
@@ -637,6 +662,7 @@ pub async fn scan_mysql_dump_versions(
     let mut subdirs: Vec<String> = entries
         .into_iter()
         .filter(|e| e.is_dir && valid_db_name(&e.name))
+        .filter(|e| !(skip_reserved_top && e.name == crate::manifest::RESERVED_DIR_NAME))
         .map(|e| e.name)
         .collect();
     subdirs.sort();
@@ -894,8 +920,27 @@ pub async fn run_plan(
             Ok(imp) => {
                 ctx.with_stats(|s| {
                     s.jobs_imported = imp.jobs_created;
+                    s.imported_job_ids = imp.job_ids.clone();
                     s.items_done += 1;
                 });
+                ctx.set_attention(imp.attention.clone());
+                let att: Vec<crate::model::RestoreAttention> = imp
+                    .attention
+                    .iter()
+                    .map(|a| crate::model::RestoreAttention {
+                        job_id: a.job_id,
+                        job_name: a.job_name.clone(),
+                        source: a.source.clone(),
+                        missing_mysql_password: a.missing_mysql_password,
+                        remote_dir_outside_root: a.remote_dir_outside_root,
+                        remote_dir: a.remote_dir.clone(),
+                        mysql_host: a.mysql_host.clone(),
+                        mysql_port: a.mysql_port,
+                        mysql_user: a.mysql_user.clone(),
+                        reasons: a.reasons.clone(),
+                    })
+                    .collect();
+                ctx.with_stats(|s| s.attention = att);
                 ctx.info(format!(
                     "配置还原完成：目的地{}，新增任务 {} 个（已全部默认停用定时调度）、跳过同名任务 {} 个{}",
                     if imp.destination_created {
@@ -957,6 +1002,7 @@ pub async fn run_plan(
                 subdir.as_deref(),
                 target_dir,
                 *overwrite_same_size,
+                manifest::covers_reserved_subtree(&plan.root, remote_dir),
             )
             .await
             .map(Restored::Mirror),
@@ -1237,6 +1283,7 @@ struct RestoredFile {
     mtime_ns: i64,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn restore_mirror(
     ctx: &RestoreCtx,
     dest: &dyn Destination,
@@ -1245,6 +1292,7 @@ async fn restore_mirror(
     subdir: Option<&str>,
     target_dir: &str,
     overwrite_same_size: bool,
+    skip_reserved_top: bool,
 ) -> Result<MirrorOutcome, RunAbort> {
     let check = check_dir_writable(target_dir);
     if !check.writable {
@@ -1351,6 +1399,15 @@ async fn restore_mirror(
             }
             let remote_path = join_path(&cur_remote, name);
             if entry.is_dir {
+                if cur_rel.is_empty()
+                    && skip_reserved_top
+                    && name == crate::manifest::RESERVED_DIR_NAME
+                {
+                    ctx.info(format!(
+                        "{label}: 已跳过 QuantumArk 保留目录 {remote_path}（不参与恢复扫描）"
+                    ));
+                    continue;
+                }
                 if visited.insert(remote_path.clone()) {
                     queue.push_back((remote_path, rel));
                 }
@@ -1932,6 +1989,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 镜像恢复跳过根下保留目录且不下载() {
+        let fake = FakeDest::new();
+        fake.put("/115open/backup/a.txt", b"hello");
+        fake.put("/115open/backup/quantumark/config/quantumark-manifest.json", b"{}");
+        fake.put("/115open/backup/quantumark/other/x.bin", b"xx");
+        let dst = tempfile::tempdir().unwrap();
+        let (ctx, _log) = test_restore_ctx(fast_policy());
+        let out = restore_mirror(
+            &ctx,
+            &fake,
+            "镜像",
+            "/115open/backup",
+            None,
+            &dst.path().to_string_lossy(),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(dst.path().join("a.txt").exists());
+        assert!(!dst.path().join("quantumark").exists(), "保留目录不应被下载");
+        assert_eq!(out.files.len(), 1);
+        assert_eq!(out.files[0].rel, "a.txt");
+        assert!(!fake.downloads.lock().unwrap().iter().any(|p| p.contains("quantumark")));
+    }
+
+    #[tokio::test]
+    async fn mysql转储扫描跳过根下保留目录() {
+        let fake = FakeDest::new();
+        fake.put("/115open/backup/app/app-20261212-040000.sql.zst", b"sql");
+        fake.put("/115open/backup/quantumark/config/x.sql.zst", b"nope");
+        let dbs = scan_mysql_dump_versions(&fake, "/115open/backup", 0, true)
+            .await
+            .unwrap();
+        assert_eq!(dbs.len(), 1);
+        assert_eq!(dbs[0].database, "app");
+        assert!(!dbs.iter().any(|d| d.database == "quantumark"));
+    }
+
+    #[tokio::test]
     async fn 镜像恢复支持递归断点跳过与子目录过滤() {
         let fake = FakeDest::new();
         fake.put("/115open/backup/a.txt", b"hello");
@@ -1948,6 +2045,7 @@ mod tests {
             "/115open/backup",
             None,
             &dst.path().to_string_lossy(),
+            false,
             false,
         )
         .await
@@ -1971,6 +2069,7 @@ mod tests {
             None,
             &dst.path().to_string_lossy(),
             false,
+            false,
         )
         .await
         .unwrap();
@@ -1987,6 +2086,7 @@ mod tests {
             "/115open/backup",
             Some("sub"),
             &dst_sub.path().to_string_lossy(),
+            false,
             false,
         )
         .await
@@ -2011,6 +2111,7 @@ mod tests {
             "/115open/b",
             None,
             &dst.path().to_string_lossy(),
+            false,
             false,
         )
         .await;
@@ -2095,7 +2196,7 @@ mod tests {
             b"shop-enc",
         );
 
-        let dbs = scan_mysql_dump_versions(&fake, "/115open/mysql", 0)
+        let dbs = scan_mysql_dump_versions(&fake, "/115open/mysql", 0, false)
             .await
             .unwrap();
         assert_eq!(dbs.len(), 2);
@@ -2370,6 +2471,7 @@ mod tests {
             "/115open/backup",
             None,
             &dst.path().to_string_lossy(),
+            false,
             false,
         )
         .await

@@ -19,15 +19,17 @@ services:
     cap_drop: [ALL]
     cap_add: [CHOWN]
     security_opt: ["no-new-privileges:true"]
+    environment:
+      QM_INBOUND_DIR: ${QM_UPLOAD_DIR_MOUNT:-${QM_UPLOAD_DIR:-/upload}}
     volumes:
       - ./data:/data
-      - ${QM_UPLOAD_DIR:-./inbox}:/upload
+      - ${QM_UPLOAD_DIR:-./inbox}:${QM_UPLOAD_DIR_MOUNT:-${QM_UPLOAD_DIR:-/upload}}:rw
       - ${QM_RESTORE_DIR:-./restore}:/restore
     command:
       - sh
       - -ec
       - |
-        for dir in /data /upload /restore; do
+        for dir in /data "$$QM_INBOUND_DIR" /restore; do
           if [ "$$(stat -c %u "$$dir")" = 0 ] && entries=$$(ls -A "$$dir") && [ -z "$$entries" ]; then
             chown "${QM_UID:-1000}:${QM_GID:-1000}" "$$dir"
           fi

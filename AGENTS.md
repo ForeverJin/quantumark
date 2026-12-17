@@ -179,8 +179,14 @@ docker buildx build --platform linux/arm64 -t quantumark:arm64 .              # 
   行里的 mtime 取落盘后的真实值：云端只记上传时间（秒级），不是文件原本的修改时间。
 - 落盘必须是可写目录（界面会建议 `/restore/<任务名>`）。`age` 私钥只在解密期间写进临时文件
   （容器里是 64 MB 的 `/tmp`），离开作用域即删除。
-- 云端清单 `<根路径>/_quantumark/manifest.json` **绝不包含**令牌、密码、私钥，只记「是否已存密码」；
-  导入的任务一律停用（`enabled = false`），避免本地路径没就绪时定时任务误跑。
+- 云端清单 `<根路径>/quantumark/config/quantumark-manifest.json` **绝不包含**令牌、密码、私钥，只记「是否已存密码」；
+  导入的任务一律停用（`enabled = false`），避免本地路径没就绪时定时任务误跑；恢复完成后可由用户显式
+  「核对后一键启用」（只启用本次恢复记录实际创建且复核无待确认项的任务，不触发立即运行、遵守冷却）。
+- 清单由目的地根路径推导、发现只 `stat` 不列目录：先查新路径，未命中回退旧 `<根路径>/_quantumark/manifest.json`
+  （只读，标 legacy）；`RiskControl`/`Permission` 立即上报，`Transient` 重试一次后降级为“未找到 + 原因”。
+  `<根路径>/quantumark/`（仅根路径直属首段）是 QuantumArk 保留子树：任务 `remote_dir` 不得落入其内，入站设备名
+  不能叫 `quantumark`；镜像 `adopt`/上传/同步删除、镜像恢复扫描、MySQL 转储版本扫描在任务目录覆盖保留路径时跳过
+  顶层 `quantumark`；手动浏览可展示并标 reserved。根路径推荐设为备份根（如 `/115open/backup`），清单落地其下。
 
 ## 测试与验证
 

@@ -38,6 +38,23 @@ pub async fn run(
                 .to_string(),
         ));
     }
+    // QuantumArk 保留目录（<root>/quantumark/）：任务是历史遗留的、远端目录本身落在保留目录内时，
+    // 整体跳过并告警，绝不把它当用户数据同步/删除。新建/编辑任务已由接口拒绝这类配置。
+    let dest_root = super::destination_root(store, job_id);
+    let reserved = dest_root
+        .as_deref()
+        .map(|r| crate::manifest::is_reserved_path(r, remote_dir))
+        .unwrap_or(false);
+    if reserved {
+        ctx.warn(format!(
+            "任务远端目录 {remote_dir} 位于 QuantumArk 保留目录下，本轮整体跳过（请把任务改到保留目录之外）"
+        ));
+        return Ok(());
+    }
+    let skip_reserved_top = dest_root
+        .as_deref()
+        .map(|r| crate::manifest::covers_reserved_subtree(r, remote_dir))
+        .unwrap_or(false);
     // 入站（投递队列）模式的硬约束：队列必须能排空（上传后删本地），
     // 且不能同时开同步删除（队列里的文件本来就不代表源端的完整集合）。
     if let Some(inbound) = &opts.inbound {
@@ -65,6 +82,19 @@ pub async fn run(
     // 1. 扫本地
     ctx.info(format!("开始扫描源目录 {}", opts.source));
     let root = Path::new(&opts.source).to_path_buf();
+    // 计划子目录由推送脚本首次创建。父目录不可访问、路径是坏链接或已有设备时仍按扫描异常处理。
+    if opts.inbound.is_some()
+        && tokio::fs::symlink_metadata(&root)
+            .await
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && let Some(parent) = root.parent()
+        && tokio::fs::read_dir(parent).await.is_ok()
+        && store.list_inbound_devices(job_id).map_err(RunAbort::Error)?.is_empty()
+    {
+        ctx.checkpoint()?;
+        ctx.info("等待首台设备推送，尚未创建计划子目录");
+        return Ok(());
+    }
     let cancel = ctx.cancel_flag();
     let scan = tokio::task::spawn_blocking(move || scan_local(&root, &include, &exclude, &cancel))
         .await
@@ -192,12 +222,22 @@ pub async fn run(
     let mut skipped: u64 = 0;
     // 本次不需要上传、但索引里已有确认记录的文件：开了删本地时可以直接清
     let mut already_in_cloud: Vec<LocalFile> = Vec::new();
+    let mut reserved_skipped = 0u64;
     for f in &scan.files {
         // 本轮刚按删除标记删掉的路径（客户端又重新放回来了）：下一轮再当新文件传
         if deleted_here.contains(&f.rel) {
             continue;
         }
         let expected = remote_path_of(remote_dir, &f.rel);
+        // 目标落在 QuantumArk 保留目录（<root>/quantumark/）下的本地文件绝不作为数据上传/认领
+        if dest_root
+            .as_deref()
+            .map(|r| crate::manifest::is_reserved_path(r, &expected))
+            .unwrap_or(false)
+        {
+            reserved_skipped += 1;
+            continue;
+        }
         match index.get(&f.rel) {
             Some(row)
                 if row.size == f.size
@@ -216,6 +256,11 @@ pub async fn run(
         s.skipped = skipped;
         s.candidates = candidates.len() as u64;
     });
+    if reserved_skipped > 0 {
+        ctx.warn(format!(
+            "{reserved_skipped} 个文件的目标路径落在 QuantumArk 保留目录 quantumark/ 下，已跳过（该目录不可用于存放备份数据）"
+        ));
+    }
     ctx.info(format!(
         "需要处理 {} 个文件（未变化 {} 个）",
         candidates.len(),
@@ -231,7 +276,7 @@ pub async fn run(
         ctx.info(
             "索引为空：先读一次云端备份目录，按大小认领文件（只做这一次，之后不再读远端目录）",
         );
-        match adopt(ctx, dest.as_ref(), remote_dir).await {
+        match adopt(ctx, dest.as_ref(), remote_dir, skip_reserved_top).await {
             Ok(remote) => {
                 let mut remain = Vec::new();
                 for f in candidates.into_iter() {
@@ -422,6 +467,12 @@ pub async fn run(
         let mut gone: Vec<FileRow> = index
             .values()
             .filter(|r| !local.contains(r.rel.as_str()))
+            .filter(|r| {
+                !dest_root
+                    .as_deref()
+                    .map(|root| crate::manifest::is_reserved_path(root, &r.remote_path))
+                    .unwrap_or(false)
+            })
             .cloned()
             .collect();
         gone.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -754,6 +805,12 @@ async fn apply_inbound_tombstones(
                 .map_err(RunAbort::Error)?;
             continue;
         }
+        if super::is_reserved_target(store, job_id, &index_row.remote_path) {
+            store
+                .mark_tombstone(row.id, ts::SKIPPED, Some("目标位于 QuantumArk 保留目录"))
+                .map_err(RunAbort::Error)?;
+            continue;
+        }
         if !index_row.remote_path.starts_with(&dir_prefix) {
             store
                 .mark_tombstone(row.id, ts::SKIPPED, Some("远端路径不在本任务目录下"))
@@ -880,6 +937,13 @@ async fn process_tombstones(
                 // 索引里没有：从没上传过，或已经被删过，没什么可做
                 continue;
             };
+            if super::is_reserved_target(store, job_id, &row.remote_path) {
+                ctx.warn(format!(
+                    "{}: 目标位于 QuantumArk 保留目录，跳过删除",
+                    row.remote_path
+                ));
+                continue;
+            }
             if !row.remote_path.starts_with(&dir_prefix) {
                 ctx.warn(format!(
                     "{}: 远端路径不在本任务目录下，跳过删除",
@@ -975,6 +1039,7 @@ async fn adopt(
     ctx: &RunCtx,
     dest: &dyn Destination,
     remote_dir: &str,
+    skip_reserved_top: bool,
 ) -> Result<HashMap<String, RemoteEntry>, DestError> {
     let mut out = HashMap::new();
     if dest.stat(remote_dir).await?.is_none() {
@@ -994,6 +1059,14 @@ async fn adopt(
         };
         dirs += 1;
         for e in entries {
+            if prefix.is_empty()
+                && skip_reserved_top
+                && e.is_dir
+                && e.name == crate::manifest::RESERVED_DIR_NAME
+            {
+                ctx.info("已跳过 QuantumArk 保留目录 quantumark/（不参与认领）");
+                continue;
+            }
             let rel = if prefix.is_empty() {
                 e.name.clone()
             } else {
@@ -1317,6 +1390,113 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("t.db")).unwrap();
         (dir, store)
+    }
+
+    /// 建一个带真实目的地（root=/115open/backup）的任务，返回 (store, job_id)。
+    async fn store_with_root_job(remote_dir: &str) -> (tempfile::TempDir, Store, i64) {
+        let (sd, store) = test_store().await;
+        let dest_id = store
+            .insert_destination(
+                "测试目的地",
+                "clouddrive2",
+                r#"{"address":"http://127.0.0.1:19798","root":"/115open/backup"}"#,
+                None,
+            )
+            .unwrap();
+        let job_id = store
+            .insert_job("保留目录测试", true, "mirror", dest_id, remote_dir, None, None, "{}", None)
+            .unwrap();
+        (sd, store, job_id)
+    }
+
+    #[tokio::test]
+    async fn 保留目录不进认领不下载不删除且本地同路径被跳过() {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("a.txt"), b"aaa").unwrap();
+        std::fs::create_dir_all(src.path().join("quantumark/config")).unwrap();
+        std::fs::write(
+            src.path().join("quantumark/config/quantumark-manifest.json"),
+            b"{}",
+        )
+        .unwrap();
+
+        let (_sd, store, job_id) = store_with_root_job("/115open/backup").await;
+        let dest = std::sync::Arc::new(FakeDest::new());
+        dest.put("/115open/backup/quantumark/config/quantumark-manifest.json", b"{}");
+        dest.put("/115open/backup/a.txt", b"aaa");
+        // 索引里被污染一行指向保留目录：同步删除不得删它
+        store
+            .upsert_file(&index_row(
+                job_id,
+                "quantumark/config/quantumark-manifest.json",
+                2,
+                1,
+                "/115open/backup/quantumark/config/quantumark-manifest.json",
+            ))
+            .unwrap();
+        let o = opts(src.path().to_str().unwrap());
+
+        let (ctx, _log) = test_ctx(fast_policy());
+        run(&ctx, &(as_dyn(&dest)), &store, job_id, "/115open/backup", &o)
+            .await
+            .unwrap();
+        // 首次认领不会把保留清单写成 a.txt 的认领；本地 quantumark 路径被跳过，不覆盖云端清单
+        assert!(dest.exists("/115open/backup/quantumark/config/quantumark-manifest.json"));
+        assert_eq!(
+            dest.content("/115open/backup/quantumark/config/quantumark-manifest.json")
+                .as_deref(),
+            Some(&b"{}"[..])
+        );
+        // 远端 a.txt 同大小（3 字节）被认领，不重传
+        assert_eq!(dest.upload_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn 同步删除与删除标记不碰保留目录() {
+        let src = tempfile::tempdir().unwrap();
+        let (_sd, store, job_id) = store_with_root_job("/115open/backup").await;
+        let dest = std::sync::Arc::new(FakeDest::new());
+        dest.put("/115open/backup/quantumark/manifest.json", b"keep");
+        store
+            .upsert_file(&index_row(
+                job_id,
+                "quantumark/manifest.json",
+                4,
+                1,
+                "/115open/backup/quantumark/manifest.json",
+            ))
+            .unwrap();
+        let mut o = opts(src.path().to_str().unwrap());
+        o.sync_delete = true;
+        // 源目录为空 → 空目录保护直接返回；放一个无关文件走完流程
+        std::fs::write(src.path().join("a.txt"), b"aaa").unwrap();
+        let (ctx, _log) = test_ctx(fast_policy());
+        run(&ctx, &(as_dyn(&dest)), &store, job_id, "/115open/backup", &o)
+            .await
+            .unwrap();
+        assert!(dest.exists("/115open/backup/quantumark/manifest.json"), "保留目录不应被同步删除");
+    }
+
+    #[tokio::test]
+    async fn 历史任务的远端目录在保留目录内时整体跳过() {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("a.txt"), b"aaa").unwrap();
+        let (_sd, store, job_id) = store_with_root_job("/115open/backup/quantumark/config").await;
+        let dest = std::sync::Arc::new(FakeDest::new());
+        let o = opts(src.path().to_str().unwrap());
+        let (ctx, _log) = test_ctx(fast_policy());
+        run(
+            &ctx,
+            &(as_dyn(&dest)),
+            &store,
+            job_id,
+            "/115open/backup/quantumark/config",
+            &o,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dest.upload_count(), 0);
+        assert_eq!(dest.list_count(), 0);
     }
 
     #[tokio::test]
@@ -1838,6 +2018,24 @@ mod tests {
             )
             .unwrap();
         (sd, store, job_id)
+    }
+
+    #[tokio::test]
+    async fn 新计划等待首次推送但不掩盖挂载或设备目录丢失() {
+        let (_sd, store, id) = store_with_job().await;
+        let src = tempfile::tempdir().unwrap();
+        let path = src.path().join("新计划");
+        let o = inbound_opts(path.to_str().unwrap());
+        let dest = std::sync::Arc::new(FakeDest::new());
+        let (ctx, _log) = test_ctx(fast_policy());
+        let remote = as_dyn(&dest);
+        run(&ctx, &remote, &store, id, "/inbox", &o).await.unwrap();
+        assert!(!path.exists());
+        assert_eq!(dest.list_count(), 0);
+        let missing = inbound_opts(path.join("子目录").to_str().unwrap());
+        assert!(run(&ctx, &remote, &store, id, "/inbox", &missing).await.is_err());
+        store.register_inbound_device(id, "pc", None).unwrap();
+        assert!(run(&ctx, &remote, &store, id, "/inbox", &o).await.is_err());
     }
 
     /// 造一个「投递队列」源目录：设备目录 + 足够老的文件（跳过 120 秒静置门槛）。
