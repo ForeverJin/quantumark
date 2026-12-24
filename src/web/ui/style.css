@@ -1,28 +1,26 @@
 :root {
   color-scheme: dark;
-  --bg: #0d0e15;
-  --panel: #151620;
-  --panel-soft: #1e202e;
-  --panel-strong: #2a2c3e;
-  --border: #34364b;
-  --border-strong: #626987;
-  --text: #f8f8f2;
-  --text-secondary: #d9dbea;
-  --muted: #a7acc7;
-  --muted-strong: #ececf2;
-  --accent: #bd93f9;
-  --signal: #8be9fd;
-  --syntax: #ff79c6;
-  --accent-strong: #d8bcff;
-  --accent-weak: #2b2240;
-  --ok: #50fa7b;
-  --ok-weak: #142e27;
-  --bad: #ff8080;
-  --bad-weak: #361e2b;
-  --warn: #f1fa8c;
-  --warn-weak: #343122;
-  --toast-bg: #f8f8f2;
-  --toast-text: #0d0e15;
+  --bg: #0b090f;
+  --panel: #121016;
+  --panel-soft: #211c29;
+  --panel-strong: #303030;
+  --border: #372e44;
+  --border-strong: #58496b;
+  --text: #fff;
+  --text-secondary: #cccccc;
+  --muted: #a6a6a6;
+  --muted-strong: #dedede;
+  --accent: #bd96ff;
+  --accent-strong: #dbc5ff;
+  --accent-weak: #2c1c45;
+  --ok: #6ce3b1;
+  --ok-weak: #16352d;
+  --bad: #ff9393;
+  --bad-weak: #412127;
+  --warn: #ffcd77;
+  --warn-weak: #382d1f;
+  --toast-bg: #f6f6f7;
+  --toast-text: #0b090f;
   --display: var(--font-mono);
   --font-sans: var(--font-mono);
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco,
@@ -288,12 +286,12 @@ a:hover { color: var(--accent-strong); text-decoration: underline; text-underlin
 }
 .welcome-copy { width: 54%; }
 .welcome h2 { font-size: clamp(26px, 2.65vw, 42px); line-height: 1.3; margin: 0; }
-.welcome p { font-size: 16px; line-height: 1.6; margin: 12px 0 24px; color: var(--text-secondary); }
+.welcome p { font-size: 16px; line-height: 1.6; margin: 12px 0 24px; color: #ffffffcf; }
 .welcome-actions { gap: 12px; flex-wrap: wrap; }
-.welcome-actions button { background: var(--accent); border-color: var(--accent); color: #f5f0e4; padding: 10px 18px; min-height: 38px; }
-.welcome-actions button + button { color: var(--text); background: var(--panel); border-color: var(--text); }
-.welcome-actions button:hover { color: #f5f0e4; background: var(--accent-strong); }
-.welcome-actions button:focus-visible { outline-color: var(--accent); }
+.welcome-actions button { background: var(--accent); border-color: var(--accent); color: #0b090f; padding: 10px 18px; min-height: 38px; }
+.welcome-actions button + button { color: white; background: #ffffff14; border-color: #ffffff44; }
+.welcome-actions button:hover { color: #0b090f; background: var(--accent-strong); }
+.welcome-actions button:focus-visible { outline-color: white; }
 .capacity-rows, .dashboard-jobs { margin-top: 32px; }
 .capacity-rows h2, .dashboard-heading h2 { margin: 0; font-size: 20px; line-height: 28px; }
 .capacity-rows h2 { margin-bottom: 16px; }
@@ -443,8 +441,8 @@ button:hover, .btn:hover {
 }
 button:active, .btn:active { background: var(--panel-strong); }
 
-button.primary { background: var(--accent); border-color: var(--accent); color: #f5f0e4; }
-button.primary:hover { color: white; background: var(--accent-strong); border-color: var(--accent-strong); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #0b090f; }
+button.primary:hover { color: black; background: var(--accent-strong); border-color: var(--accent-strong); }
 
 button.danger {
   color: var(--bad);
@@ -564,7 +562,7 @@ label {
   font-size: 13px;
 }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
-.toast.bad { background: #ff5555; color: #191a21; }
+.toast.bad { background: var(--bad); color: #fff; }
 
 .kv {
   display: grid;
@@ -965,7 +963,7 @@ button.db-segment {
   box-shadow: inset 1px 0 var(--panel);
 }
 button.db-segment::before { content: ""; display: block; height: 26px; margin: -8px 0; }
-.db-segment:nth-child(4n+1) { background: #20201c; }
+.db-segment:nth-child(4n+1) { background: #dedede; }
 .db-segment:nth-child(4n+2) { background: #999999; }
 .db-segment:nth-child(4n+3) { background: #707070; }
 .db-segment:nth-child(4n) { background: #bbbbbb; }
@@ -1006,7 +1004,7 @@ svg .tint { fill: currentColor; fill-opacity: .16; }
 .sidebar-nav button.active { box-shadow: inset 3px 0 var(--accent); }
 .sidebar-nav button.active::after { content: ">"; margin-left: auto; }
 .dashboard-heading h1::before, .page-head h2::before { content: "> "; color: var(--accent); }
-.dashboard-heading h1::after { content: "_"; color: #ff79c6; }
+.dashboard-heading h1::after { content: "_"; color: var(--accent); }
 .dashboard-heading h1, .page-head h2 { font-size: clamp(22px, 2.3vw, 32px); }
 .welcome h2 { font-size: clamp(21px, 2.2vw, 32px); }
 .prompt { font: 13px/1.5 var(--font-mono); color: var(--accent); margin-bottom: 14px; }
@@ -1016,26 +1014,3 @@ svg .tint { fill: currentColor; fill-opacity: .16; }
   .sidebar-nav button.active::after { display:none; }
   .dashboard-metrics a { padding-inline: 0; }
 }
-
-
-/* 终端控制台 */
-.sidebar, .main-header { background: var(--bg); }
-.sidebar-nav button.active { background: var(--accent-weak); color: var(--accent); }
-.brand, .compact-brand, .dashboard-metrics strong, .capacity-row svg { color: var(--accent); }
-.dashboard-metrics strong { font-weight: 600; text-shadow: 0 0 16px #bd93f933; }
-.dashboard-metrics a:hover { background: var(--accent-weak); }
-.welcome { background: var(--panel); color: var(--text); border-color: var(--border-strong); }
-.welcome h2 { font-size: clamp(24px, 2.6vw, 36px); }
-.prompt { color: #8be9fd; letter-spacing: .04em; }
-button.primary, .welcome-actions button { background: var(--accent); color: var(--bg); border: 1px solid var(--accent); }
-.welcome-actions button + button { color: var(--accent); background: transparent; border-color: var(--border-strong); }
-button.primary:hover, .welcome-actions button:hover { color: var(--bg); background: var(--accent-strong); border-color: var(--accent-strong); }
-.db-segment:nth-child(4n+1) { background: var(--accent); }
-.db-segment:nth-child(4n+2) { background: #8be9fd; }
-.db-segment:nth-child(4n+3) { background: #ff79c6; }
-.db-segment:nth-child(4n) { background: #ffb86c; }
-
-.sidebar-nav button.active svg, .dashboard-metrics a[href="#runs"] i,
-.capacity-row a[href="#inbound"] svg { color: var(--signal); }
-.dashboard-metrics a[href="#dests"] i, .capacity-row a[href="#jobs"] svg { color: var(--syntax); }
-.header-button:hover svg, .sidebar-nav button:hover svg { color: var(--signal); }
