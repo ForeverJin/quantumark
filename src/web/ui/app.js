@@ -69,16 +69,16 @@ const UI_STATE_KEY = 'quantumark_ui_state_v1';
 
 function brandMark() {
   return `<span class="brand__mark" aria-hidden="true">
-    <svg viewBox="0 0 36 36" fill="none">
-      <path fill="#bb91ff" d="M18 1 35 10 18 19 1 10Z"/>
-      <path fill="#9951ff" d="M1 15 18 24 35 15V22L18 31 1 22Z"/>
-      <path fill="#eee1ff" d="m20 24 7-4 8 13h-9Z"/>
+    <svg viewBox="0 0 36 36" fill="none" stroke="currentColor">
+      <rect x="2" y="4" width="32" height="28" stroke-width="2"/>
+      <path stroke="var(--syntax)" d="m8 12 6 6-6 6" stroke-width="3"/>
+      <path stroke="var(--signal)" d="M18 24h10" stroke-width="3"/>
     </svg>
   </span>`;
 }
 
 function navIcon(name) {
-  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${NAV_ICONS[name] || ''}</svg>`;
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">${NAV_ICONS[name] || ''}</svg>`;
 }
 
 // ---------- 工具 ----------
@@ -405,23 +405,23 @@ const TABS = [
 ];
 
 const NAV_ICONS = {
-  arrow: '<path d="M6 18 18 6M7 6h11v11"/>',
-  plus: '<path d="M5 12h14M12 5v14"/>',
-  refresh: '<path d="M20.5 9a9 9 0 0 0-15-3L3 9m0-5v5h5m-4.5 6a9 9 0 0 0 15 3l2.5-3m0 5v-5h-5"/>',
-  logout: '<path class="tint" d="M11 3H6a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3h5"/><path d="M10 12h11m-4-4 4 4-4 4"/>',
-  folder: '<path class="tint" d="M2 17V6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v8a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3Z"/><path d="M2 10h20"/>',
-  activity: '<path d="M2 12h4l3-8 5 16 3-8h2"/><circle cx="20" cy="12" r="2" fill="currentColor" stroke="none"/>',
-  cloud: '<path class="tint" d="M7 19a5 5 0 0 1-1-9.9 6.5 6.5 0 0 1 12.8.9 4.6 4.6 0 0 1-1.4 9Z"/><path d="M6 9a5 5 0 0 1 3 .3"/>',
-  database: '<path class="tint" d="M4 6v12a8 3.5 0 0 0 16 0V6"/><ellipse cx="12" cy="6" rx="8" ry="3.5"/><path d="M4 12a8 3.5 0 0 0 16 0"/>',
-  laptop: '<rect class="tint" x="4" y="4" width="16" height="12" rx="2"/><path d="m4 16-2 3q0 1 2 1h16q2 0 2-1l-2-3"/>',
-  grid: '<rect x="3" y="3" width="7" height="7" rx="2"/><rect class="tint" x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/>',
-  dashboard: '<path class="tint" d="M3 17a10 10 0 1 1 18 0q-.6 1.5-2.5 1.5h-13Q3.6 18.5 3 17Z"/><path d="M12 14.5 17 9M6 12h.1M9 8h.1M13 7h.1"/><circle cx="12" cy="14.5" r="1.4" fill="currentColor"/>',
+  arrow: '<path d="M6 18 18 6M8 6h10v10"/>',
+  plus: '<path d="M4 12h16M12 4v16"/>',
+  refresh: '<path d="M3 10V8l4-4h10l4 4v2m-5 0h5V5M21 14v2l-4 4H7l-4-4v-2m5 0H3v5"/>',
+  logout: '<path d="M11 3H3v18h8M9 12h12m-4-4 4 4-4 4"/>',
+  folder: '<path class="tint" d="M2 5h7l3 3h10v12H2Z"/><path d="M2 11h20"/>',
+  activity: '<path d="M2 12h4V7h4v11h4V4h4v8h4"/>',
+  cloud: '<path class="tint" d="M2 18v-6h3V9h3V5h8v3h3v4h3v6Z"/>',
+  database: '<path class="tint" d="M4 5 8 3h8l4 2v14l-4 2H8l-4-2Z"/><path d="m4 6 4 2h8l4-2M4 12l4 2h8l4-2"/>',
+  laptop: '<path class="tint" d="M4 4h16v12H4Z"/><path d="M2 20h20M8 8l2 2-2 2m5 0h3"/>',
+  grid: '<path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3z"/><path class="tint" d="M14 14h7v7h-7z"/>',
+  dashboard: '<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5M7 15v-4m5 4V7m5 8v-2"/>',
   jobs: '<path class="tint" d="m12 2 10 5-10 5L2 7Z"/><path d="m2 12 10 5 10-5M2 17l10 5 10-5"/>',
-  runs: '<circle class="tint" cx="12" cy="12" r="9"/><path d="M12 6.5V12l4 2.5"/>',
-  inbound: '<path d="M11 16H5a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3M9 16v4m-3 0h6"/><rect class="tint" x="14" y="8" width="8" height="13" rx="2"/><path d="M17.5 18h1"/>',
-  dests: '<path class="tint" d="M4 6q.5-2 3-2h10q2.5 0 3 2l2 9H2Z"/><rect x="2" y="13" width="20" height="7" rx="2.5"/><path d="M6 16.5h.1m3 0h.1"/>',
-  restore: '<path d="M3 4v5h5M3 9a9.2 9.2 0 1 1 .4 7"/><path d="M12 8v8m-3-3 3 3 3-3"/>',
-  settings: '<path class="tint" d="M10 2h4l.7 2.5 2.4 1.4 2.5-.6 2 3.5-1.8 1.9v2.6l1.8 1.9-2 3.5-2.5-.6-2.4 1.4L14 22h-4l-.7-2.5-2.4-1.4-2.5.6-2-3.5 1.8-1.9v-2.6L2.4 8.8l2-3.5 2.5.6 2.4-1.4Z"/><circle cx="12" cy="12" r="3.5"/>',
+  runs: '<path d="M6 3h12l3 3v15H3V3Z"/><path d="m7 9 3 3-3 3m6 0h4"/>',
+  inbound: '<path d="M12 16H2V4h17v3M8 16v4m-3 0h6"/><path class="tint" d="M15 10h7v11h-7Z"/>',
+  dests: '<path class="tint" d="M3 3h18v7H3zM3 14h18v7H3z"/><path d="M7 6.5h1m8 0h1M7 17.5h1m8 0h1"/>',
+  restore: '<path d="M3 4v5h5M3 9l5-6h9l4 4v10l-4 4H7l-4-4M12 9v7m-3-3 3 3 3-3"/>',
+  settings: '<path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><path class="tint" d="M6 4h5v6H6zM13 14h5v6h-5z"/>',
 };
 
 // 把当前 DOM 的未提交输入写回状态；render() 会重建整个页面，必须先快照。
@@ -740,29 +740,31 @@ function backupArt() {
   // 等距投影的存储层和数据轨迹。
   return `<svg class="backup-art" viewBox="0 0 520 260" fill="none" aria-hidden="true">
     <defs>
-      <radialGradient id="halo"><stop stop-color="#c493ff"/><stop offset=".45" stop-color="#8224ff"/><stop offset="1" stop-color="#5a0abb" stop-opacity="0"/></radialGradient>
-      <linearGradient id="glass" x2=".9" y2=".6"><stop stop-color="#ede2ff"/><stop offset=".32" stop-color="#a56aff"/><stop offset="1" stop-color="#4811aa"/></linearGradient>
-      <linearGradient id="rim"><stop stop-color="#8246ff"/><stop offset=".45" stop-color="#e6cfff"/><stop offset=".51" stop-color="#af70ff"/><stop offset="1" stop-color="#4e0ed6"/></linearGradient>
-      <pattern id="dots" width="5" height="5" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".8" fill="#eee0ff"/></pattern>
-      <filter id="grain"><feTurbulence baseFrequency=".74" numOctaves="3" stitchTiles="stitch"/></filter>
-      <g id="layer" stroke-linejoin="round">
-        <path d="M-111 0v12l111 53 111-53V0L0 53Z" fill="#281154" stroke="url(#rim)" stroke-width="2"/>
-        <path d="M-111 0 0-53 111 0 0 53Z" fill="url(#glass)" stroke="#eddfff" stroke-width="1.6"/>
-        <path d="M-94 0 0-45 94 0 0 45Z" fill="url(#dots)" opacity=".56"/>
-        <path d="m-98 12 39 19" stroke="#e8ddff" stroke-width="3"/>
-        <path d="m82 20 6-3m6-3 6-3" stroke="white" stroke-width="3"/>
+      <pattern id="mesh" width="24" height="12" patternUnits="userSpaceOnUse">
+        <path d="M0 0 24 12M0 12 24 0" stroke="var(--accent)" opacity=".24"/>
+      </pattern>
+      <g id="drive" stroke="currentColor" stroke-width="2.5">
+        <path fill="#2e2446" d="M-114 0v20L0 77l114-57V0Z"/>
+        <path fill="#17172b" d="M0 57v20l114-57V0Z"/>
+        <path fill="var(--bg)" d="M-114 0 0-57 114 0 0 57Z"/>
+        <path fill="url(#mesh)" d="M-114 0 0-57 114 0 0 57Z"/>
+        <path d="m-98 17 29 14.5" stroke="var(--signal)" stroke-width="4"/>
+        <path d="m68 33 7-3.5m6-3 7-3.5m6-3 7-3.5" stroke-width="4"/>
       </g>
     </defs>
-    <ellipse cx="287" cy="144" rx="268" ry="198" fill="url(#halo)"/>
-    <path d="M0 0H520V260H0Z" filter="url(#grain)" opacity=".21"/>
-    <g stroke="#cfb3ff" opacity=".36">
-      ${Array.from({length:26},(_,i)=>`<path d="M-20 ${86+i*5} Q105 ${280-i*9} 260 130T550 ${68+i*6}"/>`).join('')}
+    <path stroke="var(--border-strong)" stroke-dasharray="3 6" d="M40 70h440M40 170h440M146 8v244M374 8v244"/>
+    <path stroke="var(--accent)" stroke-width="3" d="M85 53V29h24m302 0h24v24M85 207v24h24m302 0h24v-24"/>
+    <g stroke="var(--signal)" stroke-width="2.5">
+      <path d="M146 120h-32L94 100H54m320 20h32l20-20h40M146 171h-33l-21 21H63m311-21h33l21 21h29"/>
+      <path fill="var(--bg)" d="M44 95h10v10H44zM466 95h10v10h-10zM53 187h10v10H53zM457 187h10v10h-10z"/>
     </g>
-    <g transform="translate(284 84)">
-      <use href="#layer" y="76"/><use href="#layer" y="38"/><use href="#layer"/>
-      <path d="M-34 3 0-14 34 3M0-11v29" stroke="#fff" stroke-linejoin="round" stroke-width="8"/>
+    <g transform="translate(260 70)">
+      <use href="#drive" y="100" color="#8872c0"/>
+      <use href="#drive" y="50" color="#aa83ec"/>
+      <use href="#drive" color="var(--accent)"/>
+      <path stroke="var(--syntax)" stroke-width="8" d="m-34-10 24 12-24 12"/>
+      <path stroke="var(--signal)" stroke-width="8" d="M3 14h34"/>
     </g>
-    <path d="M113 51h16m-8-8v16m291 121h16m-8-8v16m25-147h10m-5-5v10M98 210h10m-5-5v10" stroke="#fff"/>
   </svg>`;
 }
 
@@ -794,9 +796,9 @@ function viewDashboard() {
     return cards + `<section class="welcome">
       ${backupArt()}
       <div class="welcome-copy">
-        <div class="eyebrow">QUANTUMARK / BACKUP</div>
-        <h2>${ready ? '创建第一个备份任务' : '建立第一份备份'}</h2>
-        <p>${ready ? '目的地已就绪。选择要备份的目录或数据库，设置运行时间。' : '连接云端目的地，为本地目录或数据库安排定时备份。'}</p>
+        <div class="prompt" aria-hidden="true">[ BACKUP / SETUP ]</div>
+        <h2>${ready ? '创建第一个备份任务' : '创建第一份备份'}</h2>
+        <p>${ready ? '目的地已就绪。选择要备份的目录或数据库，设置运行时间。' : '连接云端目的地，设置目录或数据库备份计划。'}</p>
         <div class="welcome-actions">
           <button data-act="begin-backup" data-view="${ready ? 'jobs' : 'dests'}">${navIcon('plus')}${ready ? '新建任务' : '配置目的地'}</button>
           <button data-act="tab" data-view="restore">${navIcon('restore')}从云端恢复</button>
