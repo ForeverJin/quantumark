@@ -430,6 +430,8 @@ function snapshotJobForm() {
   if (kind) S.jobForm.kind = kind;
   const destination = val('f-dest');
   if (destination != null) S.jobForm.destination_id = Number(destination);
+  const device = val('f-device');
+  if (device != null) S.jobForm.mysqlDevice = device;
   const remote = val('f-remote');
   if (remote != null) S.jobForm.remote_dir = remote;
   const keep = val('f-keep');
@@ -650,7 +652,7 @@ function render() {
           </button>
         </header>
         <main class="wrap">
-          <div class="page-head">
+          ${S.view === 'dashboard' ? '' : `<div class="page-head">
             <div>
               <div class="page-head__eyebrow">QuantumArk / Workspace</div>
               <h2>${title}</h2>
@@ -660,7 +662,7 @@ function render() {
               <span class="badge">${jobCount} 个任务</span>
               ${S.overview && S.overview.destinations != null ? `<span class="badge">${S.overview.destinations} 个目的地</span>` : ''}
             </div>
-          </div>
+          </div>`}
           ${inner}
         </main>
       </div>
@@ -671,33 +673,71 @@ function render() {
 
 // ---------- 仪表盘 ----------
 
+function capacityBar(entries, total, title) {
+  if (!total) {
+    return `<div class="db-track db-empty" role="img" aria-label="${esc(title)}，暂无占比"></div>`;
+  }
+  const segments = entries.map(({ name, bytes, detail }) => {
+    const share = total ? bytes / total * 100 : 0;
+    const percent = share > 0 && share < 0.1 ? '<0.1%' : share.toFixed(1) + '%';
+    const label = `${name} · ${detail} · ${fmtBytes(bytes)} · ${percent}`;
+    return `<button type="button" class="db-segment" ${bytes ? '' : 'data-empty'} style="flex-grow:${share}" aria-label="${esc(label)}">
+      <span class="db-tip" aria-hidden="true"><strong>${esc(name)}</strong> · ${fmtBytes(bytes)} · ${esc(percent)}
+        <small>${esc(detail)}</small>
+      </span>
+    </button>`;
+  }).join('');
+  return `<div class="db-track" style="--segment-limit:${100 / entries.length}%" role="group" aria-label="${esc(title)}">${segments}</div>`;
+}
+
+function deviceCapacity(jobs) {
+  const plans = jobs.filter(j => Array.isArray(j.devices));
+  const devices = plans.flatMap(j => j.devices.map(d => ({
+    name: d.name, bytes: d.bytes, files: d.files,
+    detail: `${j.name} · ${d.files.toLocaleString()} 个文件`,
+  }))).sort((a, b) => b.bytes - a.bytes);
+  const total = devices.reduce((sum, d) => sum + d.bytes, 0);
+  const summary = !plans.length ? '未建计划' : !devices.length ? '等待推送'
+    : `${devices.length} 台 · ${fmtBytes(total)}`;
+  return `<div class="capacity-row">
+    <a href="#inbound" title="查看设备">设备云端容量</a>
+    ${capacityBar(devices.filter(d => d.bytes > 0), total, '各设备云端容量占比')}
+    <span>${summary}</span>
+  </div>`;
+}
+
+function mysqlCapacity(jobs) {
+  // mode 由 /overview 针对 mysql 任务给出；文件级模式（archive/mirror）不参与统计。
+  const tasks = jobs.filter(j => j.kind === 'mysql' && (j.mode || 'dump') === 'dump');
+  const entries = tasks.flatMap(job => Object.entries(job.mysql_sizes || {})
+    .filter(([, bytes]) => Number.isFinite(bytes) && bytes >= 0)
+    .map(([name, bytes]) => ({ name, bytes, detail: job.name + (job.mysql_sizes_at_text ? ' · ' + job.mysql_sizes_at_text : '') })))
+    .sort((a, b) => b.bytes - a.bytes);
+  const total = entries.reduce((sum, item) => sum + item.bytes, 0);
+  const pending = tasks.some(j => !Object.keys(j.mysql_sizes || {}).length);
+  const summary = !tasks.length ? '未建导出任务' : !entries.length ? '待采集'
+    : `${pending ? '部分 ' : ''}${entries.length} 个库 · ${fmtBytes(total)}`;
+  return `<div class="capacity-row">
+    <a href="#jobs" title="管理任务">MySQL 源库容量</a>
+    ${capacityBar(entries, total, '各库容量占比')}
+    <span>${summary}</span>
+  </div>`;
+}
+
 function viewDashboard() {
   const jobs = S.overview ? S.overview.jobs : [];
   const running = jobs.filter((j) => j.running).length;
   const dataDir = S.overview ? S.overview.data_dir : '';
   const cards = `
-    <div class="cards">
-      <div class="card accent">
-        <div class="metric-top"><div class="label">备份任务</div><div class="metric-icon">${navIcon('jobs')}</div></div>
-        <div class="value">${jobs.length}</div>
-        <div class="metric-hint">已配置的备份任务总数</div>
-      </div>
-      <div class="card">
-        <div class="metric-top"><div class="label">正在运行</div><div class="metric-icon">${navIcon('runs')}</div></div>
-        <div class="value">${running}</div>
-        <div class="metric-hint">${running ? '有任务正在传输数据' : '当前没有运行中的任务'}</div>
-      </div>
-      <div class="card">
-        <div class="metric-top"><div class="label">目的地</div><div class="metric-icon">${navIcon('dests')}</div></div>
-        <div class="value">${S.overview ? S.overview.destinations : 0}</div>
-        <div class="metric-hint">通过 CD2 接入的云端目标</div>
-      </div>
-      <div class="card">
-        <div class="metric-top"><div class="label">数据目录</div><div class="metric-icon">${navIcon('settings')}</div></div>
-        <div class="value text">${esc(dataDir || '—')}</div>
-        <div class="metric-hint">任务与密钥的持久化位置</div>
-      </div>
-    </div>`;
+    <div class="dashboard-heading"><h2>运行概览</h2>
+      <span>数据目录 <code>${esc(dataDir || '—')}</code></span>
+    </div>
+    <div class="dashboard-metrics">
+      ${[['jobs', '备份任务', jobs.length], ['runs', '正在运行', running],
+        ['dests', '目的地', S.overview?.destinations ?? 0]].map(([view, label, count]) =>
+        `<a href="#${view}">${navIcon(view)}<span>${label}</span><strong>${count}</strong></a>`).join('')}
+    </div>
+    ${S.overview ? `<div class="capacity-rows">${deviceCapacity(jobs)}${mysqlCapacity(jobs)}</div>` : ''}`;
 
   if (!jobs.length) {
     return cards + `<div class="panel"><div class="empty-state">
@@ -713,9 +753,9 @@ function viewDashboard() {
     return `<tr>
       <td>${esc(j.name)}<div class="sortcell">${esc(j.kind)} · ${esc(j.remote_dir)}</div></td>
       <td>${statusBadge(last && last.status, j.running)}</td>
-      <td>${last ? esc(last.started_at_text) : '—'}</td>
-      <td>${last && last.stats ? `${esc(last.stats.uploaded || 0)} 个 / ${fmtBytes(last.stats.uploaded_bytes)}` : '—'}</td>
-      <td>${esc(!j.enabled ? '已停用' : (j.next_run || (j.cron ? j.cron : '仅手动')))}</td>
+      <td data-label="上次运行">${last ? esc(last.started_at_text) : '—'}</td>
+      <td data-label="上次上传">${last && last.stats ? `${esc(last.stats.uploaded || 0)} 个 / ${fmtBytes(last.stats.uploaded_bytes)}` : '—'}</td>
+      <td data-label="下次运行">${esc(!j.enabled ? '已停用' : (j.next_run || (j.cron ? j.cron : '仅手动')))}</td>
       <td><div class="row-actions">
         ${j.running
           ? `<button class="small danger" data-act="stop-job" data-id="${j.id}" ${S.busy['stop-' + j.id] ? 'disabled' : ''}>停止</button>`
@@ -724,13 +764,10 @@ function viewDashboard() {
       </div></td>
     </tr>`;
   }).join('');
-  return cards + `<div class="panel">
-    <div class="inline" style="justify-content:space-between;margin-bottom:12px">
-      <div><h2 style="margin:0">最近任务</h2><div class="hint">最近一次运行状态与下次调度</div></div>
-      <span class="badge">${jobs.length} 个</span>
-    </div>
+  return cards + `<section class="dashboard-jobs">
+    <div class="dashboard-heading"><h2>最近任务</h2><a href="#jobs">管理任务 →</a></div>
     <div class="table-wrap"><table><thead><tr><th>任务</th><th>状态</th><th>上次运行</th><th>上次上传</th><th>下次</th><th></th></tr></thead>
-    <tbody>${rows}</tbody></table></div></div>`;
+    <tbody>${rows}</tbody></table></div></section>`;
 }
 
 // ---------- 任务 ----------
@@ -936,9 +973,34 @@ function field(label, id, value, placeholder, type) {
   return `<div><label for="${id}">${label}</label><input id="${id}" type="${type || 'text'}" value="${esc(value ?? '')}" placeholder="${esc(placeholder || '')}"></div>`;
 }
 
+// 设备名只用于新任务的路径建议，已有任务始终沿用保存的远端目录。
+function mysqlRemote(f) {
+  const dest = S.dests.find(d => d.id === Number(f.destination_id));
+  const device = (f.mysqlDevice || '').trim();
+  const port = Number(f.options.port ?? 3306);
+  if (!dest || !device || /[\\/:*?"<>|\x00-\x1f]/.test(device) || device.endsWith('.') ||
+      device.toLowerCase() === 'quantumark' || !Number.isInteger(port) || port < 1 || port > 65535) return '';
+  const root = dest.root.replace(/\/+$/, '');
+  const base = root.endsWith('/backup') ? root : root + '/backup';
+  return `${base}/${device}/mysql/${port}`;
+}
+
+function updateMysqlRemote() {
+  const f = S.jobForm;
+  const remote = document.getElementById('f-remote');
+  if (!remote || f?.kind !== 'mysql' || f.id || f.customRemote) return;
+  f.mysqlDevice = document.getElementById('f-device').value;
+  f.destination_id = Number(document.getElementById('f-dest').value);
+  f.options.port = Number(document.getElementById('f-port').value || 3306);
+  remote.value = f.remote_dir = mysqlRemote(f);
+}
+
 function viewJobForm() {
   const f = S.jobForm;
   const editing = !!f.id;
+  const newMysql = !editing && f.kind === 'mysql';
+  const autoMysql = newMysql && !f.customRemote;
+  if (autoMysql) f.remote_dir = mysqlRemote(f);
   const destOptions = S.dests.map((d) =>
     `<option value="${d.id}" ${String(d.id) === String(f.destination_id) ? 'selected' : ''}>${esc(d.name)} (${esc(d.address)})</option>`
   ).join('');
@@ -981,7 +1043,6 @@ function viewJobForm() {
     const dumpFields = `
       <div class="grid2">
         ${field('数据库地址', 'f-host', f.options.host, '192.168.8.139')}
-        ${field('端口', 'f-port', f.options.port || 3306, '3306', 'number')}
         ${field('用户名', 'f-user', f.options.user, 'admin')}
         <div><label for="f-dbpass">密码（留空=不修改）</label>
           <input id="f-dbpass" type="password" value="${esc(S.jobDraftSecrets.mysql_password || '')}" autocomplete="new-password" placeholder="${f.has_secret ? '已设置，留空不改' : '数据库密码'}"></div>
@@ -1031,10 +1092,16 @@ function viewJobForm() {
         <select id="f-kind" ${editing ? 'disabled' : ''}>
           <option value="mirror" ${f.kind === 'mirror' ? 'selected' : ''}>目录镜像（增量）</option>
           <option value="archive" ${f.kind === 'archive' ? 'selected' : ''}>目录归档（打包）</option>
-          <option value="mysql" ${f.kind === 'mysql' ? 'selected' : ''}>MySQL 数据目录</option>
+          <option value="mysql" ${f.kind === 'mysql' ? 'selected' : ''}>MySQL 备份</option>
         </select></div>
       <div><label>目的地</label><select id="f-dest">${destOptions || '<option value="">（先配置目的地）</option>'}</select></div>
-      ${field('远端目录', 'f-remote', f.remote_dir, '/115open/backup/media')}
+      ${autoMysql ? field('设备名（用于云端目录）', 'f-device', f.mysqlDevice || '', '例如 fnos') : ''}
+      ${f.kind === 'mysql' && (autoMysql || (f.options.mode || 'dump') === 'dump')
+        ? field(f.options.mode && f.options.mode !== 'dump' ? '实例端口（仅用于目录）' : '数据库端口', 'f-port', f.options.port ?? 3306, '3306', 'number') : ''}
+      <div><label for="f-remote">远端目录</label>
+        <input id="f-remote" value="${esc(f.remote_dir)}" ${autoMysql ? 'readonly' : ''} placeholder="${autoMysql ? '填写设备名后自动生成' : '/115open/backup/media'}">
+        ${newMysql ? `<label class="check"><input id="f-custom-remote" type="checkbox" ${f.customRemote ? 'checked' : ''}> 自定义远端目录</label>` : ''}
+      </div>
       ${f.kind === 'archive' || (f.kind === 'mysql' && (f.options.mode || 'dump') !== 'mirror')
         ? field('保留份数（留空=不限）', 'f-keep', f.keep, '7', 'number')
         : ''}
@@ -1277,9 +1344,25 @@ async function refreshRunsIfActive() {
   finally { S.busy.loadRuns = false; }
 }
 
+async function refreshDashboardIfActive() {
+  if (!S.csrf || S.view !== 'dashboard' || document.hidden || S.busy.overview || S.busy.refresh) return;
+  S.busy.overview = true;
+  try {
+    const ov = await api('/overview');
+    if (S.view === 'dashboard' && JSON.stringify(ov) !== JSON.stringify(S.overview)) {
+      S.overview = ov;
+      render();
+    }
+  } catch (e) { /* 后台刷新失败保留当前页面，会话过期由 api() 统一处理 */ }
+  finally { S.busy.overview = false; }
+}
+
 function startRunsPolling() {
   if (S.runsTimer) return;
-  S.runsTimer = setInterval(refreshRunsIfActive, 5000);
+  S.runsTimer = setInterval(() => {
+    refreshRunsIfActive();
+    refreshDashboardIfActive();
+  }, 5000);
 }
 
 // ---------- 目的地 ----------
@@ -2740,6 +2823,14 @@ const actions = {
     if (!S.dests.length) { S.error = '请先配置目的地'; render(); return; }
     snapshotForms();
     const body = readJobForm();
+    if (!S.jobForm.id && body.kind === 'mysql' && !S.jobForm.customRemote) {
+      body.remote_dir = mysqlRemote(S.jobForm);
+      if (!body.remote_dir) {
+        S.error = '请填写有效的设备名和端口（1–65535）。设备名不能包含路径分隔符、以点结尾或使用保留名 quantumark。';
+        render();
+        return;
+      }
+    }
     if (!body.destination_id) { S.error = '请选择目的地'; render(); return; }
     S.busy.saveJob = true;
     S.error = null;
@@ -3910,6 +4001,12 @@ document.addEventListener('change', async (ev) => {
     render();
     return;
   }
+  if (ev.target.id === 'f-custom-remote' && S.jobForm) {
+    snapshotForms();
+    S.jobForm.customRemote = ev.target.checked;
+    render();
+    return;
+  }
   if (ev.target && ev.target.id === 'f-mode' && S.jobForm) {
     // 切方式等价于换一组选项，先保存公共字段，再按当前类型重新解析。
     snapshotForms();
@@ -3928,6 +4025,7 @@ document.addEventListener('change', async (ev) => {
     return;
   }
   if (ev.target && ev.target.id === 'f-kind' && S.jobForm) {
+    const wasMysql = S.jobForm.kind === 'mysql';
     snapshotForms();
     const body = readJobForm();
     // 切换类型时保留基本信息和已有源目录；MySQL 的连库参数与普通目录参数互相独立。
@@ -3944,6 +4042,10 @@ document.addEventListener('change', async (ev) => {
         ? { mode: 'dump', host: '', port: 3306, user: '', databases: [], extra_args: [], source: body.options.source || '', exclude: [], zstd_level: 3, age_recipient: null }
         : { source: body.options.source || '', include: [], exclude: defaultExclude, sync_delete: false, delete_local: false, local_trash: null, zstd_level: 3, age_recipient: null },
     });
+    if (wasMysql && !S.jobForm.customRemote && ev.target.value !== 'mysql') {
+      const dest = S.dests.find(d => d.id === body.destination_id);
+      if (dest) S.jobForm.remote_dir = dest.root + '/backup';
+    }
     // 数据库密码只在当前编辑会话中保留。
     if (ev.target.value !== 'mysql') clearJobDraftSecret();
     render();
@@ -4003,6 +4105,8 @@ window.addEventListener('beforeunload', (ev) => {
 });
 
 document.addEventListener('input', (ev) => {
+  if (['f-device', 'f-port', 'f-dest'].includes(ev.target.id)) updateMysqlRemote();
+  if (ev.target.id === 'f-remote' && S.jobForm && !S.jobForm.id) S.jobForm.customRemote = true;
   if (ev.target.id === 'iq-remote' && S.inbound.form) S.inbound.form.autoRemote = !ev.target.value;
   if (ev.target && ['ip-device', 'ip-mount', 'ip-sources'].includes(ev.target.id) && S.inbound.plan) {
     snapshotInboundPlanForm();

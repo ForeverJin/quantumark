@@ -7,6 +7,7 @@
 //   - 索引表 files 是「115 上有什么」的唯一事实来源：为了不触发 115 列目录配额，
 //     除首次认领外不扫描远端目录。
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -32,7 +33,11 @@ fn row_to_tombstone(r: &rusqlite::Row<'_>) -> rusqlite::Result<InboundTombstoneR
     })
 }
 
+/// 设备名对应的（文件数，字节数）。仅缓存索引汇总，读写都先持有连接锁。
+type DeviceUsage = BTreeMap<String, (u64, u64)>;
+
 pub struct Store {
+    device_usage: Mutex<BTreeMap<i64, DeviceUsage>>,
     conn: Mutex<Connection>,
 }
 
@@ -53,6 +58,7 @@ impl Store {
 
         let store = Store {
             conn: Mutex::new(conn),
+            device_usage: Mutex::default(),
         };
         store.migrate()?;
         Ok(store)
@@ -596,6 +602,7 @@ impl Store {
 
     pub fn delete_job(&self, id: i64) -> Result<(), String> {
         let conn = self.lock();
+        self.invalidate_usage(id);
         conn.execute("DELETE FROM files WHERE job_id = ?1", params![id])
             .map_err(|e| format!("删除任务失败: {e}"))?;
         conn.execute("DELETE FROM pending_uploads WHERE job_id = ?1", params![id])
@@ -617,6 +624,30 @@ impl Store {
     }
 
     // ---------- 多设备入站：设备 ----------
+
+    fn invalidate_usage(&self, job_id: i64) {
+        self.device_usage.lock().unwrap().remove(&job_id);
+    }
+
+    pub fn inbound_usage(&self, job_id: i64) -> Result<DeviceUsage, String> {
+        let conn = self.lock();
+        let mut cache = self.device_usage.lock().unwrap();
+        if let Some(usage) = cache.get(&job_id) {
+            return Ok(usage.clone());
+        }
+        // 与 device_of 一致，首段必须是设备目录，根文件不归属任何设备。
+        let mut stmt = conn.prepare(
+            "SELECT substr(rel, 1, instr(rel, '/') - 1), count(*), sum(max(size, 0))
+             FROM files WHERE job_id = ?1 AND instr(rel, '/') > 1 GROUP BY 1",
+        ).map_err(|e| format!("查询设备容量失败: {e}"))?;
+        let usage = stmt.query_map([job_id], |r| {
+            Ok((r.get(0)?, (r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)))
+        })
+            .and_then(|rows| rows.collect::<Result<DeviceUsage, _>>())
+            .map_err(|e| format!("读取设备容量失败: {e}"))?;
+        cache.insert(job_id, usage.clone());
+        Ok(usage)
+    }
 
     pub fn list_inbound_devices(&self, job_id: i64) -> Result<Vec<InboundDeviceRow>, String> {
         let conn = self.lock();
@@ -1134,6 +1165,45 @@ impl Store {
             .map_err(|e| format!("读取运行记录失败: {e}"))
     }
 
+    /// 最近一次采到非空 MySQL 容量的运行开始时间与容量表。
+    /// 首页用它展示最近一次已知容量，避免运行中（stats 未落库）或单轮采集失败时数据消失。
+    pub fn last_mysql_sizes(
+        &self,
+        job_id: i64,
+    ) -> Result<Option<(i64, std::collections::BTreeMap<String, u64>)>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT started_at, stats FROM runs
+                 WHERE job_id = ?1 AND stats LIKE '%mysql\\_sizes%' ESCAPE '\\'
+                 ORDER BY id DESC",
+            )
+            .map_err(|e| format!("查询运行统计失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![job_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("查询运行统计失败: {e}"))?;
+        for row in rows {
+            let (started_at, stats) = row.map_err(|e| format!("读取运行统计失败: {e}"))?;
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&stats) else {
+                continue;
+            };
+            let Some(raw) = val.get("mysql_sizes").cloned() else {
+                continue;
+            };
+            let Ok(map) =
+                serde_json::from_value::<std::collections::BTreeMap<String, u64>>(raw)
+            else {
+                continue;
+            };
+            if !map.is_empty() {
+                return Ok(Some((started_at, map)));
+            }
+        }
+        Ok(None)
+    }
+
     // ---------- 文件索引 ----------
 
     pub fn load_files(&self, job_id: i64) -> Result<Vec<FileRow>, String> {
@@ -1163,6 +1233,7 @@ impl Store {
 
     pub fn upsert_file(&self, row: &FileRow) -> Result<(), String> {
         let conn = self.lock();
+        self.invalidate_usage(row.job_id);
         conn.execute(
             "INSERT INTO files(job_id, rel, size, mtime_ns, sha1, remote_path, updated_at)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -1185,6 +1256,7 @@ impl Store {
 
     pub fn delete_file_row(&self, job_id: i64, rel: &str) -> Result<(), String> {
         let conn = self.lock();
+        self.invalidate_usage(job_id);
         conn.execute(
             "DELETE FROM files WHERE job_id = ?1 AND rel = ?2",
             params![job_id, rel],
@@ -1195,6 +1267,7 @@ impl Store {
 
     pub fn clear_files(&self, job_id: i64) -> Result<(), String> {
         let conn = self.lock();
+        self.invalidate_usage(job_id);
         conn.execute("DELETE FROM files WHERE job_id = ?1", params![job_id])
             .map_err(|e| format!("清空索引失败: {e}"))?;
         Ok(())
@@ -1496,6 +1569,66 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("t.db")).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn 设备容量按计划与首段统计并跟随索引变化() {
+        let (_dir, store) = temp_store();
+        let put = |job_id, rel: &str, size| {
+            store.upsert_file(&FileRow {
+                job_id, rel: rel.into(), size, mtime_ns: 0, sha1: None,
+                remote_path: format!("/backup/{rel}"), updated_at: 0,
+            }).unwrap();
+        };
+        put(1, "pc/D/a", 10);
+        put(1, "pc/E/b", 0);
+        put(1, "pc2/a", 4);
+        put(1, "根文件", 99);
+        put(2, "pc/D/a", 3);
+        let usage = store.inbound_usage(1).unwrap();
+        assert_eq!(usage.len(), 2);
+        assert_eq!(usage["pc"], (2, 10));
+        put(1, "pc/D/a", 20);
+        assert_eq!(store.inbound_usage(1).unwrap()["pc"], (2, 20));
+        store.delete_file_row(1, "pc/D/a").unwrap();
+        assert_eq!(store.inbound_usage(1).unwrap()["pc"], (1, 0));
+        store.clear_files(1).unwrap();
+        assert!(store.inbound_usage(1).unwrap().is_empty());
+        assert_eq!(store.inbound_usage(2).unwrap()["pc"], (1, 3));
+    }
+
+    #[test]
+    fn mysql容量取最近一次非空采集结果() {
+        let (_dir, store) = temp_store();
+        let record = |status: &str, sizes: Option<std::collections::BTreeMap<String, u64>>| {
+            let id = store.start_run(1, "manual", "").unwrap();
+            let mut st = RunStats::default();
+            if let Some(s) = sizes {
+                st.mysql_sizes = s;
+            }
+            store.finish_run(id, status, &st, None).unwrap();
+        };
+        assert!(store.last_mysql_sizes(1).unwrap().is_none());
+
+        let mut first = std::collections::BTreeMap::new();
+        first.insert("app".to_string(), 1024u64);
+        record("success", Some(first.clone()));
+
+        // 新一轮还在运行（stats 尚未落库）时仍保留上一次容量
+        store.start_run(1, "manual", "").unwrap();
+        assert_eq!(store.last_mysql_sizes(1).unwrap().unwrap().1, first);
+
+        // 空结果不覆盖历史有效值
+        record("success", None);
+        record("success", Some(std::collections::BTreeMap::new()));
+        assert_eq!(store.last_mysql_sizes(1).unwrap().unwrap().1, first);
+
+        // 新的有效采集覆盖旧值，互不影响其它任务
+        let mut second = std::collections::BTreeMap::new();
+        second.insert("blog".to_string(), 2048u64);
+        record("partial", Some(second.clone()));
+        assert_eq!(store.last_mysql_sizes(1).unwrap().unwrap().1, second);
+        assert!(store.last_mysql_sizes(2).unwrap().is_none());
     }
 
     #[test]

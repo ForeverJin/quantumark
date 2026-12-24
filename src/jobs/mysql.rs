@@ -8,6 +8,7 @@
 //
 // 无论哪种方式，写入都只经 CD2 的接口，由 CD2 负责传到 115。
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,6 +113,24 @@ async fn run_dump(
         databases.len(),
         databases.join(", ")
     ));
+
+    // 统计权限不足或元数据查询慢时仍继续备份；首页会沿用上一次采到的容量。
+    ctx.checkpoint()?;
+    match tokio::time::timeout(
+        Duration::from_secs(8),
+        database_sizes(opts, &password, &databases),
+    )
+    .await
+    {
+        Ok(Ok(sizes)) => ctx.with_stats(|s| s.mysql_sizes = sizes),
+        Ok(Err(e)) => ctx.warn(format!(
+            "未能读取数据库容量（{e}），继续导出；首页将沿用上次采集的容量"
+        )),
+        Err(_) => {
+            ctx.warn("未能读取数据库容量（查询超过 8 秒），继续导出；首页将沿用上次采集的容量")
+        }
+    }
+    ctx.checkpoint()?;
 
     cleanup_pending(ctx, dest, store, job_id).await?;
     let mut dirs = RemoteDirCache::load(store, job_id).map_err(RunAbort::Error)?;
@@ -241,6 +260,83 @@ async fn run_dump(
         opts.user
     ));
     Ok(())
+}
+
+fn database_sizes_sql(databases: &[String]) -> Option<String> {
+    if databases.is_empty() || !databases.iter().all(|d| valid_db_name(d)) {
+        return None;
+    }
+    let list = databases
+        .iter()
+        .map(|d| format!("'{d}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    Some(format!(
+        "SELECT s.SCHEMA_NAME, COALESCE(SUM(COALESCE(t.DATA_LENGTH,0) + COALESCE(t.INDEX_LENGTH,0)),0) \
+         FROM information_schema.SCHEMATA s \
+         LEFT JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = s.SCHEMA_NAME \
+         WHERE s.SCHEMA_NAME IN ({list}) GROUP BY s.SCHEMA_NAME"
+    ))
+}
+
+async fn database_sizes(
+    opts: &MysqlOptions,
+    password: &str,
+    databases: &[String],
+) -> Result<BTreeMap<String, u64>, String> {
+    let client = find_mysql_client()
+        .await
+        .map_err(|e| format!("找不到客户端: {e}"))?;
+    let sql = database_sizes_sql(databases).ok_or_else(|| "库名列表不合法".to_string())?;
+    let output = tokio::process::Command::new(client)
+        .args([
+            "-h",
+            opts.host.trim(),
+            "-P",
+            &opts.port.to_string(),
+            "-u",
+            opts.user.trim(),
+            "--connect-timeout=5",
+            "--default-character-set=utf8mb4",
+            "--batch",
+            "--skip-column-names",
+            "-e",
+            &sql,
+        ])
+        .env("MYSQL_PWD", password)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("启动客户端失败: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let line = stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("ERROR"))
+            .or_else(|| stderr.lines().map(str::trim).find(|l| !l.is_empty()))
+            .unwrap_or("客户端返回非零退出码");
+        return Err(line.chars().take(200).collect());
+    }
+    let text =
+        std::str::from_utf8(&output.stdout).map_err(|_| "客户端输出不是有效 UTF-8".to_string())?;
+    parse_sizes(text, databases)
+        .ok_or_else(|| "部分选定库未返回容量（可能库不存在或权限不足）".to_string())
+}
+
+fn parse_sizes(text: &str, databases: &[String]) -> Option<BTreeMap<String, u64>> {
+    let sizes: BTreeMap<_, _> = text
+        .lines()
+        .filter_map(|line| {
+            let (name, bytes) = line.split_once('\t')?;
+            Some((name, bytes.parse::<u64>().ok()?))
+        })
+        .collect();
+    databases
+        .iter()
+        .map(|name| Some((name.clone(), *sizes.get(name.as_str())?)))
+        .collect()
 }
 
 /// 列出所有非系统库（连数据库查）。
@@ -467,6 +563,26 @@ mod tests {
     use super::*;
     use crate::jobs::fake::{FakeDest, fast_policy, test_ctx};
     use crate::store::Store;
+
+    #[test]
+    fn 容量仅统计选定库且缺失数据不当作零() {
+        let dbs = ["app".to_string(), "empty".to_string()];
+        let sizes = parse_sizes("mysql\t20\napp\t4294967296\nempty\t0\n", &dbs).unwrap();
+        assert_eq!(sizes.len(), 2);
+        assert_eq!(sizes["app"], 4294967296);
+        assert_eq!(sizes["empty"], 0);
+        assert!(parse_sizes("app\t1\nempty\tNULL\n", &dbs).is_none());
+    }
+
+    #[test]
+    fn 容量查询只包含选定库且拒绝非法库名() {
+        let dbs = vec!["app".to_string(), "order-center$1".to_string()];
+        let sql = database_sizes_sql(&dbs).unwrap();
+        assert!(sql.contains("WHERE s.SCHEMA_NAME IN ('app','order-center$1')"));
+        assert!(database_sizes_sql(&[]).is_none());
+        assert!(database_sizes_sql(&["bad'name".to_string()]).is_none());
+        assert!(database_sizes_sql(&["bad`name".to_string()]).is_none());
+    }
 
     fn sample_datadir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

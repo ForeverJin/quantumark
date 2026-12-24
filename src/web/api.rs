@@ -205,7 +205,7 @@ pub async fn overview(State(state): State<Arc<AppState>>) -> ApiResult<Json<Valu
         } else {
             None
         };
-        job_views.push(json!({
+        let mut view = json!({
             "id": job.id,
             "name": job.name,
             "kind": job.kind,
@@ -217,7 +217,25 @@ pub async fn overview(State(state): State<Arc<AppState>>) -> ApiResult<Json<Valu
             "running": state.runner.is_active(job.id).await,
             "last_run": last.map(|r| run_view(&r, Some(&job.name))),
             "next_run": next,
-        }));
+        });
+        if job.kind == "mysql" {
+            let mode = serde_json::from_str::<Value>(&job.options_json)
+                .ok()
+                .and_then(|v| v.get("mode").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| "dump".to_string());
+            let is_dump = mode.is_empty() || mode == "dump";
+            view["mode"] = json!(if is_dump { "dump" } else { mode.as_str() });
+            if is_dump {
+                if let Some((at, sizes)) = state.store.last_mysql_sizes(job.id)? {
+                    view["mysql_sizes"] = json!(sizes);
+                    view["mysql_sizes_at_text"] = json!(fmt_ts(at));
+                }
+            }
+        }
+        if job.kind == "mirror" && inbound_options(job).is_ok() {
+            view["devices"] = json!(device_usage(&state.store, job.id)?);
+        }
+        job_views.push(view);
     }
     let cooldown = get_cooldown(&state.store).filter(|t| *t > now());
     Ok(Json(json!({
@@ -1388,6 +1406,17 @@ pub async fn update_inbound_job(
 
 fn fmt_ts_opt(ts: Option<i64>) -> Option<String> {
     ts.map(fmt_ts)
+}
+
+fn device_usage(store: &crate::store::Store, id: i64) -> ApiResult<Vec<Value>> {
+    let mut usage = store.inbound_usage(id)?;
+    // 已登记但尚未上传的设备也计入总数，恢复回填的索引可独立参与统计。
+    for d in store.list_inbound_devices(id)? {
+        usage.entry(d.name).or_default();
+    }
+    Ok(usage.into_iter().map(|(name, (files, bytes))| {
+        json!({ "name": name, "files": files, "bytes": bytes })
+    }).collect())
 }
 
 pub async fn inbound_overview(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {

@@ -265,6 +265,10 @@ docker compose exec quantumark /usr/local/bin/quantumark --set-password 新密�
 
 ### MySQL / MariaDB
 
+仪表盘「MySQL 数据库容量」在没有连库导出任务或尚未采集到数据时显示灰色空条，有数据后展示各任务最近一次采集到的源库容量估算（数据和索引大小之和，未压缩）。所有任务的库按容量降序合并为一条分段条，悬停或点按色块查看库名、任务、容量、总占比与采集时间。同一库被多个任务选中时分别计入。采集在导出前通过 information_schema 只查询任务选中的库；超时或无权限时仍继续备份，首页沿用上一次成功的容量数据并标注采集时间。首页数据每 5 秒自动刷新。文件级模式不连接数据库，不参与统计。
+
+新建 MySQL 任务时填写设备名（例如 `fnos`），三种方式默认都按 `<目的地根路径>/backup/<设备名>/mysql/<端口>` 分开存放。根路径以 `/backup` 结尾时不再追加一层。端口默认 3306，文件级备份仅用它标识实例。比如 `/115open/backup/fnos/mysql/3306/wordpress/` 存放 wordpress 库的历次导出。可勾选「自定义远端目录」指定其他位置。已有任务沿用原路径。
+
 三种方式，新建任务时选：
 
 **① 连数据库导出（默认，推荐）**
@@ -332,6 +336,10 @@ QM_SMB_SHARE='\\nas\quantumark-inbox'
 | macOS / Linux（Python 3） | `python3 quantumark-1-pc.py` | 加 `--install` | 加 `--uninstall` |
 
 定时任务使用当前用户的 Windows 任务计划程序、macOS LaunchAgent 或 Linux systemd 用户定时器。运行时共享必须可访问。安装目录在 Windows 的 `%LOCALAPPDATA%\Quantumark\Quantumark-1-pc` 或其他系统的 `~/.local/share/quantumark/quantumark-1-pc`。可将单独下载的回执配置私密保存为该目录下的 `receipt.json`。取消定时保留脚本和增量清单。修改配置时先取消旧任务，再移走旧安装脚本并重新安装。
+
+### 设备云端容量
+
+仪表盘用一条灰阶容量条展示各设备的占比，暂无占用时显示灰色空条并说明原因。悬停或点按可查看设备名、所属计划、大小和文件数。统计来自本地云端文件索引，按计划和设备名分别计算，只计当前版本，不含待传文件、其他类型的任务和没有设备目录的根文件。不同计划的同名设备分别计入。直接在云盘修改的内容不会自动反映到索引中，重置索引也会清空相应统计。
 
 ### 运行与删除
 
