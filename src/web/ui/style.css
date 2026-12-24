@@ -986,3 +986,10 @@ button.db-segment::before { content: ""; display: block; height: 26px; margin: -
 @media (hover: none) {
   .db-track:not(:has(.db-segment:hover)) .db-segment:focus .db-tip { display: block; }
 }
+
+/* 双层图标沿用所在控件的前景色。 */
+svg .tint { fill: currentColor; fill-opacity: .16; }
+.sidebar-nav button.active .tint { fill-opacity: .32; }
+.sidebar .sidebar-nav button svg { width: 20px; height: 20px; }
+.main-shell .dashboard-metrics i svg { width: 22px; height: 22px; }
+.main-shell [data-act="local-enter"] svg { vertical-align: -4px; margin-right: 6px; }

@@ -78,7 +78,7 @@ function brandMark() {
 }
 
 function navIcon(name) {
-  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${NAV_ICONS[name] || ''}</svg>`;
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${NAV_ICONS[name] || ''}</svg>`;
 }
 
 // ---------- 工具 ----------
@@ -405,21 +405,23 @@ const TABS = [
 ];
 
 const NAV_ICONS = {
-  arrow: '<path d="M5 12h14m-6-6 6 6-6 6"/>',
+  arrow: '<path d="M6 18 18 6M7 6h11v11"/>',
   plus: '<path d="M5 12h14M12 5v14"/>',
-  folder: '<path d="M2 7V5a1 1 0 0 1 1-1h6l3 3h9a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7Z"/>',
-  activity: '<path d="M2 12h5l3-9 4 18 3-9h5"/>',
-  cloud: '<path d="M6 19a5 5 0 0 1-1-9.9A7 7 0 0 1 18.6 10 4.6 4.6 0 0 1 18 19Z"/>',
-  database: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0"/>',
-  laptop: '<rect x="4" y="4" width="16" height="13" rx="2"/><path d="M2 20h20"/>',
-  grid: '<path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/>',
-  dashboard: '<rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/>',
-  jobs: '<path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
-  runs: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
-  inbound: '<path d="M3 12h6"/><path d="M15 12h6"/><path d="m9 8-4 4 4 4"/><path d="m15 8 4 4-4 4"/>',
-  dests: '<rect width="18" height="8" x="3" y="3" rx="2"/><rect width="18" height="8" x="3" y="13" rx="2"/><path d="M7 7h.01"/><path d="M7 17h.01"/>',
-  restore: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
-  settings: '<path d="M4 21v-7"/><path d="M4 10V3"/><path d="M12 21v-9"/><path d="M12 8V3"/><path d="M20 21v-5"/><path d="M20 12V3"/><path d="M1 14h6"/><path d="M9 8h6"/><path d="M17 16h6"/>',
+  refresh: '<path d="M20.5 9a9 9 0 0 0-15-3L3 9m0-5v5h5m-4.5 6a9 9 0 0 0 15 3l2.5-3m0 5v-5h-5"/>',
+  logout: '<path class="tint" d="M11 3H6a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3h5"/><path d="M10 12h11m-4-4 4 4-4 4"/>',
+  folder: '<path class="tint" d="M2 17V6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v8a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3Z"/><path d="M2 10h20"/>',
+  activity: '<path d="M2 12h4l3-8 5 16 3-8h2"/><circle cx="20" cy="12" r="2" fill="currentColor" stroke="none"/>',
+  cloud: '<path class="tint" d="M7 19a5 5 0 0 1-1-9.9 6.5 6.5 0 0 1 12.8.9 4.6 4.6 0 0 1-1.4 9Z"/><path d="M6 9a5 5 0 0 1 3 .3"/>',
+  database: '<path class="tint" d="M4 6v12a8 3.5 0 0 0 16 0V6"/><ellipse cx="12" cy="6" rx="8" ry="3.5"/><path d="M4 12a8 3.5 0 0 0 16 0"/>',
+  laptop: '<rect class="tint" x="4" y="4" width="16" height="12" rx="2"/><path d="m4 16-2 3q0 1 2 1h16q2 0 2-1l-2-3"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="2"/><rect class="tint" x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/>',
+  dashboard: '<path class="tint" d="M3 17a10 10 0 1 1 18 0q-.6 1.5-2.5 1.5h-13Q3.6 18.5 3 17Z"/><path d="M12 14.5 17 9M6 12h.1M9 8h.1M13 7h.1"/><circle cx="12" cy="14.5" r="1.4" fill="currentColor"/>',
+  jobs: '<path class="tint" d="m12 2 10 5-10 5L2 7Z"/><path d="m2 12 10 5 10-5M2 17l10 5 10-5"/>',
+  runs: '<circle class="tint" cx="12" cy="12" r="9"/><path d="M12 6.5V12l4 2.5"/>',
+  inbound: '<path d="M11 16H5a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3M9 16v4m-3 0h6"/><rect class="tint" x="14" y="8" width="8" height="13" rx="2"/><path d="M17.5 18h1"/>',
+  dests: '<path class="tint" d="M4 6q.5-2 3-2h10q2.5 0 3 2l2 9H2Z"/><rect x="2" y="13" width="20" height="7" rx="2.5"/><path d="M6 16.5h.1m3 0h.1"/>',
+  restore: '<path d="M3 4v5h5M3 9a9.2 9.2 0 1 1 .4 7"/><path d="M12 8v8m-3-3 3 3 3-3"/>',
+  settings: '<path class="tint" d="M10 2h4l.7 2.5 2.4 1.4 2.5-.6 2 3.5-1.8 1.9v2.6l1.8 1.9-2 3.5-2.5-.6-2.4 1.4L14 22h-4l-.7-2.5-2.4-1.4-2.5.6-2-3.5 1.8-1.9v-2.6L2.4 8.8l2-3.5 2.5.6 2.4-1.4Z"/><circle cx="12" cy="12" r="3.5"/>',
 };
 
 // 把当前 DOM 的未提交输入写回状态；render() 会重建整个页面，必须先快照。
@@ -649,10 +651,10 @@ function render() {
           <span class="spacer"></span>
           <div class="header-meta">${serviceBadge()}</div>
           <button class="header-button icon-only" data-act="refresh" aria-label="刷新数据" title="刷新数据">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 4v5h5"/><path d="M4 13a8.1 8.1 0 0 0 15.5 2M20 20v-5h-5"/></svg>
+            ${navIcon('refresh')}
           </button>
           <button class="header-button" data-act="logout" aria-label="退出登录" title="退出登录">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/></svg>
+            ${navIcon('logout')}
             <span>退出登录</span>
           </button>
         </header>
@@ -3944,7 +3946,7 @@ function viewLocalPicker() {
   const isRestore = p.target === 'restore-item';
   const isInboundSource = p.target === 'inbound-source';
   const dirs = (p.dirs || []).map((d) =>
-    `<div style="margin:4px 0"><a href="#" data-act="local-enter" data-path="${esc(d.path)}"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-2px;margin-right:4px"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>${esc(d.name)}</a></div>`
+    `<div style="margin:4px 0"><a href="#" data-act="local-enter" data-path="${esc(d.path)}">${navIcon('folder')}${esc(d.name)}</a></div>`
   ).join('') || '<p class="hint">没有子目录</p>';
   const shortcutBtns = (p.shortcuts || []).map((sc) =>
     `<button class="small" data-act="local-enter" data-path="${esc(sc.path)}">${esc(sc.label)}${sc.writable ? ' · 可写' : ' · 只读'}</button>`
