@@ -69,9 +69,10 @@ const UI_STATE_KEY = 'quantumark_ui_state_v1';
 
 function brandMark() {
   return `<span class="brand__mark" aria-hidden="true">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M12 3.2 5 7.2v9.6l7 4 7-4V7.2l-7-4Z"/>
-      <path d="m8.8 12 2.1 2.1 4.4-4.4"/>
+    <svg viewBox="0 0 36 36" fill="none">
+      <path fill="#bb91ff" d="M18 1 35 10 18 19 1 10Z"/>
+      <path fill="#9951ff" d="M1 15 18 24 35 15V22L18 31 1 22Z"/>
+      <path fill="#eee1ff" d="m20 24 7-4 8 13h-9Z"/>
     </svg>
   </span>`;
 }
@@ -320,7 +321,7 @@ function renderAuth() {
             <p>自托管备份控制台</p>
           </div>
         </div>
-        <p>${setup ? '第一次启动，请先设置管理员密码。' : '本地数据经 CD2 安全上传至 115。'}</p>
+        <p>${setup ? '第一次启动，请先设置管理员密码。' : '登录后可管理备份计划、查看记录或恢复数据。'}</p>
         ${S.error ? `<div class="errbox">${esc(S.error)}</div>` : ''}
         ${setup ? `
           <label for="setup-code">设置码</label>
@@ -334,7 +335,7 @@ function renderAuth() {
           <input id="login-password" type="password" autocomplete="current-password" placeholder="输入管理员密码">
           <button class="primary auth-submit" data-act="login">登录控制台</button>
         `}
-        <div class="auth-footnote">QuantumArk · 数据始终通过 CD2 gRPC 接口访问 115</div>
+        <div class="auth-footnote">传输路径 · CloudDrive2 → 115 云盘</div>
       </div>
     </div>`;
 }
@@ -404,6 +405,14 @@ const TABS = [
 ];
 
 const NAV_ICONS = {
+  arrow: '<path d="M5 12h14m-6-6 6 6-6 6"/>',
+  plus: '<path d="M5 12h14M12 5v14"/>',
+  folder: '<path d="M2 7V5a1 1 0 0 1 1-1h6l3 3h9a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7Z"/>',
+  activity: '<path d="M2 12h5l3-9 4 18 3-9h5"/>',
+  cloud: '<path d="M6 19a5 5 0 0 1-1-9.9A7 7 0 0 1 18.6 10 4.6 4.6 0 0 1 18 19Z"/>',
+  database: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0"/>',
+  laptop: '<rect x="4" y="4" width="16" height="13" rx="2"/><path d="M2 20h20"/>',
+  grid: '<path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/>',
   dashboard: '<rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/>',
   jobs: '<path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
   runs: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
@@ -600,7 +609,8 @@ function render() {
   const current = TABS.find(([id]) => id === S.view) || TABS[0];
   const [, , title, description] = current;
   const tabs = TABS.map(([id, navLabel]) =>
-    `<button class="${S.view === id ? 'active' : ''}" data-act="tab" data-view="${id}" aria-current="${S.view === id ? 'page' : 'false'}">
+    `${id === 'dests' ? '<div class="nav-label">配置与恢复</div>' : ''}
+    <button class="${S.view === id ? 'active' : ''}" data-act="tab" data-view="${id}" aria-current="${S.view === id ? 'page' : 'false'}">
       ${navIcon(id)}<span>${navLabel}</span>
     </button>`
   ).join('');
@@ -621,28 +631,23 @@ function render() {
       <aside class="sidebar">
         <div class="brand">
           ${brandMark()}
-          <div>
-            <div class="brand__name">QuantumArk</div>
-            <div class="brand__tagline">备份管理器</div>
-          </div>
+          <div class="brand__name">QuantumArk</div>
         </div>
         <nav class="sidebar-nav" aria-label="主导航">
           <div class="nav-label">工作台</div>
           ${tabs}
         </nav>
         <div class="sidebar-footer">
-          <div class="sidebar-footer__row"><span>${serviceBadge()}</span><span class="sidebar-footer__value">v${esc(S.overview ? S.overview.version : '')}</span></div>
-          <div class="sidebar-footer__row"><span>传输通道</span><span class="sidebar-footer__value">CD2 → 115</span></div>
+          <div class="sidebar-footer__row">${navIcon('cloud')} CD2 → 115</div>
+          <div class="sidebar-footer__row">QuantumArk <span>v${esc(S.overview?.version || '—')}</span></div>
         </div>
       </aside>
       <div class="main-shell">
         <header class="main-header">
-          <div class="header-meta">
-            ${serviceBadge()}
-            <span class="version">v${esc(S.overview ? S.overview.version : '')}</span>
-            ${cooldown ? `<span class="badge bad">风控冷却至 ${esc(cooldown)}</span>` : ''}
-          </div>
+          <div class="breadcrumb">${navIcon('grid')} 工作台 <span>/</span> <strong>${current[1]}</strong></div>
+          <div class="compact-brand">${brandMark()} QuantumArk</div>
           <span class="spacer"></span>
+          <div class="header-meta">${serviceBadge()}</div>
           <button class="header-button icon-only" data-act="refresh" aria-label="刷新数据" title="刷新数据">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 4v5h5"/><path d="M4 13a8.1 8.1 0 0 0 15.5 2M20 20v-5h-5"/></svg>
           </button>
@@ -652,9 +657,9 @@ function render() {
           </button>
         </header>
         <main class="wrap">
+          ${cooldown ? `<div class="warnbox">风控冷却至 ${esc(cooldown)}</div>` : ''}
           ${S.view === 'dashboard' ? '' : `<div class="page-head">
             <div>
-              <div class="page-head__eyebrow">QuantumArk / Workspace</div>
               <h2>${title}</h2>
               <p>${description}</p>
             </div>
@@ -667,6 +672,11 @@ function render() {
         </main>
       </div>
     </div>`;
+  const nav = app.querySelector('.sidebar-nav');
+  const active = nav.querySelector('.active');
+  if (nav.scrollWidth > nav.clientWidth && active) {
+    nav.scrollLeft = active.offsetLeft - (nav.clientWidth - active.offsetWidth) / 2;
+  }
   document.title = `${title} · QuantumArk`;
 
 }
@@ -700,7 +710,7 @@ function deviceCapacity(jobs) {
   const summary = !plans.length ? '未建计划' : !devices.length ? '等待推送'
     : `${devices.length} 台 · ${fmtBytes(total)}`;
   return `<div class="capacity-row">
-    <a href="#inbound" title="查看设备">设备云端容量</a>
+    <a href="#inbound" title="查看设备">${navIcon('laptop')}设备云端容量</a>
     ${capacityBar(devices.filter(d => d.bytes > 0), total, '各设备云端容量占比')}
     <span>${summary}</span>
   </div>`;
@@ -718,35 +728,79 @@ function mysqlCapacity(jobs) {
   const summary = !tasks.length ? '未建导出任务' : !entries.length ? '待采集'
     : `${pending ? '部分 ' : ''}${entries.length} 个库 · ${fmtBytes(total)}`;
   return `<div class="capacity-row">
-    <a href="#jobs" title="管理任务">MySQL 源库容量</a>
+    <a href="#jobs" title="管理任务">${navIcon('database')}MySQL 源库容量</a>
     ${capacityBar(entries, total, '各库容量占比')}
     <span>${summary}</span>
   </div>`;
+}
+
+function backupArt() {
+  // 等距投影的存储层和数据轨迹。
+  return `<svg class="backup-art" viewBox="0 0 520 260" fill="none" aria-hidden="true">
+    <defs>
+      <radialGradient id="halo"><stop stop-color="#c493ff"/><stop offset=".45" stop-color="#8224ff"/><stop offset="1" stop-color="#5a0abb" stop-opacity="0"/></radialGradient>
+      <linearGradient id="glass" x2=".9" y2=".6"><stop stop-color="#ede2ff"/><stop offset=".32" stop-color="#a56aff"/><stop offset="1" stop-color="#4811aa"/></linearGradient>
+      <linearGradient id="rim"><stop stop-color="#8246ff"/><stop offset=".45" stop-color="#e6cfff"/><stop offset=".51" stop-color="#af70ff"/><stop offset="1" stop-color="#4e0ed6"/></linearGradient>
+      <pattern id="dots" width="5" height="5" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".8" fill="#eee0ff"/></pattern>
+      <filter id="grain"><feTurbulence baseFrequency=".74" numOctaves="3" stitchTiles="stitch"/></filter>
+      <g id="layer" stroke-linejoin="round">
+        <path d="M-111 0v12l111 53 111-53V0L0 53Z" fill="#281154" stroke="url(#rim)" stroke-width="2"/>
+        <path d="M-111 0 0-53 111 0 0 53Z" fill="url(#glass)" stroke="#eddfff" stroke-width="1.6"/>
+        <path d="M-94 0 0-45 94 0 0 45Z" fill="url(#dots)" opacity=".56"/>
+        <path d="m-98 12 39 19" stroke="#e8ddff" stroke-width="3"/>
+        <path d="m82 20 6-3m6-3 6-3" stroke="white" stroke-width="3"/>
+      </g>
+    </defs>
+    <ellipse cx="287" cy="144" rx="268" ry="198" fill="url(#halo)"/>
+    <path d="M0 0H520V260H0Z" filter="url(#grain)" opacity=".21"/>
+    <g stroke="#cfb3ff" opacity=".36">
+      ${Array.from({length:26},(_,i)=>`<path d="M-20 ${86+i*5} Q105 ${280-i*9} 260 130T550 ${68+i*6}"/>`).join('')}
+    </g>
+    <g transform="translate(284 84)">
+      <use href="#layer" y="76"/><use href="#layer" y="38"/><use href="#layer"/>
+      <path d="M-34 3 0-14 34 3M0-11v29" stroke="#fff" stroke-linejoin="round" stroke-width="8"/>
+    </g>
+    <path d="M113 51h16m-8-8v16m291 121h16m-8-8v16m25-147h10m-5-5v10M98 210h10m-5-5v10" stroke="#fff"/>
+  </svg>`;
 }
 
 function viewDashboard() {
   const jobs = S.overview ? S.overview.jobs : [];
   const running = jobs.filter((j) => j.running).length;
   const dataDir = S.overview ? S.overview.data_dir : '';
+  const ready = S.dests.length > 0;
+  const metrics = [
+    ['jobs', 'jobs', '备份任务', jobs.length],
+    ['runs', 'activity', '正在运行', running],
+    ['dests', 'cloud', '目的地', S.overview?.destinations ?? 0],
+  ];
   const cards = `
-    <div class="dashboard-heading"><h2>运行概览</h2>
-      <span>数据目录 <code>${esc(dataDir || '—')}</code></span>
+    <div class="dashboard-heading"><h1>运行概览</h1>
+      <span>${navIcon('folder')}数据目录 <code>${esc(dataDir || '—')}</code></span>
     </div>
     <div class="dashboard-metrics">
-      ${[['jobs', '备份任务', jobs.length], ['runs', '正在运行', running],
-        ['dests', '目的地', S.overview?.destinations ?? 0]].map(([view, label, count]) =>
-        `<a href="#${view}">${navIcon(view)}<span>${label}</span><strong>${count}</strong></a>`).join('')}
-    </div>
-    ${S.overview ? `<div class="capacity-rows">${deviceCapacity(jobs)}${mysqlCapacity(jobs)}</div>` : ''}`;
+      ${metrics.map(([view, icon, label, count]) =>
+        `<a href="#${view}"><i>${navIcon(icon)}</i><span>${label}</span>
+          <strong>${count}</strong>${navIcon('arrow')}</a>`).join('')}
+    </div>`;
+  const capacity = S.overview ? `
+    <section class="capacity-rows"><h2>容量分布</h2>
+      ${deviceCapacity(jobs)}${mysqlCapacity(jobs)}
+    </section>` : '';
 
   if (!jobs.length) {
-    return cards + `<div class="panel"><div class="empty-state">
-      <div>还没有备份任务。如果是全新部署的灾后恢复，可直接填 CD2 配置从云盘快速还原全部配置与数据；否则请先新增目的地并创建任务。</div>
-      <div class="empty-actions">
-        <button class="primary" data-act="tab" data-view="restore">从云盘灾难恢复</button>
-        <button data-act="tab" data-view="dests">去配置目的地</button>
+    return cards + `<section class="welcome">
+      ${backupArt()}
+      <div class="welcome-copy">
+        <div class="eyebrow">QUANTUMARK / BACKUP</div>
+        <h2>${ready ? '创建第一个备份任务' : '建立第一份备份'}</h2>
+        <p>${ready ? '目的地已就绪。选择要备份的目录或数据库，设置运行时间。' : '连接云端目的地，为本地目录或数据库安排定时备份。'}</p>
+        <div class="welcome-actions">
+          <button data-act="begin-backup" data-view="${ready ? 'jobs' : 'dests'}">${navIcon('plus')}${ready ? '新建任务' : '配置目的地'}</button>
+          <button data-act="tab" data-view="restore">${navIcon('restore')}从云端恢复</button>
+        </div>
       </div>
-    </div></div>`;
+    </section>` + capacity;
   }
   const rows = jobs.map((j) => {
     const last = j.last_run;
@@ -764,7 +818,7 @@ function viewDashboard() {
       </div></td>
     </tr>`;
   }).join('');
-  return cards + `<section class="dashboard-jobs">
+  return cards + capacity + `<section class="dashboard-jobs">
     <div class="dashboard-heading"><h2>最近任务</h2><a href="#jobs">管理任务 →</a></div>
     <div class="table-wrap"><table><thead><tr><th>任务</th><th>状态</th><th>上次运行</th><th>上次上传</th><th>下次</th><th></th></tr></thead>
     <tbody>${rows}</tbody></table></div></section>`;
@@ -812,9 +866,9 @@ function viewJobs() {
     return `<tr>
       <td>${esc(j.name)}${j.enabled ? '' : ' <span class="badge">已停用</span>'}
         <div class="sortcell">${optionSummary(j)}</div></td>
-      <td>${esc(j.destination_name)}<div class="sortcell mono">${esc(j.remote_dir)}</div></td>
-      <td title="${esc(j.cron || '')}">${esc(describeCronExpr(j.cron))}</td>
-      <td>${statusBadge(j.last_run && j.last_run.status, j.running)}</td>
+      <td data-label="目的地">${esc(j.destination_name)}<div class="sortcell mono">${esc(j.remote_dir)}</div></td>
+      <td data-label="定时" title="${esc(j.cron || '')}">${esc(describeCronExpr(j.cron))}</td>
+      <td data-label="状态">${statusBadge(j.last_run && j.last_run.status, j.running)}</td>
       <td><div class="row-actions">
         ${j.running
           ? `<button class="small danger" data-act="stop-job" data-id="${j.id}" ${S.busy['stop-' + j.id] ? 'disabled' : ''}>停止</button>`
@@ -834,7 +888,7 @@ function viewJobs() {
         <button class="primary" data-act="new-job" ${S.dests.length ? '' : 'disabled title="先创建目的地"'}>新建任务</button>
       </div>
       ${!S.dests.length ? '<div class="warnbox">还没有目的地。<button class="small" data-act="tab" data-view="dests">去配置目的地</button></div>' : ''}
-      ${S.jobs.length ? `<div class="table-wrap"><table><thead><tr><th>任务</th><th>目的地</th><th>定时</th><th>状态</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
+      ${S.jobs.length ? `<div class="table-wrap records"><table><thead><tr><th>任务</th><th>目的地</th><th>定时</th><th>状态</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
         : '<p class="hint">还没有任务。</p>'}
     </div>
     ${S.jobForm ? viewJobForm() : ''}
@@ -1234,12 +1288,12 @@ function readJobForm() {
 function runsRowsHtml(rows) {
   return rows.map((r) => `<tr>
       <td class="mono">#${r.id}</td>
-      <td>${esc(r.job_name || ('任务 ' + r.job_id))}</td>
-      <td>${statusBadge(r.status, r.status === 'running')}</td>
-      <td>${esc(r.started_at_text)}</td>
-      <td>${r.stats ? `${esc(r.stats.uploaded || 0)} 个 / ${fmtBytes(r.stats.uploaded_bytes)}` : '—'}</td>
-      <td>${esc(r.trigger === 'manual' ? '手动' : '定时')}</td>
-      <td class="error-cell" title="${esc(r.error || '')}">${esc(truncateText(r.error || '', 80))}</td>
+      <td data-label="任务">${esc(r.job_name || ('任务 ' + r.job_id))}</td>
+      <td data-label="状态">${statusBadge(r.status, r.status === 'running')}</td>
+      <td data-label="开始">${esc(r.started_at_text)}</td>
+      <td data-label="上传">${r.stats ? `${esc(r.stats.uploaded || 0)} 个 / ${fmtBytes(r.stats.uploaded_bytes)}` : '—'}</td>
+      <td data-label="触发">${esc(r.trigger === 'manual' ? '手动' : '定时')}</td>
+      <td data-label="说明" class="error-cell" title="${esc(r.error || '')}">${esc(truncateText(r.error || '', 80))}</td>
       <td><button class="small" data-act="open-log" data-run="${r.id}">日志</button></td>
     </tr>`).join('');
 }
@@ -1249,7 +1303,7 @@ function runsContentHtml(rows) {
     ? '<p class="hint">存在运行中的任务，记录会自动刷新。</p>'
     : '';
   if (!rows.length) return runningHint + '<p class="hint">还没有运行记录。</p>';
-  return runningHint + `<div class="table-wrap" data-runs-table><table><thead><tr><th>#</th><th>任务</th><th>状态</th><th>开始</th><th>上传</th><th>触发</th><th>说明</th><th></th></tr></thead><tbody>${runsRowsHtml(rows)}</tbody></table></div>`;
+  return runningHint + `<div class="table-wrap records" data-runs-table><table><thead><tr><th>#</th><th>任务</th><th>状态</th><th>开始</th><th>上传</th><th>触发</th><th>说明</th><th></th></tr></thead><tbody>${runsRowsHtml(rows)}</tbody></table></div>`;
 }
 
 function updateRunsContent() {
@@ -1887,11 +1941,11 @@ function viewInboundPlan(job) {
 function viewDests() {
   const rows = S.dests.map((d) => `<tr>
       <td>${esc(d.name)}</td>
-      <td class="mono">${esc(d.address)}</td>
-      <td class="mono">${esc(d.root)}<div class="sortcell">${d.manifest_synced_at_text ? '清单已同步：' + esc(d.manifest_synced_at_text) : '清单尚未同步'}</div>
+      <td data-label="CD2 地址" class="mono">${esc(d.address)}</td>
+      <td data-label="根路径 / 清单" class="mono">${esc(d.root)}<div class="sortcell">${d.manifest_synced_at_text ? '清单已同步：' + esc(d.manifest_synced_at_text) : '清单尚未同步'}</div>
         <div class="sortcell mono">${esc(d.manifest_remote_path || (d.root.replace(/\/+$/, '') + '/quantumark/config/quantumark-manifest.json'))}</div>
         ${d.manifest_cleanup_hint ? `<div class="sortcell">${esc(d.manifest_cleanup_hint)}</div>` : ''}</td>
-      <td>${esc(d.secret_masked)}</td>
+      <td data-label="凭据">${esc(d.secret_masked)}</td>
       <td><div class="row-actions">
         <button class="small" data-act="probe" data-id="${d.id}" ${S.busy['probe-' + d.id] ? 'disabled' : ''}>${S.busy['probe-' + d.id] ? '测试中…' : '测试连接'}</button>
         <button class="small" data-act="selftest" data-id="${d.id}" ${S.busy['selftest-' + d.id] ? 'disabled' : ''}>${S.busy['selftest-' + d.id] ? '自检中…' : '自检'}</button>
@@ -1907,8 +1961,8 @@ function viewDests() {
         <h2 style="margin:0">目的地</h2>
         <button class="primary" data-act="new-dest">新增目的地</button>
       </div>
-      ${S.dests.length ? `<div class="table-wrap"><table><thead><tr><th>名称</th><th>CD2 地址</th><th>根路径 / 清单</th><th>凭据</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
-        : '<p class="hint">还没有目的地。首版只支持 CD2，填好地址和 API Token 即可。</p>'}
+      ${S.dests.length ? `<div class="table-wrap records"><table><thead><tr><th>名称</th><th>CD2 地址</th><th>根路径 / 清单</th><th>凭据</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
+        : '<p class="hint">还没有目的地。添加 CloudDrive2 地址和 API Token，即可连接云盘。</p>'}
       <p class="hint">说明：备份管理器只认识 CD2 的地址和令牌，115 的读写都由 CD2 完成。点「同步清单」会把脱敏后的任务配置写入 <span class="mono">&lt;根路径&gt;/quantumark/config/quantumark-manifest.json</span>（不含密码与令牌），备份成功后也会按变更自动同步。根路径建议填备份根目录，例如 <span class="mono">/115open/backup</span>，清单与所有备份都在这里。清单请勿改名或删除，误删后点一次「同步清单」或下次同步会自动重建。</p>
       <p class="hint"><span class="mono">&lt;根路径&gt;/quantumark/</span> 是 QuantumArk 保留目录：勿把用户备份放进去，也勿改名或删除其中内容（含 <span class="mono">config/</span>）。</p>
     </div>
@@ -2684,6 +2738,17 @@ function viewSettings() {
 // ---------- 动作 ----------
 
 const actions = {
+  async 'begin-backup'(elm) {
+    const job = elm.dataset.view === 'jobs';
+    await actions.tab(elm);
+    // 返回引导页再进入时，继续填写已有草稿。
+    if (job && !S.jobForm) actions['new-job']();
+    if (!job && !S.destForm) await actions['new-dest']();
+    const name = document.getElementById(job ? 'f-name' : 'd-name');
+    name?.focus({ preventScroll: true });
+    name?.closest('.panel')?.scrollIntoView({ block: 'start' });
+  },
+
   async tab(elm) {
     snapshotForms();
     S.view = elm.dataset.view;
@@ -2704,7 +2769,7 @@ const actions = {
       S.restore.log.timer = null;
     }
     render();
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0 });
   },
 
   async refresh() {
@@ -4081,6 +4146,7 @@ window.addEventListener('hashchange', async () => {
   snapshotForms();
   S.view = view;
   if (view === 'runs') await loadRuns();
+  if (view === 'inbound') await loadInbound();
   if (view === 'restore') {
     initRestoreDefaultMode();
     await loadRestoreRuns();

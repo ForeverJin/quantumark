@@ -729,3 +729,18 @@ rustfmt --edition 2024 --check src/*.rs src/**/*.rs
 ```
 
 代码约定和"不要违反的约束"见 [AGENTS.md](AGENTS.md)。
+
+### 本地前端热更新
+
+在本机启动 QuantumArk（端口 8790），使用 Node.js 22 或更高版本，在项目根目录运行：
+
+```bash
+node scripts/dev-ui.mjs
+```
+
+打开 http://localhost:5173/ ，按 Ctrl+C 停止开发服务。无需安装 npm 依赖。
+
+- 保存 `src/web/ui/style.css` 会直接替换样式，页面和输入内容保持不变。
+- 保存 `src/web/ui/app.js` 或 `index.html` 会刷新当前页面。刷新前请先保存编辑内容，密码等临时输入不会保留。
+- 仅监听本机回环地址。接口转发到本机 8790，使用真实数据。请勿向外网开放开发端口。
+- 8790 仍提供编译时内嵌的页面。正式发布前需要重新构建，修改 Rust 代码也需要重新编译。
