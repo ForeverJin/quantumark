@@ -3,6 +3,7 @@ use super::*;
 use crate::{jobs::inbound as plan, store::devices::Managed};
 use axum::extract::ConnectInfo;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 #[derive(Deserialize, Serialize)]
@@ -84,14 +85,39 @@ fn due(f: &Folder, default: &str) -> bool {
         .and_then(|s| s.after(&t).next())
         .is_some_and(|next| next.timestamp() <= now())
 }
+// 一次请求只读取一遍受管设备。没有入站计划时不查表，也不跨请求保留设备配置。
+#[derive(Default)]
+pub(super) struct ManagedByJob(Option<BTreeMap<i64, Vec<Managed>>>);
+
+impl ManagedByJob {
+    pub(super) fn for_job(
+        &mut self,
+        store: &crate::store::Store,
+        job: i64,
+    ) -> ApiResult<&[Managed]> {
+        if self.0.is_none() {
+            let mut groups = BTreeMap::<i64, Vec<Managed>>::new();
+            for d in store.managed(None)? {
+                groups.entry(d.job).or_default().push(d);
+            }
+            self.0 = Some(groups);
+        }
+        Ok(self
+            .0
+            .as_ref()
+            .and_then(|g| g.get(&job))
+            .map_or(&[], Vec::as_slice))
+    }
+}
+
 pub(super) fn add_sources(
     s: &AppState,
-    job: i64,
-    sources: &mut std::collections::BTreeMap<String, Value>,
+    devices: &[Managed],
+    sources: &mut BTreeMap<String, Value>,
     details: &mut transfers::Details,
 ) -> ApiResult<()> {
-    for d in s.store.managed(None)?.into_iter().filter(|d| d.job == job) {
-        let p = Profile::read(s, &d)?;
+    for d in devices {
+        let p = Profile::read(s, d)?;
         let info = details.entry(d.name.clone()).or_default();
         info["online"] = json!(d.seen.is_some_and(|at| now() - at < 900));
         info["enabled"] = json!(p.enabled);
@@ -132,7 +158,10 @@ pub(super) fn add_sources(
                         .and_then(|v| v["at"].as_str())
                 })
                 .max();
-            sources.insert(d.name, json!({"bytes":bytes,"files":files,"at_text":at}));
+            sources.insert(
+                d.name.clone(),
+                json!({"bytes":bytes,"files":files,"at_text":at}),
+            );
         }
     }
     Ok(())
@@ -601,6 +630,37 @@ pub async fn sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn 多个计划复用本次请求内的设备分组() {
+        let (_dir, state, dest) = crate::web::api::tests::test_state();
+        let store = &state.store;
+        let add = |name: &str| {
+            let id = store
+                .insert_job(
+                    name, true, "mirror", dest, "/backup", None, None, "{}", None,
+                )
+                .unwrap();
+            store.manage(id, name, "test").unwrap();
+            id
+        };
+        let first = add("主机");
+        let second = add("笔记本");
+        let mut groups = ManagedByJob::default();
+        assert_eq!(groups.for_job(store, first).unwrap()[0].name, "主机");
+        store.manage(second, "新增设备", "test").unwrap();
+        // 同一请求不再查询，下一请求立即可见。
+        let rows = groups.for_job(store, second).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "笔记本");
+        assert_eq!(
+            ManagedByJob::default()
+                .for_job(store, second)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
 
     #[test]
     fn 目录继承设备周期并支持单次请求() {

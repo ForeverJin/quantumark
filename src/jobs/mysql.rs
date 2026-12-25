@@ -132,10 +132,11 @@ async fn run_dump(
     }
     ctx.checkpoint()?;
 
-    cleanup_pending(ctx, dest, store, job_id).await?;
+    cleanup_pending(ctx, dest, store, job_id, remote_dir).await?;
     let mut dirs = RemoteDirCache::load(store, job_id).map_err(RunAbort::Error)?;
     ensure_dir_cached(ctx, dest, store, &mut dirs, remote_dir).await?;
 
+    ctx.with_stats(|s| s.pending_initial_files = Some(databases.len() as u64));
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let ext = if recipient.is_some() {
         ".zst.age"
@@ -191,7 +192,7 @@ async fn run_dump(
         let mut pipe = Pipeline::start(stages).map_err(RunAbort::Error)?;
         let reader = pipe.take_reader();
 
-        let progress = Arc::new(AtomicU64::new(0));
+        let progress = ctx.upload_counter();
         let ticker = spawn_progress_logger(ctx, progress.clone(), db.clone());
 
         let upload = dest
@@ -423,11 +424,10 @@ async fn run_files(
         ));
     }
 
-    let excludes = merged_excludes(&opts.exclude);
     if as_archive {
         let archive_opts = ArchiveOptions {
             source,
-            exclude: excludes,
+            exclude: merged_excludes(&opts.exclude),
             zstd_level: opts.zstd_level,
             age_recipient: opts.age_recipient.clone(),
         };
@@ -442,20 +442,22 @@ async fn run_files(
         )
         .await
     } else {
-        let mirror_opts = MirrorOptions {
-            source,
-            include: Vec::new(),
-            exclude: excludes,
-            // 数据目录不做同步删除：删表留下的云端旧文件留着更安全；
-            // 也不删本地（数据库文件不能删）
-            sync_delete: false,
-            skip_adopt: false,
-            delete_local: false,
-            local_trash: None,
-            // MySQL 数据目录按文件镜像，不是多设备投递队列
-            inbound: None,
-        };
+        let mirror_opts = mirror_options(opts);
         mirror::run(ctx, dest, store, job_id, remote_dir, &mirror_opts).await
+    }
+}
+
+/// 执行和预览必须使用相同的排除规则。数据目录不做同步删除，也不删除本地文件。
+pub(crate) fn mirror_options(opts: &MysqlOptions) -> MirrorOptions {
+    MirrorOptions {
+        source: opts.source.trim().to_owned(),
+        include: Vec::new(),
+        exclude: merged_excludes(&opts.exclude),
+        sync_delete: false,
+        skip_adopt: false,
+        delete_local: false,
+        local_trash: None,
+        inbound: None,
     }
 }
 
@@ -478,7 +480,7 @@ pub fn default_excludes() -> Vec<String> {
     .collect()
 }
 
-fn merged_excludes(user: &[String]) -> Vec<String> {
+pub(crate) fn merged_excludes(user: &[String]) -> Vec<String> {
     let mut out = default_excludes();
     for rule in user {
         let rule = rule.trim();

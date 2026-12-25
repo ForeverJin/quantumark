@@ -563,17 +563,18 @@ async fn run_state(
 
 async fn capacity(State(s): State<Arc<AppState>>, Extension(k): Extension<AccessKey>) -> Reply {
     let mut items = Vec::new();
+    let mut managed = devices::ManagedByJob::default();
     for id in visible(&s, &k)?.into_keys() {
         let Some(job) = s.store.get_job(id)? else {
             continue;
         };
         let mut item = json!({"id":id,"name":job.name});
         if let Grant::Device { device, .. } = &k.grant {
-            item["device"] = device_usage(&s, id, &mut Default::default())?
+            item["device"] = device_usage(&s, id, &mut managed, &mut Default::default())?
                 .into_iter()
                 .find(|d| d["name"] == *device)
                 .unwrap_or(Value::Null);
-        } else if job.kind == "mirror" {
+        } else if capacity_mode(&job) == "mirror" {
             let (files, bytes) = s.store.mirror_usage(id)?;
             item["files"] = json!(files);
             item["cloud_bytes"] = json!(bytes);
@@ -629,7 +630,67 @@ async fn receipt(
 
 #[cfg(test)]
 mod tests {
-    use super::private;
+    use super::*;
+
+    #[tokio::test]
+    async fn mysql镜像无增量时概览与开放接口仍按索引统计() {
+        let (_dir, state, dest_id) = crate::web::api::tests::test_state();
+        let s = Arc::new(state);
+        let job_id = s
+            .store
+            .insert_job(
+                "数据库",
+                true,
+                "mysql",
+                dest_id,
+                "/backup/db",
+                None,
+                None,
+                r#"{"mode":"mirror","source":"/host/mysql"}"#,
+                None,
+            )
+            .unwrap();
+        s.store
+            .upsert_file(&crate::model::FileRow {
+                job_id,
+                rel: "ibdata1".into(),
+                size: 256,
+                mtime_ns: 0,
+                sha1: None,
+                remote_path: "/backup/db/ibdata1".into(),
+                updated_at: 0,
+            })
+            .unwrap();
+        for uploaded in [1, 0] {
+            let run = s.store.start_run(job_id, "manual", "").unwrap();
+            let stats = crate::model::RunStats {
+                uploaded,
+                uploaded_bytes: uploaded * 256,
+                local_bytes: Some(256),
+                ..Default::default()
+            };
+            s.store.finish_run(run, "success", &stats, None).unwrap();
+        }
+        let key = AccessKey {
+            id: 1,
+            name: "只读".into(),
+            grant: Grant::Task { job_id },
+            can_run: false,
+            suffix: String::new(),
+            last_used: None,
+            created_at: 0,
+            secret: String::new(),
+        };
+        let Json(view) = overview(State(s.clone()), Query(OverviewQuery { transfers: false }))
+            .await
+            .unwrap();
+        let Json(api) = capacity(State(s), Extension(key)).await.ok().unwrap();
+        for data in [&view["jobs"][0]["local_backup"], &api["items"][0]] {
+            assert_eq!(data["cloud_bytes"], 256);
+            assert_eq!(data["source_bytes"], 256);
+            assert_eq!(data["files"], 1);
+        }
+    }
 
     #[test]
     fn 限制开放接口的连接来源() {

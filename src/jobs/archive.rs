@@ -4,8 +4,7 @@
 // 只有上传成功且打包进程全部正常退出，才记录这次归档并做保留份数轮转。
 
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::pipeline::{Pipeline, StageSpec, program_available};
@@ -66,7 +65,7 @@ pub async fn run(
         ));
     }
 
-    cleanup_pending(ctx, dest, store, job_id).await?;
+    cleanup_pending(ctx, dest, store, job_id, remote_dir).await?;
     let mut dirs = RemoteDirCache::load(store, job_id).map_err(RunAbort::Error)?;
     ensure_dir_cached(ctx, dest, store, &mut dirs, remote_dir).await?;
 
@@ -108,6 +107,7 @@ pub async fn run(
     ctx.with_stats(|s| {
         s.scanned = 1;
         s.candidates = 1;
+        s.pending_initial_files = Some(1);
     });
     ctx.info(format!(
         "开始打包 {} → {}（{}）",
@@ -118,7 +118,7 @@ pub async fn run(
     let mut pipe = Pipeline::start(stages).map_err(RunAbort::Error)?;
     let reader = pipe.take_reader();
 
-    let progress = Arc::new(AtomicU64::new(0));
+    let progress = ctx.upload_counter();
     let ticker = {
         let ctx = ctx.clone();
         let progress = progress.clone();

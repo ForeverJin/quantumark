@@ -98,6 +98,8 @@ function Invoke-ManagedPush {
             $report.ok = $true
             $report.bytes = $batch.Bytes
             $report.files = $batch.Files
+            $report.sent = $batch.Sent
+            $report.sent_bytes = $batch.SentBytes
         } catch {
             Write-Warning '推送失败，请检查目录、授权范围和共享权限'
             $code = 1

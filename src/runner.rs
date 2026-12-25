@@ -23,6 +23,11 @@ use crate::store::{Store, now};
 const COOLDOWN_KEY: &str = "cooldown_until";
 
 enum WorkItem {
+    Drill {
+        job_id: i64,
+        identity: String,
+        scheduled: bool,
+    },
     Backup {
         job_id: i64,
         trigger: String,
@@ -44,6 +49,7 @@ struct Inner {
     sealer: Arc<Sealer>,
     config: Config,
     tx: mpsc::Sender<WorkItem>,
+    current: Mutex<Option<(i64, RunCtx)>>,
     /// 正在跑或排队中的备份任务
     active: Mutex<HashMap<i64, String>>,
     /// 正在跑的备份任务 → 取消标志
@@ -62,6 +68,7 @@ impl Runner {
             sealer,
             config,
             tx,
+            current: Mutex::new(None),
             active: Mutex::new(HashMap::new()),
             cancels: Mutex::new(HashMap::new()),
             active_restores: Mutex::new(HashSet::new()),
@@ -76,17 +83,46 @@ impl Runner {
                     inner: inner.clone(),
                 };
                 match item {
+                    WorkItem::Drill {
+                        job_id,
+                        identity,
+                        scheduled,
+                    } => {
+                        let outcome = worker.run_drill(job_id, &identity, scheduled).await;
+                        let summary = match outcome {
+                            Ok(msg) => msg,
+                            Err(RunAbort::Cancelled) => "已取消".into(),
+                            Err(reason) => {
+                                let event = if matches!(reason, RunAbort::RiskControl(_)) {
+                                    set_cooldown(
+                                        &inner.store,
+                                        now() + inner.store.policy().cooldown_minutes as i64 * 60,
+                                    );
+                                    "恢复演练触发风控冷却"
+                                } else {
+                                    "恢复演练失败"
+                                };
+                                worker.alert(format!("任务 #{job_id} {event}"));
+                                format!("未通过 · {}", reason.status_message().1)
+                            }
+                        };
+                        if let Err(e) = inner.store.finish_drill(job_id, &summary, scheduled) {
+                            tracing::warn!(job_id, "无法保存演练结果：{e}");
+                        }
+                        inner.cancels.lock().await.remove(&job_id);
+                        inner.active.lock().await.remove(&job_id);
+                    }
                     WorkItem::Backup { job_id, trigger } => {
                         if let Err(e) = worker.run_job(job_id, &trigger).await {
                             tracing::error!(job_id, "任务执行失败: {e}");
-                            // 目的地凭据缺失等可能在创建运行记录前失败，调用方仍需能查到终态。
-                            if trigger.starts_with("api-")
-                                && matches!(inner.store.api_run_id(job_id, &trigger), Ok(None))
-                                && let Ok(id) = inner.store.start_run(job_id, &trigger, "")
+                            worker.alert(format!("任务 #{job_id} 启动失败"));
+                            // 启动阶段失败也应出现在仪表盘。进入 run_job 的执行阶段后由 finish 写终态。
+                            if let Ok(id) = inner.store.start_run(job_id, &trigger, "")
                             {
-                                let _ = inner.store.finish_run(id, "failed", &Default::default(), Some("启动任务失败，请检查服务日志"));
+                                let _ = inner.store.finish_run(id, "failed", &Default::default(), Some("任务启动失败，请检查目的地凭据和服务日志"));
                             }
                         }
+                        *inner.current.lock().await = None;
                         inner.active.lock().await.remove(&job_id);
                     }
                     WorkItem::Restore {
@@ -104,6 +140,100 @@ impl Runner {
             }
         });
         runner
+    }
+
+    fn alert(&self, event: String) {
+        crate::alerts::notify(&self.inner.store, &self.inner.sealer, event);
+    }
+
+    pub async fn progress(&self, id: i64) -> Option<serde_json::Value> {
+        self.inner
+            .current
+            .lock()
+            .await
+            .as_ref()
+            .filter(|(job, _)| *job == id)
+            .map(|(_, ctx)| ctx.progress())
+    }
+
+    pub async fn enqueue_drill(
+        &self,
+        job_id: i64,
+        identity: String,
+        scheduled: bool,
+    ) -> Result<(), String> {
+        if get_cooldown(&self.inner.store).is_some_and(|t| t > now()) {
+            return Err("风控冷却中，稍后再演练".into());
+        }
+        let mut active = self.inner.active.lock().await;
+        if active.contains_key(&job_id) {
+            return Err("任务正在运行或排队中".into());
+        }
+        if scheduled
+            && !self
+                .inner
+                .store
+                .drill_status(job_id)?
+                .1
+                .is_some_and(|at| at <= now())
+        {
+            return Err("尚未到演练时间".into());
+        }
+        let slot = self
+            .inner
+            .tx
+            .try_reserve()
+            .map_err(|_| "队列繁忙，请稍后重试")?;
+        active.insert(job_id, "drill".into());
+        self.inner
+            .cancels
+            .lock()
+            .await
+            .insert(job_id, Arc::default());
+        slot.send(WorkItem::Drill {
+            job_id,
+            identity,
+            scheduled,
+        });
+        Ok(())
+    }
+
+    async fn run_drill(
+        &self,
+        id: i64,
+        identity: &str,
+        scheduled: bool,
+    ) -> Result<String, RunAbort> {
+        let store = &self.inner.store;
+        let job = store
+            .get_job(id)
+            .map_err(RunAbort::Error)?
+            .ok_or_else(|| RunAbort::Error("任务不存在".into()))?;
+        let cancel = self
+            .inner
+            .cancels
+            .lock()
+            .await
+            .get(&id)
+            .cloned()
+            .ok_or(RunAbort::Cancelled)?;
+        if cancel.load(std::sync::atomic::Ordering::Relaxed)
+            || get_cooldown(store).is_some_and(|t| t > now())
+            || (scheduled
+                && (!job.enabled || store.drill_status(id).map_err(RunAbort::Error)?.0 == 0))
+        {
+            return Err(RunAbort::Cancelled);
+        }
+        let invalid = || RunAbort::Error("请核对目的地配置和凭据".into());
+        let row = store
+            .get_destination(job.destination_id)
+            .map_err(|_| invalid())?
+            .ok_or_else(invalid)?;
+        let cfg = row.config().map_err(|_| invalid())?;
+        let secret = decrypt_dest_secret(&self.inner.sealer, &row).map_err(|_| invalid())?;
+        let dest = Cd2Destination::new(&cfg.address, secret, &cfg.root, &store.policy())
+            .map_err(|_| invalid())?;
+        crate::drill::run(store, &job, &cfg.root, &dest, identity, cancel).await
     }
 
     /// 排入队列。已在跑或排队时返回错误。
@@ -177,6 +307,15 @@ impl Runner {
         }
         tracing::info!(restore_id, "灾难恢复任务已排队");
         Ok(restore_id)
+    }
+
+    pub async fn stop_drill(&self, id: i64) -> Result<(), String> {
+        // 复核队列中的任务类型，避免过期的演练弹窗取消下一轮备份。
+        let active = self.inner.active.lock().await;
+        if !active.get(&id).is_some_and(|kind| kind == "drill") {
+            return Err("演练已经结束".into());
+        }
+        self.stop(id).await
     }
 
     /// 请求停止正在跑的任务。
@@ -275,6 +414,7 @@ impl Runner {
             .await
             .insert(job_id, cancel.clone());
         let ctx = RunCtx::new(run_id, &job.name, policy.clone(), cancel, log_file);
+        *self.inner.current.lock().await = Some((job_id, ctx.clone()));
 
         ctx.info(format!(
             "开始运行：{}（{}，目的地 {} {}，远端目录 {}）",
@@ -283,6 +423,7 @@ impl Runner {
 
         // 每次实际执行（含定时触发）复核授权路径，防止注册后改成指向其他目录的链接。
         if let Err(e) = store.check_api_source(&job, &self.inner.config.data_dir) {
+            self.alert(format!("任务 #{job_id} 配置检查失败"));
             finish(&store, &ctx, run_id, Err(RunAbort::Error(e)));
             self.inner.cancels.lock().await.remove(&job_id);
             return Ok(());
@@ -292,6 +433,7 @@ impl Runner {
             match Cd2Destination::new(&dest_cfg.address, secret, &dest_cfg.root, &policy) {
                 Ok(d) => std::sync::Arc::new(d),
                 Err(e) => {
+                    self.alert(format!("任务 #{job_id} 目的地不可用"));
                     finish(
                         &store,
                         &ctx,
@@ -306,6 +448,7 @@ impl Runner {
         let kind = match job.kind() {
             Ok(k) => k,
             Err(e) => {
+                self.alert(format!("任务 #{job_id} 配置检查失败"));
                 finish(&store, &ctx, run_id, Err(RunAbort::Error(e)));
                 self.inner.cancels.lock().await.remove(&job_id);
                 return Ok(());
@@ -398,6 +541,16 @@ impl Runner {
             }
         }
 
+        if matches!(result, Err(RunAbort::RiskControl(_))) {
+            self.alert(format!(
+                "任务 #{job_id} 触发风控，冷却 {} 分钟",
+                policy.cooldown_minutes
+            ));
+        } else if !matches!(result, Err(RunAbort::Cancelled))
+            && (result.is_err() || ctx.stats_snapshot().failed > 0)
+        {
+            self.alert(format!("任务 #{job_id} 备份失败或部分失败"));
+        }
         finish(&store, &ctx, run_id, result);
         self.inner.cancels.lock().await.remove(&job_id);
         Ok(())
@@ -470,6 +623,7 @@ impl Runner {
         if let Err(RunAbort::RiskControl(msg)) = &result {
             let until = now() + (policy.cooldown_minutes as i64) * 60;
             set_cooldown(&store, until);
+            self.alert(format!("恢复 #{restore_id} 触发风控冷却"));
             ctx.warn(format!(
                 "恢复期间触发风控/限流：{msg}；已设置 {} 分钟冷却，期间定时备份不会启动",
                 policy.cooldown_minutes

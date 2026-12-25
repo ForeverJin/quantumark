@@ -7,6 +7,11 @@ const port = 5173;
 const backend = 'http://127.0.0.1:8790';
 const ui = new URL('../src/web/ui/', import.meta.url);
 const assets = new Map([
+  ['/static/dashboard.js', [new URL('dashboard.js', ui), 'text/javascript']],
+  ['/static/polling.js', [new URL('polling.js', ui), 'text/javascript']],
+  ['/static/device-settings.js', [new URL('device-settings.js', ui), 'text/javascript']],
+  ['/static/extensions.js', [new URL('extensions.js', ui), 'text/javascript']],
+  ['/static/preview.js', [new URL('preview.js', ui), 'text/javascript']],
   ['/', [new URL('index.html', ui), 'text/html']],
   ['/static/style.css', [new URL('style.css', ui), 'text/css']],
   ['/static/app.js', [new URL('app.js', ui), 'text/javascript']],

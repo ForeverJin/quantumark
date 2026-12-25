@@ -51,6 +51,7 @@ pub fn spawn(runner: Runner, store: Arc<Store>) -> tokio::task::JoinHandle<()> {
             let alive: Vec<i64> = jobs.iter().map(|j| j.id).collect();
             states.retain(|id, _| alive.contains(id));
 
+            // 演练排在同一时刻到期的备份之后，冷却和暂停时不读取云端。
             for job in jobs {
                 let Some(expr) = job.cron.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
                     continue;
@@ -96,12 +97,26 @@ pub fn spawn(runner: Runner, store: Arc<Store>) -> tokio::task::JoinHandle<()> {
                     }
                 }
 
+                // 演练占用同一任务时保留本次到期时间，结束后再补跑一次。
+                if runner.has_trigger(job.id, "drill").await {
+                    continue;
+                }
                 match runner.enqueue(job.id, "schedule").await {
                     Ok(()) => {}
                     Err(e) => tracing::info!(job.id, "跳过定时触发: {e}"),
                 }
                 // 从「现在」往后推，避免一次补跑多个错过的时间点
                 state.next_due = next_after(&state.schedule, now_local);
+            }
+            if !get_cooldown(&store).is_some_and(|t| t > now()) {
+                match store.due_drills() {
+                    Ok(ids) => {
+                        for id in ids {
+                            let _ = runner.enqueue_drill(id, String::new(), true).await;
+                        }
+                    }
+                    Err(e) => tracing::warn!("读取演练计划失败：{e}"),
+                }
             }
         }
     })

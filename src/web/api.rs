@@ -1,4 +1,6 @@
 pub mod devices;
+pub mod operations;
+pub mod preview;
 pub mod open;
 pub mod transfers;
 // JSON 接口实现。
@@ -65,10 +67,16 @@ fn random_token(bytes: usize) -> String {
     hex::encode(buf)
 }
 
-async fn new_session(state: &AppState) -> Result<(String, String), ApiError> {
+async fn new_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    hash: &str,
+) -> Result<(String, String), ApiError> {
     let token = random_token(32);
     let csrf = random_token(16);
-    state.store.put_session(&token, &csrf)?;
+    state
+        .store
+        .put_session(&token, &csrf, &operations::device(headers), hash)?;
     Ok((token, csrf))
 }
 
@@ -83,6 +91,7 @@ pub struct LoginReq {
 
 pub async fn login(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> ApiResult<Response> {
     let stored = state
@@ -97,7 +106,7 @@ pub async fn login(
         tokio::time::sleep(Duration::from_millis(800)).await;
         return Err(ApiError("密码不正确".into()));
     }
-    let (token, csrf) = new_session(&state).await?;
+    let (token, csrf) = new_session(&state, &headers, &stored).await?;
     Ok((
         [(header::SET_COOKIE, session_cookie(&token))],
         Json(json!({ "csrf": csrf })),
@@ -119,6 +128,7 @@ pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<
             .get_session(&token)
             .ok()
             .flatten()
+            .filter(|(_, at)| now() - *at <= crate::web::SESSION_IDLE_SECS)
             .map(|(csrf, _)| csrf),
         None => None,
     };
@@ -138,6 +148,7 @@ pub struct SetupReq {
 
 pub async fn setup(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<SetupReq>,
 ) -> ApiResult<Response> {
     if !state.needs_setup() {
@@ -154,9 +165,8 @@ pub async fn setup(
         return Err(ApiError("管理员密码至少 8 位".into()));
     }
     let hash = hash_password(&req.password)?;
-    state.store.set_setting("admin_password_hash", &hash)?;
-    state.store.set_setting("setup_code", "")?;
-    let (token, csrf) = new_session(&state).await?;
+    state.store.replace_password(Some(""), &hash, None)?;
+    let (token, csrf) = new_session(&state, &headers, &hash).await?;
     Ok((
         [(header::SET_COOKIE, session_cookie(&token))],
         Json(json!({ "csrf": csrf })),
@@ -172,6 +182,7 @@ pub struct PasswordReq {
 
 pub async fn change_password(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<PasswordReq>,
 ) -> ApiResult<Json<Value>> {
     let stored = state
@@ -185,9 +196,10 @@ pub async fn change_password(
     if req.new.chars().count() < 8 {
         return Err(ApiError("新密码至少 8 位".into()));
     }
+    let token = cookie_value(&headers, "qm_session");
     state
         .store
-        .set_setting("admin_password_hash", &hash_password(&req.new)?)?;
+        .replace_password(Some(&stored), &hash_password(&req.new)?, token.as_deref())?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -199,6 +211,18 @@ pub struct OverviewQuery {
     transfers: bool,
 }
 
+// MySQL 文件级备份与普通目录采用同一容量口径。镜像看索引，只有归档看单轮上传量。
+fn capacity_mode(job: &crate::model::JobRow) -> &str {
+    if job.kind != "mysql" {
+        return &job.kind;
+    }
+    match serde_json::from_str::<MysqlOptions>(&job.options_json) {
+        Ok(opts) if opts.mode.trim().eq_ignore_ascii_case("mirror") => "mirror",
+        Ok(opts) if opts.mode.trim().eq_ignore_ascii_case("archive") => "archive",
+        _ => "dump",
+    }
+}
+
 pub async fn overview(
     State(state): State<Arc<AppState>>,
     Query(query): Query<OverviewQuery>,
@@ -206,6 +230,8 @@ pub async fn overview(
     let jobs = state.store.list_jobs()?;
     let destinations = state.store.list_destinations()?;
     let mut job_views = Vec::new();
+    let successes = state.store.success_times()?;
+    let mut managed = devices::ManagedByJob::default();
     for job in &jobs {
         let last = state.store.list_runs(Some(job.id), 1)?.into_iter().next();
         let next = if job.enabled {
@@ -228,17 +254,18 @@ pub async fn overview(
             "keep": job.keep,
             "waiting_for_push": mirror::waiting_for_push(&state.store, &job).await,
             "running": state.runner.is_active(job.id).await,
+            "drilling": state.runner.has_trigger(job.id, "drill").await,
+            "created_at": job.created_at,
+            "last_success_at": successes.get(&job.id),
+            "last_success_text": successes.get(&job.id).copied().map(fmt_ts),
+            "progress": state.runner.progress(job.id).await,
             "last_run": last.map(|r| run_view(&r, Some(&job.name))),
             "next_run": next,
         });
+        let mode = capacity_mode(job);
         if job.kind == "mysql" {
-            let mode = serde_json::from_str::<Value>(&job.options_json)
-                .ok()
-                .and_then(|v| v.get("mode").and_then(Value::as_str).map(str::to_string))
-                .unwrap_or_else(|| "dump".to_string());
-            let is_dump = mode.is_empty() || mode == "dump";
-            view["mode"] = json!(if is_dump { "dump" } else { mode.as_str() });
-            if is_dump {
+            view["mode"] = json!(mode);
+            if mode == "dump" {
                 let usage = state.store.archive_usage(job.id)?;
                 view["mysql_history"] = json!({ "files": usage.files, "bytes": usage.bytes });
                 // 比较只用同一次完整导出的数据，旧记录仍可展示整轮上传量。
@@ -255,10 +282,12 @@ pub async fn overview(
                 }
             }
         }
-        if job.kind == "mirror" {
-            if let Ok(opts) = inbound_options(job) {
+        if mode == "mirror" {
+            if job.kind == "mirror"
+                && let Ok(opts) = inbound_options(job)
+            {
                 let mut details = std::collections::BTreeMap::new();
-                view["devices"] = json!(device_usage(&state, job.id, &mut details)?);
+                view["devices"] = json!(device_usage(&state, job.id, &mut managed, &mut details)?);
                 if query.transfers {
                     view["inbox"] = state.transfers.snapshot(&state.store, job, opts, &view, &details);
                     view["transfer"] = json!(details);
@@ -272,7 +301,7 @@ pub async fn overview(
                     "cloud_bytes": bytes, "files": files,
                 });
             }
-        } else if job.kind == "archive" {
+        } else if mode == "archive" {
             let usage = state.store.archive_usage(job.id)?;
             let latest = usage.latest.filter(|(_, s)| s.uploaded == 1);
             view["local_backup"] = json!({
@@ -287,6 +316,9 @@ pub async fn overview(
     let cooldown = get_cooldown(&state.store).filter(|t| *t > now());
     Ok(Json(json!({
         "jobs": job_views,
+        "operations": true,
+        "health_days": state.store.health_days(),
+        "trend": state.store.trend()?,
         "destinations": destinations.len(),
         "cooldown_until": cooldown.map(fmt_ts),
         "version": env!("CARGO_PKG_VERSION"),
@@ -453,6 +485,12 @@ pub async fn update_destination(
         if job.destination_id != id {
             continue;
         }
+        if state.runner.is_active(job.id).await {
+            return Err(ApiError(format!(
+                "任务「{}」正在运行或排队，请结束后再修改目的地",
+                job.name
+            )));
+        }
         if !path_within_root(&job.remote_dir, &root)
             || manifest::is_reserved_path(&root, &job.remote_dir)
         {
@@ -461,7 +499,7 @@ pub async fn update_destination(
     }
     if !outside.is_empty() {
         return Err(ApiError(format!(
-            "以下任务的远端目录不在新根路径 {} 之下，不能保存：{}。请先修改这些任务的远端目录",
+            "以下任务不在新根路径 {} 内或会进入保留目录，不能保存：{}。请选用兼容的根路径，换盘请另建目的地和任务",
             root,
             outside.join("、")
         )));
@@ -1047,6 +1085,7 @@ pub async fn list_jobs(State(state): State<Arc<AppState>>) -> ApiResult<Json<Val
             "keep": job.keep,
             "options": serde_json::from_str::<Value>(&job.options_json).unwrap_or(Value::Null),
             "has_secret": job.secret_sealed.is_some(),
+            "drilling": state.runner.has_trigger(job.id, "drill").await,
             "waiting_for_push": mirror::waiting_for_push(&state.store, &job).await,
             "running": state.runner.is_active(job.id).await,
             "last_run": last.map(|r| run_view(&r, Some(&job.name))),
@@ -1169,7 +1208,7 @@ pub async fn reset_index(
     Ok(Json(json!({ "ok": true })))
 }
 
-/// 预览镜像任务会做哪些事（不写任何东西）。
+/// 只读预览，扫描和索引比对均在阻塞线程执行。
 pub async fn dry_run_job(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
@@ -1178,16 +1217,17 @@ pub async fn dry_run_job(
         .store
         .get_job(id)?
         .ok_or_else(|| ApiError("任务不存在".into()))?;
-    let kind = job.kind().map_err(ApiError)?;
-    if kind != JobKind::Mirror {
-        return Err(ApiError("只有目录镜像任务支持预览".into()));
+    if state.runner.is_active(id).await {
+        return Err("任务正在运行或排队，请结束后再预览".into());
     }
-    let opts: MirrorOptions = serde_json::from_str(&job.options_json)
-        .map_err(|e| ApiError(format!("任务参数损坏: {e}")))?;
-    let preview = mirror::preview(&state.store, id, &job.remote_dir, &opts)
+    state.store.check_api_source(&job, &state.config.data_dir)?;
+    validate_remote_dir(&state, job.destination_id, &job.remote_dir)?;
+    let waiting = mirror::waiting_for_push(&state.store, &job).await;
+    let store = state.store.clone();
+    let result = tokio::task::spawn_blocking(move || preview::build(&store, &job, waiting))
         .await
-        .map_err(|e| ApiError(format!("{e:?}")))?;
-    Ok(Json(json!(preview)))
+        .map_err(|e| ApiError(format!("生成预览失败: {e}")))??;
+    Ok(Json(result))
 }
 
 // ---------- 多设备入站（投递队列） ----------
@@ -1451,14 +1491,15 @@ pub async fn update_inbound_job(
     let (old_job, old_opts) = inbound_job(&state, id)?;
     let (job, opts) = prepare_inbound_job(&state, &input)?;
     check_inbound_overlap(&state, &opts.source, Some(id))?;
-    if (old_opts.source != opts.source || old_job.destination_id != job.destination_id || old_job.remote_dir != job.remote_dir)
+    let moved =
+        old_job.destination_id != job.destination_id || old_job.remote_dir != job.remote_dir;
+    if moved {
+        state.store.check_job_relocation(id)?;
+    }
+    if (old_opts.source != opts.source || moved)
         && state.store.managed(None)?.iter().any(|d| d.job == id && d.secret.is_some())
     {
         return Err("更换位置前请撤销关联设备的脚本授权，修改后重新安装".into());
-    }
-    // 队列名换了或子目录换了 → 源目录变了，游标与失败隔离作废
-    if old_job.name != job.name || old_opts.source != opts.source {
-        reset_inbound_state(&state.store, id);
     }
     state
         .store
@@ -1474,6 +1515,10 @@ pub async fn update_inbound_job(
             job.secret_sealed.as_deref(),
         )
         .map_err(friendly_unique)?;
+    // 保存被拒绝时保留旧队列的游标和失败隔离。
+    if old_job.name != job.name || old_opts.source != opts.source {
+        reset_inbound_state(&state.store, id);
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1481,7 +1526,12 @@ fn fmt_ts_opt(ts: Option<i64>) -> Option<String> {
     ts.map(fmt_ts)
 }
 
-fn device_usage(state: &AppState, id: i64, details: &mut transfers::Details) -> ApiResult<Vec<Value>> {
+fn device_usage(
+    state: &AppState,
+    id: i64,
+    managed: &mut devices::ManagedByJob,
+    details: &mut transfers::Details,
+) -> ApiResult<Vec<Value>> {
     let store = &state.store;
     let mut usage = store.inbound_usage(id)?;
     // 已登记但尚未上传的设备也计入总数，恢复回填的索引可独立参与统计。
@@ -1495,7 +1545,7 @@ fn device_usage(state: &AppState, id: i64, details: &mut transfers::Details) -> 
             }));
         }
     }
-    devices::add_sources(state, id, &mut sources, details)?;
+    devices::add_sources(state, managed.for_job(store, id)?, &mut sources, details)?;
     Ok(usage.into_iter().map(|(name, (files, bytes))| {
         json!({ "name": name, "files": files, "bytes": bytes, "source": sources.get(&name) })
     }).collect())
@@ -3088,8 +3138,7 @@ pub async fn stop_restore(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn 保留目录与边界校验拒绝非法远端目录() {
+    pub(super) fn test_state() -> (tempfile::TempDir, AppState, i64) {
         let dir = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(
             crate::store::Store::open(&dir.path().join("t.db")).unwrap(),
@@ -3120,6 +3169,12 @@ mod tests {
                 None,
             )
             .unwrap();
+        (dir, state, dest_id)
+    }
+
+    #[tokio::test]
+    async fn 保留目录与边界校验拒绝非法远端目录() {
+        let (_dir, state, dest_id) = test_state();
         // 合法：根路径本身与普通子目录
         assert!(validate_remote_dir(&state, dest_id, "/115open/backup").is_ok());
         assert!(validate_remote_dir(&state, dest_id, "/115open/backup/media").is_ok());

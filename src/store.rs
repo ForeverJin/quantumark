@@ -9,6 +9,7 @@
 
 pub mod access;
 pub mod devices;
+mod operations;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -79,6 +80,18 @@ impl Store {
         let conn = self.lock();
         conn.execute_batch(
             r#"
+            CREATE TABLE IF NOT EXISTS alerts (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                secret TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS drills (
+                job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+                days INTEGER NOT NULL DEFAULT 0,
+                next_at INTEGER,
+                cursor TEXT,
+                finished_at INTEGER,
+                result TEXT
+            );
             CREATE TABLE IF NOT EXISTS settings (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -149,6 +162,8 @@ impl Store {
                 error       TEXT,
                 log_path    TEXT
             );
+            CREATE INDEX IF NOT EXISTS idx_runs_finished ON runs(finished_at);
+            CREATE INDEX IF NOT EXISTS idx_runs_success ON runs(job_id,finished_at DESC) WHERE status='success';
             CREATE INDEX IF NOT EXISTS idx_runs_job ON runs(job_id, id DESC);
 
             CREATE TABLE IF NOT EXISTS files (
@@ -297,7 +312,20 @@ impl Store {
                     .map_err(|e| format!("升级设备表失败: {e}"))?;
             }
         }
-        conn.pragma_update(None, "user_version", 7)
+        if !conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='device')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| format!("读取会话结构失败: {e}"))?
+        {
+            conn.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN device TEXT NOT NULL DEFAULT '旧版会话'",
+            )
+            .map_err(|e| format!("升级会话表失败: {e}"))?;
+        }
+        conn.pragma_update(None, "user_version", 8)
             .map_err(|e| format!("写入 schema 版本失败: {e}"))?;
         Ok(())
     }
@@ -435,6 +463,32 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
+    /// 文件、归档等记录仅按 job_id 归属。变更云端位置后不能继续相信旧记录，
+    /// 也不能为允许编辑而清掉旧索引或待清理项。检查与 UPDATE 共用同一连接锁。
+    fn check_relocation(conn: &Connection, job_id: i64) -> Result<(), String> {
+        let used: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE job_id=?1)
+                  OR EXISTS(SELECT 1 FROM remote_dirs WHERE job_id=?1)
+                  OR EXISTS(SELECT 1 FROM pending_uploads WHERE job_id=?1)
+                  OR EXISTS(SELECT 1 FROM archives WHERE job_id=?1)
+                  OR EXISTS(SELECT 1 FROM inbound_tombstones WHERE job_id=?1 AND marker_consumed=0)
+                  OR EXISTS(SELECT 1 FROM runs WHERE job_id=?1 AND status='running')",
+                [job_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("检查任务的云端记录失败: {e}"))?;
+        if used {
+            return Err("任务正在运行或已有云端记录，不能直接更换备份位置。请保留原任务，另建指向新位置的任务，确认备份完成后再停用原任务。".into());
+        }
+        Ok(())
+    }
+
+    /// 入站编辑先提示不能移动，避免用户不必要地撤销脚本授权。保存时仍会复核。
+    pub fn check_job_relocation(&self, id: i64) -> Result<(), String> {
+        Self::check_relocation(&self.lock(), id)
+    }
+
     pub fn update_destination(
         &self,
         id: i64,
@@ -444,6 +498,31 @@ impl Store {
     ) -> Result<(), String> {
         let now = now();
         let conn = self.lock();
+        let previous: String = conn
+            .query_row("SELECT config FROM destinations WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .map_err(|e| format!("读取原目的地失败: {e}"))?;
+        if previous != config_json {
+            let before: crate::model::DestConfig =
+                serde_json::from_str(&previous).map_err(|_| "原目的地配置损坏，请新建目的地")?;
+            let after: crate::model::DestConfig =
+                serde_json::from_str(config_json).map_err(|_| "目的地配置无效")?;
+            // 同一 CD2 下收窄根路径不会改变任务的绝对云端路径，允许清单迁移。
+            if before.address.trim_end_matches('/') != after.address.trim_end_matches('/') {
+                let mut stmt = conn
+                    .prepare("SELECT id, name FROM jobs WHERE destination_id=?1")
+                    .map_err(|e| format!("检查关联任务失败: {e}"))?;
+                let rows = stmt
+                    .query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| format!("查询关联任务失败: {e}"))?;
+                for row in rows {
+                    let (job, label) = row.map_err(|e| format!("读取关联任务失败: {e}"))?;
+                    Self::check_relocation(&conn, job)
+                        .map_err(|e| format!("不能修改 CD2 地址。关联任务「{label}」{e}"))?;
+                }
+            }
+        }
         match secret_sealed {
             Some(s) => conn.execute(
                 "UPDATE destinations SET name=?1, config=?2, secret=?3, updated_at=?4 WHERE id=?5",
@@ -588,6 +667,16 @@ impl Store {
     ) -> Result<(), String> {
         let now = now();
         let conn = self.lock();
+        let moved: bool = conn
+            .query_row(
+                "SELECT destination_id<>?2 OR remote_dir<>?3 FROM jobs WHERE id=?1",
+                params![id, destination_id, remote_dir],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("读取原任务位置失败: {e}"))?;
+        if moved {
+            Self::check_relocation(&conn, id)?;
+        }
         match secret_sealed {
             Some(s) => conn.execute(
                 "UPDATE jobs SET name=?1, enabled=?2, destination_id=?3, remote_dir=?4, cron=?5,
@@ -1055,6 +1144,23 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
+    /// 预览按未消费的标记匹配旧决定，避免把已拒绝或已执行的请求当作新请求。
+    pub fn marker_decisions(
+        &self,
+        job_id: i64,
+    ) -> Result<BTreeMap<(String, String), String>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT marker_path, rel, status FROM inbound_tombstones
+             WHERE job_id=?1 AND marker_consumed=0",
+            )
+            .map_err(|e| format!("查询删除决定失败: {e}"))?;
+        stmt.query_map([job_id], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))
+            .and_then(|rows| rows.collect())
+            .map_err(|e| format!("读取删除决定失败: {e}"))
+    }
+
     pub fn list_open_tombstones(&self, job_id: i64) -> Result<Vec<InboundTombstoneRow>, String> {
         let conn = self.lock();
         let mut stmt = conn
@@ -1482,17 +1588,6 @@ impl Store {
 
     // ---------- 网页会话 ----------
 
-    pub fn put_session(&self, token: &str, csrf: &str) -> Result<(), String> {
-        let conn = self.lock();
-        conn.execute(
-            "INSERT INTO sessions(token, csrf, last_seen) VALUES(?1, ?2, ?3)
-             ON CONFLICT(token) DO UPDATE SET csrf = excluded.csrf, last_seen = excluded.last_seen",
-            params![token, csrf, now()],
-        )
-        .map_err(|e| format!("保存会话失败: {e}"))?;
-        Ok(())
-    }
-
     pub fn get_session(&self, token: &str) -> Result<Option<(String, i64)>, String> {
         let conn = self.lock();
         conn.query_row(
@@ -1770,7 +1865,7 @@ mod tests {
     }
 
     #[test]
-    fn 旧库从_v2_和_v3_升级到_v6_保留数据() {
+    fn 旧库从_v2_和_v3_升级到_v8_保留数据() {
         // 两个旧版本的表结构：v2 没有 marker_consumed / secret / last_success_at，
         // v3 有 marker_consumed 但设备表还没有回执密钥与最近成功时间。
         // 升级必须幂等、不丢数据，终态账本要补成「已消费」，旧设备信任保持原样。
@@ -1835,7 +1930,7 @@ mod tests {
                 conn.pragma_query_value(None, "user_version", |r| r.get(0))
                     .unwrap()
             };
-            assert_eq!(version, 7);
+            assert_eq!(version, 8);
 
             // 原有数据都在
             assert_eq!(store.load_files(1).unwrap().len(), 1);
@@ -1860,7 +1955,7 @@ mod tests {
                 Some("sealed")
             );
 
-            // 再打开一次仍是 v6（幂等）
+            // 再打开一次仍是 v8（幂等）
             drop(store);
             let store = Store::open(&path).unwrap();
             let version: i32 = {
@@ -1868,7 +1963,7 @@ mod tests {
                 conn.pragma_query_value(None, "user_version", |r| r.get(0))
                     .unwrap()
             };
-            assert_eq!(version, 7);
+            assert_eq!(version, 8);
             assert_eq!(store.receipt_secret(1, "pc").unwrap().as_deref(), Some("sealed"));
         }
     }
@@ -1904,6 +1999,58 @@ mod tests {
             .set_setting(crate::model::InboundSource::SETTING_KEY, "not json")
             .unwrap();
         assert!(store.inbound_source().is_none());
+    }
+
+    #[test]
+    fn 变更备份位置不复用旧索引或待清理项() {
+        let (_dir, store) = temp_store();
+        let old = r#"{"address":"http://a:19798","root":"/disk"}"#;
+        let new = r#"{"address":"http://b:19798","root":"/disk"}"#;
+        let moved_root = r#"{"address":"http://a:19798","root":"/disk/backup"}"#;
+        let a = store
+            .insert_destination("甲", "clouddrive2", old, None)
+            .unwrap();
+        let b = store
+            .insert_destination("乙", "clouddrive2", new, None)
+            .unwrap();
+        let root = "/disk/backup";
+        let id = store
+            .insert_job("任务", false, "mirror", a, root, None, None, "{}", None)
+            .unwrap();
+        let edit = |dest, path: &str| {
+            store.update_job(id, "改名", false, dest, path, None, None, "{}", None)
+        };
+        // 新建或导入后从未写入的任务可调整位置。
+        edit(b, root).unwrap();
+        edit(a, root).unwrap();
+        store
+            .upsert_file(&crate::jobs::index_row(id, "x", 7, 1, "/disk/backup/x"))
+            .unwrap();
+        assert!(edit(b, root).is_err());
+        assert!(edit(a, "/disk/elsewhere").is_err());
+        assert!(store.update_destination(a, "甲", new, None).is_err());
+        assert_eq!(store.get_job(id).unwrap().unwrap().destination_id, a);
+        assert_eq!(store.get_destination(a).unwrap().unwrap().config_json, old);
+        // 原 CD2 下的清单迁移、改名、轮换凭据仍可保存。
+        store
+            .update_destination(a, "新名称", moved_root, Some("sealed"))
+            .unwrap();
+        edit(a, root).unwrap();
+        assert_eq!(store.mirror_usage(id).unwrap(), (1, 7));
+        store.clear_files(id).unwrap();
+        store.add_dir(id, root).unwrap();
+        assert!(edit(b, root).is_err());
+        assert_eq!(store.load_dirs(id).unwrap().len(), 1);
+        store.clear_dirs(id).unwrap();
+        let pending = store.add_pending(id, "/disk/backup/x.bmpart").unwrap();
+        assert!(edit(b, root).is_err());
+        assert_eq!(store.list_pending(id).unwrap().len(), 1);
+        store.remove_pending(pending).unwrap();
+        store
+            .add_archive(id, "/disk/backup/old.tar.zst", 42, None)
+            .unwrap();
+        assert!(edit(b, root).is_err());
+        assert_eq!(store.list_archives(id).unwrap().len(), 1);
     }
 
     #[test]

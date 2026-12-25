@@ -94,6 +94,26 @@ class ScanSafety(unittest.TestCase):
         self.check_failure(run)
 
     @unittest.skipUnless(os.name == "nt" and shutil.which("pwsh"), "需要 Windows PowerShell 7")
+    def test_powershell_sent(self):
+        # 在同一进程中读取客户端返回给设备脚本的扫描量和实际投递量。
+        wrapper = self.root / "batch.ps1"
+        wrapper.write_text("""
+param($ClientScript, $Src, $Dest, $StateDir, $Report)
+$batch = @{ Remaining = 2; Bytes = 0L; Files = 0L }
+& $ClientScript -Source $Src -Dest $Dest -Client pc -StateDir $StateDir -CapacityBatch $batch
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$batch | ConvertTo-Json | Set-Content -LiteralPath $Report -Encoding UTF8
+""", encoding="utf-8-sig")
+        script = Path(__file__).with_name("qm_push.ps1")
+        report = self.root / "batch.json"
+        for sent, sent_bytes in [(1, 3), (0, 0)]:
+            subprocess.run(["pwsh", "-NoProfile", "-File", wrapper, script,
+                            self.src, self.dest, self.state, report], check=True)
+            batch = json.loads(report.read_text(encoding="utf-8-sig"))
+            self.assertEqual((batch["Files"], batch["Bytes"]), (1, 3))
+            self.assertEqual((batch["Sent"], batch["SentBytes"]), (sent, sent_bytes))
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("pwsh"), "需要 Windows PowerShell 7")
     def test_powershell(self):
         script = Path(__file__).with_name("qm_push.ps1")
         # 仅在临时副本中模拟枚举异常，避免依赖测试账户的 ACL。

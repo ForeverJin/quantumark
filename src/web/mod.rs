@@ -93,6 +93,22 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/access-keys", get(api::open::keys).post(api::open::create_key))
         .route("/api/access-keys/{id}", axum::routing::delete(api::open::revoke))
         .route("/api/overview", get(api::overview))
+        .route(
+            "/api/sessions",
+            get(api::operations::sessions).post(api::operations::sign_out_others),
+        )
+        .route(
+            "/api/alerts",
+            get(api::operations::alerts).put(api::operations::save_alerts),
+        )
+        .route("/api/alerts/test", post(api::operations::test))
+        .route("/api/jobs/{id}/drill/stop", post(api::operations::stop))
+        .route(
+            "/api/jobs/{id}/drill",
+            get(api::operations::drill)
+                .post(api::operations::start)
+                .put(api::operations::schedule),
+        )
         .route("/api/password", post(api::change_password))
         // 目的地
         .route(
@@ -196,7 +212,21 @@ pub fn router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/", get(index))
-        .route("/static/app.js", get(app_js))
+        .route("/static/app.js", script(include_str!("ui/app.js")))
+        .route(
+            "/static/dashboard.js",
+            script(include_str!("ui/dashboard.js")),
+        )
+        .route("/static/polling.js", script(include_str!("ui/polling.js")))
+        .route(
+            "/static/device-settings.js",
+            script(include_str!("ui/device-settings.js")),
+        )
+        .route(
+            "/static/extensions.js",
+            script(include_str!("ui/extensions.js")),
+        )
+        .route("/static/preview.js", script(include_str!("ui/preview.js")))
         .route("/static/style.css", get(style_css))
         .route("/health", get(health))
         .route("/api/login", post(api::login))
@@ -219,14 +249,16 @@ async fn index() -> impl IntoResponse {
     )
 }
 
-async fn app_js() -> impl IntoResponse {
-    (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
-        include_str!("ui/app.js"),
-    )
+fn script(source: &'static str) -> axum::routing::MethodRouter<Arc<AppState>> {
+    get(move || async move {
+        (
+            [(
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            )],
+            source,
+        )
+    })
 }
 
 async fn style_css() -> impl IntoResponse {

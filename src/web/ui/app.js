@@ -21,7 +21,6 @@ const S = {
   runsCache: [],
   runsTimer: null,
   log: { runId: null, offset: 0, timer: null, text: '' },
-  preview: null,
   localPick: null,
   error: null,
   online: true,
@@ -127,6 +126,8 @@ function serviceBadge() {
 }
 
 function jobBadge(job) {
+  if (job.drilling) return '<span class="badge run">恢复演练中</span>';
+  if (job.running && job.last_run?.status !== 'running') return statusBadge('queued', false);
   if (!job.running && job.enabled && job.waiting_for_push) return '<span class="badge">等待设备推送</span>';
   return statusBadge(job.last_run?.status, job.running);
 }
@@ -238,6 +239,7 @@ function restoreStoredUiState() {
 function stopPolling() {
   clearInterval(S.log.timer);
   clearInterval(S.runsTimer);
+  clearTimeout(S.transferRefresh);
   clearInterval(S.restoreTimer);
   if (S.restore && S.restore.log) clearInterval(S.restore.log.timer);
   S.log = { runId: null, offset: 0, timer: null, text: '' };
@@ -259,7 +261,6 @@ function clearWorkspaceState() {
   S.runsCache = [];
   S.runFilter = '';
   S.pushDevice = S.pushFolder = null;
-  S.preview = null;
   S.localPick = null;
   S.probe = null;
   S.selftest = null;
@@ -294,7 +295,6 @@ async function boot() {
       if (S.view === 'restore') await loadRestoreRuns();
       initRestoreDefaultMode();
       render();
-      startRunsPolling();
     } else {
       S.setupRequired = !!me.needs_setup;
       renderAuth();
@@ -308,15 +308,19 @@ async function boot() {
 }
 
 async function loadAll() {
-  const [jobs, dests, overview, policy, keys, devices] = await Promise.all([
-    api('/jobs'), api('/destinations'), api(S.view==='dashboard'?'/overview?transfers=true':'/overview'), api('/policy'), api('/access-keys'), api('/devices'),
+  const session = S.csrf;
+  const [jobs, dests, overview, devices, keys] = await Promise.all([
+    api('/jobs'), api('/destinations'), api(['dashboard','runs'].includes(S.view)?'/overview?transfers=true':'/overview'),
+    api('/devices'), S.view === 'settings' ? api('/access-keys') : null,
   ]);
+  if (session !== S.csrf) return;
   S.devices = devices;
   S.jobs = jobs.items || [];
+
   S.dests = dests.items || [];
   S.overview = overview;
-  S.policy = policy;
-  S.accessKeys = keys.items || [];
+  S.policy = overview.policy;
+  if (keys) S.accessKeys = keys.items || [];
 }
 
 function renderAuth() {
@@ -370,7 +374,6 @@ async function doLogin() {
     if (S.view === 'restore') await loadRestoreRuns();
     initRestoreDefaultMode();
     render();
-    startRunsPolling();
   } catch (e) {
     S.error = e.message;
     renderAuth();
@@ -397,7 +400,6 @@ async function doSetup() {
     if (S.view === 'restore') await loadRestoreRuns();
     initRestoreDefaultMode();
     render();
-    startRunsPolling();
   } catch (e) {
     S.error = e.message;
     renderAuth();
@@ -407,14 +409,14 @@ async function doSetup() {
 // ---------- 外壳 ----------
 
 const TABS = [
-  ['dashboard', '仪表盘', '运行概览', '查看备份运行状态与最近任务'],
+  ['dashboard', '仪表盘', '仪表盘', '查看备份运行状态与最近任务'],
   ['devices', '设备管理', '设备管理', '选择设备，管理备份目录、推送周期与授权'],
   ['jobs', '任务管理', '任务管理', '按设备管理目录推送、本机备份和 NAS 上传计划'],
   ['runs', '运行记录', '运行记录', '追踪每次备份的结果与详细日志'],
-  ['inbound', '多设备备份', '多设备备份', '从电脑接收文件，按计划备份到云端'],
+  ['inbound', 'NAS 上传计划', 'NAS 上传计划', '接收设备推送的文件，按计划备份到云端'],
   ['dests', '目的地', '目的地', '管理 CD2 连接与云端备份根路径'],
   ['restore', '灾难恢复', '灾难恢复', '本地数据丢失后，从云盘快速还原配置、目录、归档与 MySQL'],
-  ['settings', '设置', '系统设置', '管理开放 API、限速策略和管理员密码'],
+  ['settings', '系统设置', '系统设置', '管理设备接入、开放 API、备份策略和管理员密码'],
 ];
 
 const NAV_ICONS = {
@@ -623,11 +625,11 @@ function render() {
   app.className = '';
   const current = TABS.find(([id]) => id === S.view) || TABS[0];
   const [, , title, description] = current;
-  const activeView = S.view === 'inbound' ? 'devices' : S.view;
-  const tabs = TABS.filter(([id]) => id !== 'inbound').map(([id, navLabel]) =>
+  const activeView = S.view;
+  const tabs = TABS.map(([id, navLabel]) =>
     `${id === 'dests' ? '<div class="nav-label">配置与恢复</div>' : ''}
     <button class="${activeView === id ? 'active' : ''}" data-act="tab" data-view="${id}" aria-current="${activeView === id ? 'page' : 'false'}">
-      ${navIcon(id==='devices'?'inbound':id)}<span>${navLabel}</span>
+       ${navIcon(id==='devices'?'laptop':id)}<span>${navLabel}</span>
     </button>`
   ).join('');
   const cooldown = S.overview && S.overview.cooldown_until;
@@ -661,7 +663,7 @@ function render() {
       </aside>
       <div class="main-shell">
         <header class="main-header">
-          <div class="breadcrumb">${navIcon('grid')} 工作台 <span>/</span> <strong>${current[1]}</strong></div>
+          <div class="breadcrumb">${navIcon('grid')} ${['dests','restore','settings'].includes(S.view) ? '配置与恢复' : '工作台'} <span>/</span> <strong>${current[1]}</strong></div>
           <div class="compact-brand">${brandMark()} QuantumArk</div>
           <span class="spacer"></span>
           <div class="header-meta">${serviceBadge()}</div>
@@ -674,7 +676,7 @@ function render() {
           </button>
         </header>
         <main class="wrap">
-          ${cooldown ? `<div class="warnbox">风控冷却至 ${esc(cooldown)}</div>` : ''}
+          <div data-cooldown>${cooldown ? `<div class="warnbox">风控冷却至 ${esc(cooldown)}</div>` : ''}</div>
           ${S.view === 'dashboard' ? '' : `<div class="page-head">
             <div>
               <h2>${title}</h2>
@@ -695,263 +697,14 @@ function render() {
     nav.scrollLeft = active.offsetLeft - (nav.clientWidth - active.offsetWidth) / 2;
   }
   document.title = `${title} · QuantumArk`;
+  if (S.view === 'settings') window.qmSettings?.();
+  startRunsPolling();
   // 首次中转统计异步完成，先快速回读一次，长扫描由常规轮询接手。
   clearTimeout(S.transferRefresh);
-  if (S.view === 'dashboard' && S.overview?.jobs.some(j => j.inbox === null)) {
-    S.transferRefresh = setTimeout(refreshDashboardIfActive, 800);
+  if (['dashboard','runs'].includes(S.view) && S.overview?.jobs.some(j => j.inbox === null)) {
+    S.transferRefresh = setTimeout(pollActiveView, 800);
   }
 
-}
-
-// ---------- 仪表盘 ----------
-
-function capacityDiff(local, cloud, compressed = false) {
-  if (local == null || cloud == null) return '';
-  if (local === cloud) return '容量相同';
-  if (cloud > local) return '云端多 ' + fmtBytes(cloud - local);
-  if (!compressed) return '本地多 ' + fmtBytes(local - cloud);
-  return '节省 ' + ((local - cloud) / local * 100).toFixed(1) + '%';
-}
-
-function capacityBar(entries, local, cloud, title, fixedOrder = false) {
-  if (!entries.length) {
-    return `<div class="db-track db-empty" role="img" aria-label="${esc(title)}，暂无数据"></div>`;
-  }
-  // 浅灰表示较小一侧，深灰表示差额。分隔线保留每台设备或每个库的悬停区域。
-  const max = Math.max(local || 0, cloud || 0);
-  const fill = !max ? 0 : local == null || cloud == null ? null : Math.min(local, cloud) / max * 100;
-  const total = entries.reduce((sum, e) => sum + e.weight, 0);
-  if (!fixedOrder) entries.sort((a, b) => b.weight - a.weight);
-  const segments = entries.map(e => {
-    const share = total ? e.weight / total * 100 : 100 / entries.length;
-    const percent = share > 0 && share < 0.1 ? '<0.1%' : share.toFixed(1) + '%';
-    const detail = total ? e.detail + '\n' + e.basis + '占比 ' + percent : e.detail;
-    return `<button type="button" class="db-segment${e.cloud ? ' cloud-share' : ''}" style="flex-grow:${share}" aria-label="${esc(e.name + ' · ' + detail)}">
-      <span class="db-tip" aria-hidden="true"><strong>${esc(e.name)}</strong><small>${esc(detail)}</small></span>
-    </button>`;
-  }).join('');
-  const ratio = fill == null ? '' : `--fill:${fill}%`;
-  return `<div class="db-track${fill == null ? '' : ' db-compare'}" style="--segment-limit:${100 / entries.length}%;${ratio}" role="group" aria-label="${esc(title)}">${segments}</div>`;
-}
-
-function capacityRow({ href, icon, title, entries, local, cloud, summary, localLabel, cloudLabel }) {
-  const labels = entries.length ? `<div class="capacity-values">
-    <span>本地 ${esc(localLabel ?? fmtBytes(local))}</span><span>云端 ${esc(cloudLabel ?? fmtBytes(cloud))}</span>
-  </div>` : '';
-  return `<div class="capacity-row">
-    <a href="#${href}">${navIcon(icon)}${title}</a>
-    <div class="capacity-scale">${capacityBar(entries, local, cloud, title)}${labels}</div>
-    <span>${esc(summary)}</span>
-  </div>`;
-}
-
-function deviceTransfers(jobs) {
-  const plans = jobs.filter(j => Array.isArray(j.devices));
-  if (!plans.length) return '';
-  const size = (files,bytes) => `${Number(files).toLocaleString()} 个 · ${fmtBytes(bytes)}`;
-  function row(job, d) {
-    const info = Object.hasOwn(job.transfer || {}, d.name) ? job.transfer[d.name] : {};
-    const queue = job.inbox;
-    const pending = Object.hasOwn(queue?.devices || {}, d.name) ? queue.devices[d.name] : { files:0, bytes:0 };
-    const available = queue && !queue.unavailable;
-    const online = info.enabled===false ? '已暂停' : info.paired===false ? '待授权'
-      : info.online==null ? '' : info.online ? '在线' : '离线';
-    const report = info.reported_at || d.source?.at_text;
-    const push = info.sent!=null ? size(info.sent,info.sent_bytes)
-      : report ? '已上报' : pending.files ? '已到达 NAS' : '暂无回执';
-    const processing = job.running && job.last_run?.status === 'running';
-    const waiting = !queue ? '统计中' : queue.unavailable ? '目录不可用'
-      : queue.incomplete ? '统计不完整' : pending.quarantined ? `${pending.quarantined} 个隔离`
-      : pending.failed ? `${pending.failed} 个失败` : pending.files ? (processing?'计划执行中':job.running?'已排队':!job.enabled?'定时已暂停':'等待上传')
-      : d.files ? '队列已清空' : '等待推送';
-    const warning = queue?.unavailable || queue?.incomplete || pending.failed;
-    const local = d.source ? '本地 ' + fmtBytes(d.source.bytes) : '本地未上报';
-    const comparison = d.source ? size(d.source.files,d.source.bytes) + ' · ' + capacityDiff(d.source.bytes,d.bytes) : local;
-    const cloud = size(d.files,d.bytes);
-    const nas = available ? size(pending.files,pending.bytes) : '—';
-    // 两端可能包含同一文件的不同版本，条形图仅表示容量分布。
-    const total = pending.bytes + d.bytes;
-    const bar = available && !queue.incomplete && total ? capacityBar([
-      {name:'fnOS 待上传',detail:nas,weight:pending.bytes,basis:'容量'},
-      {name:'115 已备份',detail:cloud,weight:d.bytes,basis:'容量',cloud:true},
-    ].filter(v=>v.weight),null,null,d.name+' · 中转与云端容量分布',true) : '';
-    return `<div class="transfer-line">
-      <div class="transfer-name"><strong>${esc(d.name || '根目录文件')}</strong> <small>${online}</small>
-        <small title="${esc(comparison)}">${esc(local)}</small></div>
-      <div data-caption="设备 → fnOS" class="${info.failed?'transfer-error':''}">${esc(push)}
-        <small>${esc(report || '—')}</small>${info.failed?`<small class="transfer-error">${info.failed} 个目录推送失败</small>`:''}</div>
-      <div data-caption="fnOS 待上传">${nas}
-        <small class="${warning?'transfer-error':''}">${waiting}</small></div>
-      <div data-caption="115 已备份">${cloud}
-        <small>${esc(info.uploaded_at || (d.files?'已有索引':'尚无上传记录'))}</small></div>
-      ${bar?`<div class="transfer-scale">${bar}</div>`:''}
-    </div>`;
-  }
-  return `<section class="transfers">
-    <div class="dashboard-heading"><h2>设备传输</h2><a href="#runs">推送与上传记录 →</a></div>
-    ${plans.map(job=>{
-      const rows = [...job.devices];
-      const known = new Set(rows.map(d=>d.name));
-      for (const name of Object.keys(job.inbox?.devices || {})) {
-        if (!known.has(name)) rows.push({name,files:0,bytes:0});
-      }
-      const busy = job.running || S.busy['run-'+job.id];
-      const activeLabel = job.last_run?.status==='running'?'计划执行中':'已排队';
-      const next = !job.enabled ? '定时已暂停' : job.next_run ? '下次 '+job.next_run : '仅手动';
-      return `<div class="transfer-plan">
-        <div class="transfer-head">
-          <strong>${esc(job.name)}</strong><small>${esc(next)}</small>
-          <button class="small primary" data-act="run-job" data-upload="1" data-id="${job.id}"
-            title="立即执行整个 NAS 上传计划，处理所有设备的中转文件" ${busy?'disabled':''}>${busy?(job.running?activeLabel:'提交中'):'立即上传'}</button>
-        </div>
-        ${!rows.length && job.inbox?.unavailable ? '<p class="hint transfer-error">中转目录不可用，请检查挂载与权限。</p>' :
-          rows.length ? `<div class="transfer-columns"><span>设备</span><span>设备 → fnOS · 最近推送</span><span>fnOS 待上传</span><span>115 已备份</span></div>
-          ${rows.map(d=>row(job,d)).join('')}` : '<p class="hint">暂无设备投递。</p>'}
-        <div class="transfer-foot"><span>fnOS → 115 · 上传计划内全部设备 · 云端按索引统计</span>
-          <span>${job.inbox?.at?'中转统计 '+esc(job.inbox.at):job.waiting_for_push?'等待设备推送':'正在统计中转目录'}</span></div>
-      </div>`;
-    }).join('')}</section>`;
-}
-
-function localCapacity(jobs) {
-  const tasks = jobs.filter(j => j.local_backup);
-  const count = tasks.length;
-  const sources = tasks.filter(j => Number.isFinite(j.local_backup.source_bytes));
-  const uploads = tasks.filter(j => Number.isFinite(j.local_backup.cloud_bytes));
-  const local = sources.reduce((sum, j) => sum + j.local_backup.source_bytes, 0);
-  const cloud = uploads.reduce((sum, j) => sum + j.local_backup.cloud_bytes, 0);
-  const complete = sources.length === count && uploads.length === count;
-  const bySource = complete && local > 0;
-  const entries = tasks.map(j => {
-    const { source_bytes: src, cloud_bytes: dst, files, history_bytes, at_text } = j.local_backup;
-    const archive = j.kind === 'archive';
-    const detail = [
-      src == null ? '本地待采集' : (archive ? '压缩前 tar ' : '本地扫描 ') + fmtBytes(src),
-      dst == null ? '等待首次归档' : archive ? '最新归档 ' + fmtBytes(dst)
-        : `云端 ${fmtBytes(dst)} · ${files.toLocaleString()} 个文件`,
-      capacityDiff(src, dst, archive),
-      archive ? `历史合计 ${fmtBytes(history_bytes)} · ${files} 份` : '',
-      at_text ? '最近成功 ' + at_text : '',
-    ].filter(Boolean).join('\n');
-    return { name: j.name + (archive ? ' · 目录归档' : ' · 目录镜像'), detail,
-      weight: bySource ? src : dst || 0, basis: bySource ? '本地' : '云端' };
-  });
-  const summary = !count ? '未建目录任务' : !sources.length ? `${count} 个任务`
-    : !complete ? `${sources.length}/${count} 项已采集`
-    : capacityDiff(local, cloud, tasks.every(j => j.kind === 'archive'));
-  return capacityRow({ href: 'jobs', icon: 'folder', title: '本机备份', entries,
-    local: complete ? local : null, cloud, summary,
-    localLabel: complete ? null : sources.length ? '部分 ' + fmtBytes(local) : '待采集',
-    cloudLabel: uploads.length === count ? null : uploads.length ? '部分 ' + fmtBytes(cloud) : '待上传' });
-}
-
-function mysqlCapacity(jobs) {
-  const tasks = jobs.filter(j => j.kind === 'mysql' && (j.mode || 'dump') === 'dump');
-  const entries = tasks.flatMap(j => Object.entries(j.mysql_sizes || {}).map(([name, bytes]) => {
-    const uploaded = j.mysql_uploaded?.[name];
-    const history = j.mysql_history;
-    const detail = ['源库 ' + fmtBytes(bytes), uploaded != null ? '本次导出 ' + fmtBytes(uploaded) : '',
-      capacityDiff(bytes, uploaded, true),
-      j.mysql_uploaded_bytes != null ? '任务本次上传 ' + fmtBytes(j.mysql_uploaded_bytes) : '',
-      j.mysql_uploaded_bytes != null ? `任务共 ${Object.keys(j.mysql_sizes).length} 个库` : '',
-      history ? `任务累计 ${fmtBytes(history.bytes)} · ${history.files} 个文件` : '',
-      j.mysql_sizes_at_text ? '采集 ' + j.mysql_sizes_at_text : ''].filter(Boolean).join('\n');
-    return { name: name + ' · ' + j.name, weight: bytes, basis: '源库', detail };
-  }));
-  const local = entries.reduce((sum, e) => sum + e.weight, 0);
-  const complete = tasks.every(j => Number.isFinite(j.mysql_uploaded_bytes));
-  const cloud = complete ? tasks.reduce((sum, j) => sum + j.mysql_uploaded_bytes, 0) : null;
-  const summary = !tasks.length ? '未建导出任务' : !entries.length ? '待采集'
-    : !complete ? '待完整导出' : capacityDiff(local, cloud, true);
-  return capacityRow({ href: 'jobs', icon: 'database', title: 'MySQL 备份', entries, local, cloud, summary,
-    localLabel: tasks.some(j => !Object.keys(j.mysql_sizes || {}).length) ? '部分 ' + fmtBytes(local) : null,
-    cloudLabel: complete ? null : '待统计' });
-}
-
-function backupArt() {
-  // 等距投影的存储层和数据轨迹。
-  return `<svg class="backup-art" viewBox="0 0 520 260" fill="none" aria-hidden="true">
-    <defs>
-      <pattern id="dots" width="5" height="5" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".8" fill="#c09aff"/></pattern>
-      <g id="layer" stroke-linejoin="miter">
-        <path d="M-111 0v12l111 53 111-53V0L0 53Z" fill="#352052" stroke="#9362ef" stroke-width="2"/>
-        <path d="M-111 0 0-53 111 0 0 53Z" fill="#1b102e" stroke="#c09aff" stroke-width="1.6"/>
-        <path d="M-94 0 0-45 94 0 0 45Z" fill="url(#dots)" opacity=".56"/>
-        <path d="m-98 12 39 19" stroke="#dfcaff" stroke-width="3"/>
-        <path d="m82 20 6-3m6-3 6-3" stroke="white" stroke-width="3"/>
-      </g>
-    </defs>
-    <path d="M68 84H500M68 160H500M173 6V254M395 6V254M284 0V260" stroke="#694d8a" stroke-dasharray="3 6"/>
-    <g transform="translate(284 84)">
-      <use href="#layer" y="76"/><use href="#layer" y="38"/><use href="#layer"/>
-      <path d="M-34 3 0-14 34 3M0-11v29" stroke="#fff" stroke-linejoin="round" stroke-width="8"/>
-    </g>
-    <path d="M113 51h16m-8-8v16m291 121h16m-8-8v16m25-147h10m-5-5v10M98 210h10m-5-5v10" stroke="#fff"/>
-  </svg>`;
-}
-
-function taskCount(jobs) {
-  return S.devices.items.reduce((total,d)=>total+d.folders.length, jobs.length);
-}
-
-function viewDashboard() {
-  const jobs = S.overview ? S.overview.jobs : [];
-  const running = jobs.filter((j) => j.running).length;
-  const dataDir = S.overview ? S.overview.data_dir : '';
-  const ready = S.dests.length > 0;
-  const metrics = [
-    ['jobs', 'jobs', '备份任务', taskCount(jobs)],
-    ['runs', 'activity', '正在运行', running],
-    ['dests', 'cloud', '目的地', S.overview?.destinations ?? 0],
-  ];
-  const cards = `
-    <div class="dashboard-heading"><h1>运行概览</h1>
-      <span>${navIcon('folder')}数据目录 <code>${esc(dataDir || '—')}</code></span>
-    </div>
-    <div class="dashboard-metrics">
-      ${metrics.map(([view, icon, label, count]) =>
-        `<a href="#${view}"><i>${navIcon(icon)}</i><span>${label}</span>
-          <strong>${count}</strong>${navIcon('arrow')}</a>`).join('')}
-    </div>`;
-  const capacity = S.overview ? `
-    <section class="capacity-rows"><h2>容量分布</h2>
-      ${localCapacity(jobs)}${mysqlCapacity(jobs)}
-    </section>` : '';
-
-  if (!jobs.length) {
-    return cards + `<section class="welcome">
-      ${backupArt()}
-      <div class="welcome-copy">
-        <div class="prompt" aria-hidden="true">~/quantumark / setup</div>
-        <h2>${ready ? '创建第一个备份任务' : '初始化备份'}</h2>
-        <p>${ready ? '目的地已就绪。选择要备份的目录或数据库，设置运行时间。' : '连接云端目的地，设置目录或数据库备份计划。'}</p>
-        <div class="welcome-actions">
-          <button data-act="begin-backup" data-view="${ready ? 'jobs' : 'dests'}">${navIcon('plus')}${ready ? '新建任务' : '配置目的地'}</button>
-          <button data-act="tab" data-view="restore">${navIcon('restore')}从云端恢复</button>
-        </div>
-      </div>
-    </section>` + capacity;
-  }
-  const rows = jobs.map((j) => {
-    const last = j.last_run;
-    return `<tr>
-      <td>${esc(j.name)}<div class="sortcell">${esc(j.kind)} · ${esc(j.remote_dir)}</div></td>
-      <td>${jobBadge(j)}</td>
-      <td data-label="上次运行">${last ? esc(last.started_at_text) : '—'}</td>
-      <td data-label="上次上传">${last && last.stats ? `${esc(last.stats.uploaded || 0)} 个 / ${fmtBytes(last.stats.uploaded_bytes)}` : '—'}</td>
-      <td data-label="下次运行">${esc(!j.enabled ? '已停用' : (j.next_run || (j.cron ? j.cron : '仅手动')))}</td>
-      <td><div class="row-actions">
-        ${j.running
-          ? `<button class="small danger" data-act="stop-job" data-id="${j.id}" ${S.busy['stop-' + j.id] ? 'disabled' : ''}>停止</button>`
-          : `<button class="small primary" data-act="run-job" data-id="${j.id}" ${S.busy['run-' + j.id] ? 'disabled' : ''}>立即运行</button>`}
-        ${last ? `<button class="small" data-act="open-log" data-run="${last.id}">日志</button>` : ''}
-      </div></td>
-    </tr>`;
-  }).join('');
-  return cards + deviceTransfers(jobs) + capacity + `<section class="dashboard-jobs">
-    <div class="dashboard-heading"><h2>最近任务</h2><a href="#jobs">管理任务 →</a></div>
-    <div class="table-wrap"><table><thead><tr><th>任务</th><th>状态</th><th>上次运行</th><th>上次上传</th><th>下次</th><th></th></tr></thead>
-    <tbody>${rows}</tbody></table></div></section>`;
 }
 
 // ---------- 任务 ----------
@@ -1080,6 +833,7 @@ function dmEditor(d, plans) {
     const win = d.platform === 'windows';
     const mac = d.platform === 'macos';
     return `<div class="panel dm-form">${dmBar(mac?'第三步 · 配置 SMB 共享':'下载设备脚本',cancel)}
+      ${deviceAddressField('dm-origin','/api/device-sync/'+d.id)}
       ${field(win?'SMB 共享根路径':mac?'Mac 共享地址或挂载点':'共享挂载点','dm-mount',win?S.devices.share:mac?macShare():clientMount(d.platform))}
       ${mac?'<p class="hint">建议填写 smb://主机/共享名/中转子目录，快捷指令可自动连接共享。不要包含账号和密码。若填写 /Volumes/共享名，需先自行挂载。</p>':''}
       <label for="dm-roots">电脑允许备份的范围 · 每行一个目录</label>
@@ -1100,7 +854,7 @@ function viewDevices() {
   const all = S.overview?.jobs || [];
   const d = dmDevice();
   const back = dmButton('back','← 全部设备');
-  if (S.deviceId === 'local') return dmBar('fnos · 本机',back) + viewJobs(local);
+  if (S.deviceId === 'local') return dmBar(esc(localDeviceName())+' · 本机',back) + viewJobs(local);
   if (!d) {
     const old = all.flatMap(j=>(j.devices||[]).map(v=>({...v,job:j.id,plan:j.name})))
       .filter(v=>!S.devices.items.some(m=>m.job===v.job && m.name===v.name));
@@ -1113,7 +867,7 @@ function viewDevices() {
     }).join('');
     return dmBar('我的设备',dmButton('defaults','默认周期')+dmButton('new','＋ 添加设备','','primary')) + dmEditor(null, plans) + `
       <div class="dm-list"><button class="dm-line" data-act="device" data-op="open" data-id="local">
-        ${navIcon('jobs')}<span><strong>fnos</strong><small>本机 · ${local.length} 个任务</small></span>
+        ${navIcon('jobs')}<span><strong>${esc(localDeviceName())}</strong><small>本机 · ${local.length} 个任务</small></span>
         <span>目录与数据库<small>镜像 / 归档 / MySQL</small></span><span>本机运行<small>直接读取</small></span>${navIcon('arrow')}</button>
         ${rows}
         ${old.map(v=>`<div class="dm-line">${navIcon('laptop')}<span><strong>${esc(v.name)}</strong><small>${esc(v.plan)}</small></span>
@@ -1193,6 +947,9 @@ function updateSelection(input) {
 
 function taskGroups() {
   const devices = S.devices.items;
+  if (!S.jobs.length && !devices.some(d => d.folders.length)) {
+    return '<p class="hint">还没有任务。可添加本机目录、数据库，或在<a href="#devices">设备管理</a>中接入其他电脑。</p>';
+  }
   const filter = S.taskFilter;
   if (filter.device && !['local','nas'].includes(filter.device) && !devices.some(d=>String(d.id)===filter.device)) filter.device = '';
   const select = (key, label, options) => `<select data-task-filter="${key}" aria-label="${label}">
@@ -1203,7 +960,7 @@ function taskGroups() {
   function group(key, title, items, body) {
     if (!items.length || (filter.device && filter.device !== key)) return;
     count += items.length;
-    const open = S.taskOpen.get(key) ?? active;
+    const open = S.taskOpen.get(key) ?? (active || devices.length === 0);
     const failed = items.filter(item => item.ok===false || !item.waiting_for_push && ['failed','partial'].includes(item.last_run?.status)).length;
     groups.push(`<details class="task-group" data-group="${key}" ${open?'open':''}>
       <summary>${esc(title)} <span>${items.length} 个任务</span>${failed?` <span class="badge bad">上次失败 ${failed}</span>`:''}</summary>${body(items)}</details>`);
@@ -1213,17 +970,17 @@ function taskGroups() {
     const status = j.running ? 'running' : !j.enabled ? 'paused' : j.waiting_for_push ? 'pending' : j.last_run?.status || 'idle';
     return match(j.options?.inbound?'inbound':j.kind, status==='partial'?'failed':status==='queued'?'pending':status);
   });
-  group('local','fnos · 本机',jobs.filter(j=>!j.options?.inbound),jobTable);
+  group('local',localDeviceName()+' · 本机',jobs.filter(j=>!j.options?.inbound),jobTable);
   for (const d of devices) {
     const folders = d.folders.filter(f=>match('folder',folderStatus(d,f)[0]));
     group(String(d.id), `${d.label} · ${devicePlatforms[d.platform]} · ${dmStatus(d)}`, folders, items=>folderList(d,items));
   }
   group('nas','NAS 上传计划',jobs.filter(j=>j.options?.inbound),jobTable);
   return `<div class="row-actions task-filters">
-    ${select('device','全部设备',[['local','fnos · 本机'],...devices.map(d=>[String(d.id),d.label]),['nas','NAS 上传计划']])}
+    ${select('device','全部设备',[['local',localDeviceName()+' · 本机'],...devices.map(d=>[String(d.id),d.label]),['nas','NAS 上传计划']])}
     ${select('type','全部类型',[['folder','电脑目录'],['mirror','本机镜像'],['archive','本机归档'],['mysql','MySQL'],['inbound','NAS 上传']])}
     ${select('status','全部状态',[['running','运行中'],['pending','等待中'],['success','成功'],['failed','失败或部分失败'],['paused','已暂停'],['idle','未运行'],['cancelled','已停止']])}
-    ${active?`<span>匹配 ${count} 个任务</span>`:''}
+    ${active?`<span>匹配 ${count} 个任务</span><button class="small" data-act="clear-task-filter">清空筛选</button>`:''}
   </div>
   ${devices.length?'<p class="hint">已推送表示电脑已完成中转投递。上传到云端的结果请查看 NAS 上传计划。</p>':''}
   ${groups.join('') || `<p class="hint">${active?'没有符合条件的任务。':'还没有任务。'}</p>`}`;
@@ -1270,11 +1027,11 @@ async function deviceAction(elm) {
       S.deviceId=result.id;
       S.folderId=null;
     } else if (op==='download') {
-      if (d.paired&&!confirm('下载新脚本会立即撤销旧密钥。确认继续？')) return;
-      if (location.protocol!=='https:'&&!confirm('HTTP 会明文传输设备密钥。仅在可信网络中继续。')) return;
+      const endpoint=confirmDeviceAddress('dm-origin','/api/device-sync/'+d.id,d.paired);
+      if (!endpoint) return;
       const secret=Array.from(crypto.getRandomValues(new Uint8Array(32)), b=>b.toString(16).padStart(2,'0')).join('');
       const res=await api(url+'/install','POST',{secret,mount:val('mount'),roots:val('roots').split(/\r?\n/).map(x=>x.trim()).filter(Boolean)});
-      const credentials=[location.origin+'/api/device-sync/'+d.id,secret];
+      const credentials=[endpoint,secret];
       if (d.platform==='macos') credentials.push(val('mode'));
       const pair=JSON.stringify(credentials);
       const hex=Array.from(new TextEncoder().encode(pair), b=>b.toString(16).padStart(2,'0')).join('');
@@ -1329,12 +1086,13 @@ function jobTable(jobs) {
       </td>
       <td data-label="状态">${jobBadge(j)}</td>
       <td><div class="row-actions">
-        ${j.running
+        ${j.drilling ? '' : j.running
           ? `<button class="small danger" data-act="stop-job" data-id="${j.id}" ${S.busy['stop-' + j.id] ? 'disabled' : ''}>停止</button>`
           : `<button class="small primary" data-act="run-job" data-id="${j.id}" ${S.busy['run-' + j.id] ? 'disabled' : ''}>运行</button>`}
         ${j.cron ? `<button class="small" data-act="job-schedule" data-id="${j.id}" data-enabled="${!j.enabled}"
           ${S.busy['schedule-' + j.id] ? 'disabled' : ''}>${j.enabled ? '暂停定时' : '恢复定时'}</button>` : ''}
-        ${j.kind === 'mirror' && !isInbound ? `<button class="small" data-act="dry-run" data-id="${j.id}" ${S.busy['dry-' + j.id] ? 'disabled' : ''}>预览</button>` : ''}
+        ${S.overview?.operations !== true ? '' : `<button class="small" data-qm-preview="${j.id}" ${j.running?'disabled':''}>备份预览</button>
+        <button class="small" data-qm-drill="${j.id}" ${j.running && !j.drilling?'disabled':''}>${j.drilling ? '查看演练' : '恢复演练'}</button>`}
         ${isInbound ? '' : `<button class="small" data-act="reset-index" data-id="${j.id}" ${S.busy['reset-' + j.id] ? 'disabled' : ''}>重置索引</button>`}
         ${editBtn}
         <button class="small danger" data-act="del-job" data-id="${j.id}" ${S.busy['del-' + j.id] ? 'disabled' : ''}>删除</button>
@@ -1342,7 +1100,7 @@ function jobTable(jobs) {
     </tr>`;
   }).join('');
 
-  return jobs.length ? `<div class="table-wrap records"><table><thead><tr><th>任务</th><th>目的地</th><th>定时</th><th>状态</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
+  return jobs.length ? `<div class="table-wrap records"><table class="task-table"><thead><tr><th>任务</th><th>目的地</th><th>定时</th><th>状态</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
         : '<p class="hint">还没有任务。</p>';
 }
 
@@ -1353,11 +1111,10 @@ function viewJobs(local = null) {
         <h2 style="margin:0">${local ? '目录与数据库' : '全部任务'}</h2>
         <button class="primary" data-act="new-job" ${S.dests.length ? '' : 'disabled title="先创建目的地"'}>${local?'添加目录或数据库':'新建任务'}</button>
       </div>
-      ${!S.dests.length ? '<div class="warnbox">还没有目的地。<button class="small" data-act="tab" data-view="dests">去配置目的地</button></div>' : ''}
+      ${!S.dests.length ? '<div class="warnbox">还没有目的地。<button class="small" data-act="begin-backup" data-view="dests">去配置目的地</button></div>' : ''}
       ${local ? jobTable(local) : taskGroups()}
     </div>
     ${S.jobForm ? viewJobForm() : ''}
-    ${S.preview ? viewPreview() : ''}
     ${S.localPick ? viewLocalPicker() : ''}`;
 }
 
@@ -1645,29 +1402,6 @@ function viewJobForm() {
   </div>`;
 }
 
-function viewPreview() {
-  const p = S.preview;
-  const sample = (p.sample || []).map((r) => `<div class="mono">${esc(r)}</div>`).join('');
-  return `<div class="panel">
-    <div class="inline" style="justify-content:space-between">
-      <div>
-        <h2 style="margin:0">预览结果</h2>
-        <div class="hint">${esc(p.jobName || '')}</div>
-      </div>
-      <button class="small" data-act="close-preview">关闭</button>
-    </div>
-    <div class="kv">
-      <div>扫描文件</div><div>${esc(p.scanned)}</div>
-      <div>需要上传</div><div>${esc(p.candidates)}</div>
-      <div>未变化</div><div>${esc(p.unchanged)}</div>
-      <div>按规则排除</div><div>${esc(p.excluded)}</div>
-      <div>跳过符号链接</div><div>${esc(p.symlinks)}</div>
-      <div>首次运行</div><div>${p.first_run ? '是（运行时会先读一次云端目录做认领）' : '否'}</div>
-    </div>
-    ${sample ? `<h3>样例</h3><div class="preview-list">${sample}</div>` : ''}
-  </div>`;
-}
-
 function ageFields(options) {
   return `
     <label>age 公钥（留空=不加密）</label>
@@ -1779,13 +1513,6 @@ function runsContentHtml(rows) {
   return runningHint + `<div class="table-wrap records" data-runs-table><table><thead><tr><th>#</th><th>任务</th><th>状态</th><th>开始</th><th>上传</th><th>触发</th><th>说明</th><th></th></tr></thead><tbody>${runsRowsHtml(rows)}</tbody></table></div>`;
 }
 
-function updateRunsContent() {
-  const content = document.querySelector('[data-runs-content]');
-  if (!content) return false;
-  content.innerHTML = runsContentHtml(S.runsCache || []);
-  return true;
-}
-
 // 一轮 NAS 上传可能包含多个设备。电脑端推送回执单独筛选。
 function pushHistory() {
   const devices = S.devices.items;
@@ -1814,7 +1541,8 @@ function viewRuns() {
     .concat(S.jobs.map((j) => `<option value="${j.id}" ${String(S.runFilter) === String(j.id) ? 'selected' : ''}>${esc(j.name)}</option>`))
     .join('');
   return `
-    ${pushHistory()}
+    <div data-run-progress>${runProgressHtml()}</div>
+    <div data-run-push>${pushHistory()}</div>
     <div class="panel" data-runs-panel>
       <div class="inline" style="justify-content:space-between">
         <h2 style="margin:0">NAS 运行记录</h2>
@@ -1840,79 +1568,6 @@ function viewLogPanel() {
     </div>
     <div class="log" id="log-box">${esc(S.log.text || '')}</div>
   </div>`;
-}
-
-async function openLog(runId) {
-  snapshotForms();
-  clearInterval(S.log.timer);
-  S.log = { runId, offset: 0, timer: null, text: '' };
-  S.view = 'runs';
-  syncUrl('runs');
-  try {
-    await loadRuns();
-    await pollLog();
-  } catch (e) {
-    if (S.csrf) toast(e.message, true);
-  }
-  render();
-  // 同一个全局 timer 只轮询当前打开的日志，切换日志时先清掉旧的。
-  if (S.log.runId && S.csrf) S.log.timer = setInterval(pollLog, 3000);
-}
-
-async function pollLog() {
-  if (!S.log.runId) return;
-  try {
-    const res = await api(`/runs/${S.log.runId}/log?offset=${S.log.offset}`);
-    if (!S.log.runId) return;
-    S.log.offset = res.offset;
-    if (res.text) S.log.text += res.text;
-    const box = document.getElementById('log-box');
-    if (box) {
-      const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 32;
-      box.textContent = S.log.text;
-      if (atBottom) box.scrollTop = box.scrollHeight;
-    }
-  } catch (e) {
-    S.online = false;
-  }
-}
-
-async function loadRuns() {
-  const q = S.runFilter ? `?job_id=${S.runFilter}&limit=100` : '?limit=100';
-  const res = await api('/runs' + q);
-  S.runsCache = res.items || [];
-}
-
-async function refreshRunsIfActive() {
-  if (S.view !== 'runs' || S.busy.loadRuns) return;
-  S.busy.loadRuns = true;
-  try {
-    await loadRuns();
-    // 只替换记录区域，保留筛选框焦点和页面位置。
-    if (S.view === 'runs' && !updateRunsContent()) render();
-  } catch (e) { /* 自动刷新失败时保留旧数据，避免打断操作 */ }
-  finally { S.busy.loadRuns = false; }
-}
-
-async function refreshDashboardIfActive() {
-  if (!S.csrf || S.view !== 'dashboard' || document.hidden || S.busy.overview || S.busy.refresh) return;
-  S.busy.overview = true;
-  try {
-    const ov = await api('/overview?transfers=true');
-    if (S.view === 'dashboard' && JSON.stringify(ov) !== JSON.stringify(S.overview)) {
-      S.overview = ov;
-      render();
-    }
-  } catch (e) { /* 后台刷新失败保留当前页面，会话过期由 api() 统一处理 */ }
-  finally { S.busy.overview = false; }
-}
-
-function startRunsPolling() {
-  if (S.runsTimer) return;
-  S.runsTimer = setInterval(() => {
-    refreshRunsIfActive();
-    refreshDashboardIfActive();
-  }, 5000);
 }
 
 // ---------- 目的地 ----------
@@ -2326,6 +1981,7 @@ function viewInboundDetail() {
 
   return `<div style="margin-top:16px">
     ${planBtn}
+    ${deviceAddressField('receipt-origin','/api/inbound/'+d.job.id+'/receipts')}
     <p class="hint">回执仅允许查询本设备的备份状态。下载的配置含密钥，请放在备份源与共享之外。推送时使用 <code>--receipt-config 文件路径</code>，Windows 使用 <code>-ReceiptConfig 文件路径</code>。删除权限需单独确认。</p>
 
     ${devices ? `<div class="table-wrap"><table>
@@ -2454,37 +2110,40 @@ function viewDests() {
   return `
     <div class="panel">
       <div class="inline" style="justify-content:space-between">
-        <h2 style="margin:0">目的地</h2>
+        <h2 style="margin:0">CD2 连接</h2>
         <button class="primary" data-act="new-dest">新增目的地</button>
       </div>
       ${S.dests.length ? `<div class="table-wrap records"><table><thead><tr><th>名称</th><th>CD2 地址</th><th>根路径 / 清单</th><th>凭据</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
         : '<p class="hint">还没有目的地。添加 CloudDrive2 地址和 API Token，即可连接云盘。</p>'}
-      <p class="hint">说明：备份管理器只认识 CD2 的地址和令牌，115 的读写都由 CD2 完成。点「同步清单」会把脱敏后的任务配置写入 <span class="mono">&lt;根路径&gt;/quantumark/config/quantumark-manifest.json</span>（不含密码与令牌），备份成功后也会按变更自动同步。根路径建议填备份根目录，例如 <span class="mono">/115open/backup</span>，清单与所有备份都在这里。清单请勿改名或删除，误删后点一次「同步清单」或下次同步会自动重建。</p>
-      <p class="hint"><span class="mono">&lt;根路径&gt;/quantumark/</span> 是 QuantumArk 保留目录：勿把用户备份放进去，也勿改名或删除其中内容（含 <span class="mono">config/</span>）。</p>
+      <details class="dest-notes"><summary>备份清单与保留目录</summary>
+      <p class="hint">115 的读写由 CD2 完成。点「同步清单」会把脱敏后的任务配置写入 <span class="mono">&lt;根路径&gt;/quantumark/config/quantumark-manifest.json</span>（不含密码与令牌），备份成功后也会按变更自动同步。根路径建议填备份根目录，例如 <span class="mono">/115open/backup</span>，清单与所有备份都在这里。清单请勿改名或删除，误删后点一次「同步清单」或下次同步会自动重建。</p>
+      <p class="hint"><span class="mono">&lt;根路径&gt;/quantumark/</span> 是 QuantumArk 保留目录：勿把用户备份放进去，也勿改名或删除其中内容（含 <span class="mono">config/</span>）。</p></details>
     </div>
     ${S.destForm ? viewDestForm() : ''}
-    ${S.probe ? viewProbe() : ''}
+    ${S.probe ? `<section id="probe-result">${viewProbe()}</section>` : ''}
     ${S.selftest ? viewSelftest() : ''}
     ${S.createdToken ? viewCreatedToken() : ''}`;
 }
 
 function viewDestForm(inbound = false) {
   const f = S.destForm;
-  return `<div class="panel">
+  return `<div class="panel dest-form">
     <h2>${f.id ? '编辑目的地' : '新增目的地'}</h2>
     ${S.error ? `<div class="errbox">${esc(S.error)}</div>` : ''}
     <div class="grid2">
       ${field('名称', 'd-name', f.name, 'nas-cd2')}
       ${field('CD2 地址', 'd-address', f.address, 'http://192.168.8.114:19798')}
-      ${field('根路径', 'd-root', f.root, '/115open/backup')}
     </div>
-    <p class="hint">根路径建议填<strong>备份根目录</strong>，例如 <span class="mono">/115open/backup</span>：配置清单会写到 <span class="mono">&lt;根路径&gt;/quantumark/config/quantumark-manifest.json</span>，与所有备份同处一处。改根路径前请确认该目的地所有任务的远端目录都在新根路径之下（保存时会校验）；旧根路径下的清单不会被自动删除，会在改完后下一次同步时按记录清理或提示手工删除。</p>
+    ${field('云端备份根路径', 'd-root', f.root, '/115open/backup')}
+    <p class="hint">填写 CD2 中的备份目录，例如 <span class="mono">/115open/backup</span>。配置清单存放在该目录的 <span class="mono">quantumark/config/</span> 下。</p>
+    ${f.id ? '<p class="hint">修改根路径前，请确保已有任务的远端目录均位于新根路径下。旧清单将在后续同步时处理。</p>' : ''}
     <div class="sep"></div>
     <label for="d-token">API Token（推荐）</label>
     <input id="d-token" type="password" value="${esc(S.destDraftSecrets.token || '')}" autocomplete="new-password" placeholder="${f.id && f.has_secret ? '已设置，留空不修改' : '在 CD2 网页 → 令牌管理里创建'}">
-    <p class="hint">需要的权限：列目录、读取（恢复与自检需要）、建文件夹、建文件、写入、改名、删除、查看传输任务（空间信息可选）；建议把令牌根目录限制到 <span class="mono">/115open</span>。</p>
+    <details class="dest-notes"><summary>查看所需令牌权限</summary>
+    <p class="hint">列目录、读取（恢复与自检需要）、建文件夹、建文件、写入、改名、删除、查看传输任务（空间信息可选）；建议把令牌根目录限制到 <span class="mono">/115open</span>。</p></details>
     <div class="sep"></div>
-    <h3>或者用 CD2 账号密码（可选）</h3>
+    <details class="dest-notes" ${f.user || S.destDraftSecrets.password ? 'open' : ''}><summary>使用 CD2 账号密码（可选）</summary>
     <div class="grid2">
       ${field('CD2 账号', 'd-user', f.user, '登录 CD2 网页的账号')}
       <div><label for="d-pass">CD2 密码</label><input id="d-pass" type="password" value="${esc(S.destDraftSecrets.password || '')}" autocomplete="new-password" placeholder="仅在没填 Token 时使用"></div>
@@ -2492,6 +2151,7 @@ function viewDestForm(inbound = false) {
     ${inbound ? '' : `<div class="row-actions" style="margin-top:10px">
       <button class="small" data-act="make-token" ${S.busy.makeToken ? 'disabled' : ''}>${S.busy.makeToken ? '生成中…' : '用账号密码生成最小权限 Token'}</button>
     </div>`}
+    </details>
     <div style="margin-top:16px" class="row-actions">
       <button class="primary" data-act="save-dest" ${S.busy.saveDest ? 'disabled' : ''}>${S.busy.saveDest ? '保存中…' : inbound ? '保存并继续' : '保存'}</button>
       ${inbound ? '' : `<button data-act="probe-form" ${S.busy.probeForm ? 'disabled' : ''}>${S.busy.probeForm ? '测试中…' : '测试连接'}</button>`}
@@ -3125,30 +2785,34 @@ async function loadRestoreRuns() {
 async function openRestoreLog(id) {
   snapshotForms();
   clearInterval(S.restore.log.timer);
-  S.restore.log = { restoreId: id, offset: 0, timer: null, text: '' };
+  const log = S.restore.log = { restoreId: id, offset: 0, timer: null, text: '' };
   await loadRestoreRuns();
+  if (S.restore.log !== log || S.view !== 'restore') return;
   await pollRestoreLog();
+  if (S.restore.log !== log || S.view !== 'restore') return;
   render();
-  if (S.restore.log.restoreId && S.csrf) {
+  if (!log.done && S.csrf) {
     S.restore.log.timer = setInterval(pollRestoreLog, 2500);
   }
 }
 
 async function pollRestoreLog() {
-  const id = S.restore.log.restoreId;
-  if (!id) return;
+  const log = S.restore.log;
+  const id = log.restoreId;
+  if (!id || log.pending || document.hidden || S.view !== 'restore') return;
+  log.pending = true;
   try {
     const [logRes, runRes] = await Promise.all([
       api(`/restore/runs/${id}/log?offset=${S.restore.log.offset}`),
       api(`/restore/runs/${id}`),
     ]);
-    if (S.restore.log.restoreId !== id) return;
+    if (S.restore.log !== log || S.view !== 'restore') return;
     S.restore.log.offset = logRes.offset;
     if (logRes.text) S.restore.log.text += logRes.text;
     const box = document.getElementById('restore-log-box');
-    if (box) {
+    if (box && logRes.text) {
       const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 32;
-      box.textContent = S.restore.log.text;
+      box.append(document.createTextNode(logRes.text));
       if (atBottom) box.scrollTop = box.scrollHeight;
     }
     // 更新该条恢复记录的进度，并在进入终态时刷新配置列表
@@ -3156,13 +2820,20 @@ async function pollRestoreLog() {
     const prevActive = idx >= 0 ? S.restore.runs[idx].active : true;
     if (idx >= 0) S.restore.runs[idx] = runRes;
     else S.restore.runs.unshift(runRes);
-    if (!runRes.active && prevActive) {
+    if (!runRes.active && logRes.eof) {
+      log.done = true;
       clearInterval(S.restore.log.timer);
       S.restore.log.timer = null;
+    }
+    if (!runRes.active && prevActive) {
       await loadAll();
-      render();
+      if (S.view === 'restore' && S.csrf) {
+        snapshotForms();
+        render();
+      }
     }
   } catch (e) { /* 忽略短暂网络波动 */ }
+  finally { log.pending = false; }
 }
 
 function defaultWritableTarget(name) {
@@ -3191,7 +2862,10 @@ async function checkSingleRestorePath(item) {
 async function refreshAccessKeys() {
   S.accessKeys = (await api('/access-keys')).items || [];
   const panel = document.getElementById('access-panel');
-  if (panel) panel.outerHTML = viewAccessKeys();
+  if (panel) {
+    panel.outerHTML = viewAccessKeys();
+    updateDeviceAddress(document.getElementById('access-origin'));
+  }
 }
 
 function viewAccessKeys() {
@@ -3211,7 +2885,7 @@ function viewAccessKeys() {
       <button class="primary" data-act="access-new">新建密钥</button>
     </div>
     <p class="hint">供本机应用和局域网设备调用。每个应用使用独立密钥，跨设备请使用 HTTPS。</p>
-    <div class="copybox"><input readonly aria-label="API 地址" id="access-url" value="${esc(location.origin)}/api/v1">
+    <div class="copybox"><input readonly aria-label="API 地址" id="access-url" value="${esc(devicePreferences().origin)}/api/v1">
       <button class="small" data-act="copy" data-target="access-url">复制地址</button></div>
     <div id="access-form" hidden>
       <div class="access-fields">
@@ -3248,6 +2922,8 @@ function viewAccessKeys() {
 function viewSettings() {
   const p = S.policy || {};
   return `
+    <div id="qm-extensions"></div>
+    ${deviceSettingsPanel()}
     ${viewAccessKeys()}
     <div class="panel">
       <h2>限速与风控</h2>
@@ -3292,7 +2968,14 @@ function viewSettings() {
 // ---------- 动作 ----------
 
 const actions = {
+  'clear-task-filter'() {
+    snapshotForms();
+    S.taskFilter = {};
+    S.taskOpen.clear();
+    render();
+  },
   device: deviceAction,
+  'save-device-settings': saveDeviceSettings,
   async 'begin-backup'(elm) {
     const job = elm.dataset.view === 'jobs';
     await actions.tab(elm);
@@ -3306,24 +2989,32 @@ const actions = {
 
   async tab(elm) {
     snapshotForms();
-    S.view = elm.dataset.view;
-    if (S.view === 'dashboard') await refreshDashboardIfActive();
+    const view = S.view = elm.dataset.view;
+    if (view === 'dashboard') await refreshDashboardIfActive();
+    if (S.view !== view) return;
     if (S.view === 'devices' || S.view === 'jobs') {
       S.deviceId = S.deviceEdit = null;
       try { await loadAll(); } catch(e) { toast(e.message,true); }
     }
-    syncUrl(S.view);
-    S.error = null;
-    if (S.view === 'runs') {
-      await loadRuns();
-      S.devices = await api('/devices');
+    if (view === 'settings') {
+      try { S.accessKeys = (await api('/access-keys')).items || []; }
+      catch (e) { if (S.csrf) toast(e.message, true); }
     }
+    if (S.view !== view || !S.csrf) return;
+    syncUrl(view);
+    S.error = null;
+    if (view === 'runs') {
+      try { await Promise.all([loadRuns(), loadRunTransfers()]); }
+      catch(e) { if (S.csrf) toast(e.message, true); }
+    }
+    if (S.view !== view || !S.csrf) return;
     if (S.view === 'inbound') await loadInbound();
     if (S.view === 'restore') {
       initRestoreDefaultMode();
       await loadRestoreRuns();
     }
-    if (S.view !== 'runs' && S.log.timer) {
+    if (S.view !== view || !S.csrf) return;
+    if (view !== 'runs' && S.log.runId) {
       clearInterval(S.log.timer);
       S.log = { runId: null, offset: 0, timer: null, text: '' };
     }
@@ -3338,16 +3029,19 @@ const actions = {
   async refresh() {
     if (S.busy.refresh) return;
     S.busy.refresh = true;
+    const view = S.view;
     snapshotForms();
     try {
       await loadAll();
       if (S.view === 'runs') await loadRuns();
       if (S.view === 'inbound') await loadInbound();
       if (S.view === 'restore') await loadRestoreRuns();
-      render();
+      if (!S.csrf || S.view !== view) return;
+      snapshotForms();
+      renderPreservingEdits();
       toast('数据已刷新');
     } catch (e) { toast(e.message, true); }
-    finally { S.busy.refresh = false; render(); }
+    finally { S.busy.refresh = false; }
   },
 
   async logout() {
@@ -3362,8 +3056,8 @@ const actions = {
     const id = elm.dataset.id;
     const key = 'run-' + id;
     if (S.busy[key]) return;
-    const upload = elm.dataset.upload;
-    if (upload && S.overview?.cooldown_until && !confirm('当前处于风控冷却期，仍要手动运行整个上传计划吗？')) return;
+    const upload = elm.dataset.upload || S.jobs.some(j => String(j.id) === id && j.options?.inbound);
+    if (S.overview?.cooldown_until && !confirm('当前处于风控冷却期，仍要手动运行' + (upload ? '整个上传计划' : '此任务') + '吗？')) return;
     S.busy[key] = true;
     elm.disabled = true;
     snapshotForms();
@@ -3407,23 +3101,6 @@ const actions = {
     } catch (e) { toast(e.message, true); }
     finally { S.busy[key] = false; render(); }
   },
-
-  async 'dry-run'(elm) {
-    const id = elm.dataset.id;
-    const key = 'dry-' + id;
-    if (S.busy[key]) return;
-    S.busy[key] = true;
-    snapshotForms();
-    try {
-      const res = await api(`/jobs/${id}/dry-run`, 'POST');
-      const job = S.jobs.find((j) => String(j.id) === String(id));
-      S.preview = Object.assign({ jobName: job ? job.name : ('任务 ' + id) }, res);
-      S.probe = null;
-    } catch (e) { toast(e.message, true); }
-    finally { S.busy[key] = false; render(); }
-  },
-
-  'close-preview'() { snapshotForms(); S.preview = null; render(); },
 
   'new-job'() {
     if (!S.dests.length) { toast('请先配置目的地', true); return; }
@@ -3547,12 +3224,13 @@ const actions = {
 
   async 'new-dest'() {
     snapshotForms();
-    S.destForm = { id: null, name: '', address: 'http://', root: '/115open', has_secret: false };
+    S.destForm = { id: null, name: '', address: '', root: '/115open/backup', has_secret: false };
     clearDestDraftSecret();
     S.probe = null;
     S.createdToken = null;
     S.error = null;
     render();
+    document.getElementById('d-name')?.focus();
   },
 
   'edit-dest'(elm) {
@@ -3565,6 +3243,7 @@ const actions = {
     S.createdToken = null;
     S.error = null;
     render();
+    document.getElementById('d-name')?.focus();
   },
 
   'cancel-dest'() {
@@ -3617,21 +3296,29 @@ const actions = {
     snapshotForms();
     render();
     try { await runProbe({ id: Number(elm.dataset.id) }); }
-    finally { S.busy[key] = false; render(); }
+    finally {
+      S.busy[key] = false;
+      snapshotForms();
+      render();
+      document.getElementById('probe-result')?.scrollIntoView({block:'nearest'});
+    }
   },
 
   async 'probe-form'() {
     if (S.busy.probeForm) return;
     snapshotForms();
     const input = readDestForm();
+    // 编辑时优先验证本次新填的凭据。带 id 的探测会复用已保存的凭据。
+    if (input.token || input.password) delete input.id;
     S.busy.probeForm = true;
     render();
     try {
-      // runProbe 自己会重渲染；这里不要提前读取已被替换的 DOM。
       await runProbe(input);
     } finally {
       S.busy.probeForm = false;
+      snapshotForms();
       render();
+      document.getElementById('probe-result')?.scrollIntoView({block:'nearest'});
     }
   },
 
@@ -4057,13 +3744,14 @@ const actions = {
     if (mode === 'local') grant.root = val('root');
     if (!val('name') || (mode === 'task' ? !grant.job_id : !grant.device || !grant.destination_id)
       || (mode === 'local' && !grant.root)) return toast('请完整填写授权信息', true);
-    if (location.protocol !== 'https:' && !confirm('HTTP 会明文传输密钥。确认当前是可信网络并继续？')) return;
+    const base_url = confirmDeviceAddress('access-origin', '/api/v1');
+    if (!base_url) return;
     elm.disabled = true;
     try {
       const secret = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('');
       const can_run = document.getElementById('access-run').checked;
       const { id } = await api('/access-keys', 'POST', { name: val('name'), grant, can_run, secret });
-      const config = { base_url: location.origin + '/api/v1', token: 'qm_' + id + '_' + secret, grant, can_run };
+      const config = { base_url, token: 'qm_' + id + '_' + secret, grant, can_run };
       const link = document.createElement('a');
       link.href = URL.createObjectURL(new Blob([JSON.stringify(config, null, 2)], { type: 'application/json' }));
       link.download = 'quantumark-' + id + '.qm-access.json';
@@ -4112,7 +3800,7 @@ const actions = {
     render();
     try {
       await api('/password', 'POST', { old: oldPw, new: newPw });
-      toast('密码已修改');
+      toast(S.overview?.operations ? '密码已修改，其他设备已退出' : '密码已修改');
     } catch (e) { toast(e.message, true); }
     finally { S.busy.savePassword = false; render(); }
   },
@@ -4139,10 +3827,9 @@ const actions = {
   async 'reload-log'() {
     if (S.busy.reloadLog) return;
     S.busy.reloadLog = true;
-    render();
     try {
       await pollLog();
-    } finally { S.busy.reloadLog = false; render(); }
+    } finally { S.busy.reloadLog = false; }
   },
   'inbound-focus'(elm) {
     const id = Number(elm.dataset.id);
@@ -4306,12 +3993,12 @@ const actions = {
     if (!device) return;
     const existing = S.inbound.detail.devices.find(x => x.name.toLowerCase() === device.toLowerCase());
     if (existing && existing.name !== device) return toast('请使用已登记设备的大小写');
-    if (existing?.receipts_enabled && !confirm('重置后旧配置立即失效，确定继续？')) return;
-    const allow_http = location.protocol === 'http:' && !window.isSecureContext;
-    if (allow_http && !confirm('当前使用 HTTP，密钥和文件信息将以明文在网络中传输。建议改用 HTTPS。仅在可信内网继续，确认允许 HTTP？')) return;
+    const url = confirmDeviceAddress('receipt-origin', '/api/inbound/' + id + '/receipts', existing?.receipts_enabled);
+    if (!url) return;
+    const endpoint = new URL(url);
+    const allow_http = endpoint.protocol === 'http:' && !['localhost','127.0.0.1','[::1]'].includes(endpoint.hostname);
     try {
       const token = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('');
-      const url = location.origin + '/api/inbound/' + id + '/receipts';
       await api('/inbound/' + id + '/devices/receipt', 'PUT', { device, token });
       const queue = S.inbound.detail.job.queue;
       const file = new Blob([JSON.stringify({ device, queue, url, token, allow_http })], { type: 'application/json' });
@@ -4446,15 +4133,14 @@ const actions = {
       document.querySelector('.ib-steps')?.scrollIntoView({ block: 'start' });
     }
   },
-  async 'reload-runs'() {
+  async 'reload-runs'(elm) {
     if (S.busy.reloadRuns) return;
-    S.busy.reloadRuns = true;
-    render();
+    S.busy.reloadRuns = elm.disabled = true;
     try {
-      await loadRuns();
-      S.devices = await api('/devices');
+      await Promise.all([loadRuns(), loadRunTransfers()]);
+      if (S.csrf && S.view === 'runs') updateRunPanels();
     } catch (e) { toast(e.message, true); }
-    finally { S.busy.reloadRuns = false; render(); }
+    finally { S.busy.reloadRuns = elm.disabled = false; }
   },
 
   'use-new-token'() {
@@ -4491,16 +4177,11 @@ const actions = {
 };
 
 async function runProbe(input) {
-  if (S.destForm) S.destForm = Object.assign({}, S.destForm, destFormPublic(input));
   try {
     const res = await api('/destinations/probe', 'POST', input);
-    S.probe = { report: res.report, missing_permissions: res.missing_permissions };
-    S.view = 'dests';
-    render();
+    if (S.view === 'dests') S.probe = { report: res.report, missing_permissions: res.missing_permissions };
   } catch (e) {
-    S.probe = { error: e.message };
-    S.view = 'dests';
-    render();
+    if (S.view === 'dests') S.probe = { error: e.message };
   }
 }
 
@@ -4788,7 +4469,7 @@ document.addEventListener('change', async (ev) => {
     S.runFilter = ev.target.value;
     try {
       await loadRuns();
-      if (!updateRunsContent()) render();
+      if (S.csrf && S.view === 'runs') updateRunPanels();
     } catch (e) {
       S.runFilter = previous;
       ev.target.value = previous;
@@ -4805,28 +4486,9 @@ document.addEventListener('change', async (ev) => {
   }
 });
 
-window.addEventListener('hashchange', async () => {
+window.addEventListener('hashchange', () => {
   const view = readHashView();
-  if (!view || view === S.view) return;
-  snapshotForms();
-  S.view = view;
-  if (view === 'dashboard') await refreshDashboardIfActive();
-  if (view === 'devices') { S.deviceId = S.deviceEdit = null; await loadAll(); }
-  if (view === 'runs') await loadRuns();
-  if (view === 'inbound') await loadInbound();
-  if (view === 'restore') {
-    initRestoreDefaultMode();
-    await loadRestoreRuns();
-  }
-  if (view !== 'runs' && S.log.timer) {
-    clearInterval(S.log.timer);
-    S.log = { runId: null, offset: 0, timer: null, text: '' };
-  }
-  if (view !== 'restore' && S.restore.log.timer) {
-    clearInterval(S.restore.log.timer);
-    S.restore.log.timer = null;
-  }
-  render();
+  if (view && view !== S.view && S.csrf) actions.tab({dataset:{view}});
 });
 
 window.addEventListener('beforeunload', (ev) => {
@@ -4838,6 +4500,7 @@ window.addEventListener('beforeunload', (ev) => {
 });
 
 document.addEventListener('input', (ev) => {
+  if (ev.target.dataset?.devicePath != null) updateDeviceAddress(ev.target);
   if (['f-device', 'f-port', 'f-dest'].includes(ev.target.id)) updateMysqlRemote();
   if (['f-name', 'f-dest'].includes(ev.target.id) && S.jobForm?.fromLocal && !S.jobForm.customRemote && S.jobForm.kind !== 'mysql') {
     document.getElementById('f-remote').value = S.jobForm.remote_dir = localRemote(
@@ -4879,4 +4542,5 @@ document.addEventListener('keydown', (ev) => {
   }
 });
 
+window.QM = {api, esc, toast, fmtBytes, render, S};
 boot();

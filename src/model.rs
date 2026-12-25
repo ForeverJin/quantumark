@@ -319,6 +319,11 @@ impl JobRow {
 /// 运行统计。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RunStats {
+    /// 本轮经过过滤、认领和预算后的计划上传量。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_initial_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_initial_files: Option<u64>,
     /// 本轮 MySQL 逻辑导出前各库的数据与索引估算字节数。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub mysql_sizes: std::collections::BTreeMap<String, u64>,

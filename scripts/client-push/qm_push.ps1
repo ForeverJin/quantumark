@@ -556,6 +556,9 @@ if (-not $DryRun) {
 if (-not $DryRun -and $failed -eq 0) {
     $CapacityBatch.Bytes += $sourceBytes
     $CapacityBatch.Files += $total
+    # 受管脚本另报实际投递量，未变化的文件只计入扫描量。
+    $CapacityBatch.Sent = [long]$CapacityBatch.Sent + $sent
+    $CapacityBatch.SentBytes = [long]$CapacityBatch.SentBytes + $sentBytes
     $CapacityBatch.Remaining--
     if ($CapacityBatch.Remaining -eq 0) {
         try {

@@ -3,6 +3,8 @@
 // 重要约束：程序只调用 CD2 的 gRPC 接口，不直接访问 115 的任何接口。
 // 所有对 115 的读写都由 CD2 完成。
 
+mod alerts;
+mod drill;
 mod cd2;
 mod config;
 mod destination;
@@ -65,8 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() >= 3 && args[1] == "--set-password" {
         let password = &args[2];
         let hash = web::hash_password(password)?;
-        store.set_setting("admin_password_hash", &hash)?;
-        store.set_setting("setup_code", "")?;
+        store.replace_password(None, &hash, None)?;
         println!("管理员密码已更新。");
         if password.chars().count() < 8 {
             eprintln!("注意：密码短于 8 位，只适合可信内网使用。");

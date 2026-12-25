@@ -8,6 +8,7 @@ pub mod inbound;
 pub mod mirror;
 pub mod mysql;
 pub mod pipeline;
+mod progress;
 pub mod restore;
 
 use std::collections::HashSet;
@@ -66,6 +67,7 @@ struct Inner {
     policy: Policy,
     cancel: Arc<AtomicBool>,
     stats: Mutex<RunStats>,
+    progress: Mutex<progress::Meter>,
     log: Mutex<std::fs::File>,
 }
 
@@ -84,6 +86,7 @@ impl RunCtx {
                 policy,
                 cancel,
                 stats: Mutex::new(RunStats::default()),
+                progress: Mutex::default(),
                 log: Mutex::new(log_file),
             }),
         }
@@ -399,13 +402,6 @@ pub fn destination_root(store: &Store, job_id: i64) -> Option<String> {
     dest.config().ok().map(|c| c.root)
 }
 
-/// 该远端路径是否位于任务目的地的 `<root>/quantumark/` 保留子树内。
-pub fn is_reserved_target(store: &Store, job_id: i64, remote_path: &str) -> bool {
-    destination_root(store, job_id)
-        .map(|root| crate::manifest::is_reserved_path(&root, remote_path))
-        .unwrap_or(false)
-}
-
 // ---------- 各任务共用的步骤 ----------
 
 /// 清理上次中断留下的 .bmpart 临时文件。
@@ -414,14 +410,29 @@ pub async fn cleanup_pending(
     dest: &dyn Destination,
     store: &Store,
     job_id: i64,
+    remote_dir: &str,
 ) -> Result<(), RunAbort> {
     let rows = store.list_pending(job_id).map_err(RunAbort::Error)?;
     if rows.is_empty() {
         return Ok(());
     }
-    ctx.info(format!("清理 {} 个上次中断留下的临时文件", rows.len()));
+    let prefix = format!("{}/", remote_dir.trim_end_matches('/'));
+    let root = destination_root(store, job_id);
+    ctx.info(format!("检查 {} 个上次中断留下的临时文件", rows.len()));
     for row in rows {
         ctx.checkpoint()?;
+        let path = row.remote_temp_path.as_str();
+        if !path.strip_prefix(&prefix).is_some_and(mirror::is_safe_rel)
+            || !path.ends_with(".bmpart")
+            || root
+                .as_deref()
+                .is_some_and(|r| crate::manifest::is_reserved_path(r, path))
+        {
+            ctx.warn(format!(
+                "临时文件不属于当前任务的可清理范围，保留原记录：{path}"
+            ));
+            continue;
+        }
         match dest.delete(&row.remote_temp_path).await {
             Ok(()) | Err(DestError::NotFound(_)) => {
                 store.remove_pending(row.id).ok();

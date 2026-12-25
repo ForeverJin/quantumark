@@ -25,9 +25,22 @@ class OpenApi(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             self.port = sock.getsockname()[1]
-        password = secrets.token_hex(16)
+        self.password = password = secrets.token_hex(16)
         env = dict(os.environ, QM_BIND=f"127.0.0.1:{self.port}", QM_ADMIN_PASSWORD=password,
                    QM_DATA_DIR=str(self.root / "data"), QM_INBOUND_DIR=str(self.root / "inbox"))
+        # 只在隔离实例内替换通知命令，校验标准输入，不向外部发送消息。
+        if self._testMethodName == "test_operations" and os.name == "posix":
+            fake = self.root / "curl"
+            fake.write_text("""#!/usr/bin/env python3
+import json, sys
+config = dict(line.rstrip().split(' = ', 1) for line in sys.stdin)
+assert json.loads(config['url']).startswith('https://example.invalid/')
+assert '通知测试' in json.loads(json.loads(config['data']))['text']
+assert not any('example.invalid' in arg for arg in sys.argv)
+sys.stdout.write('{}\\n200')
+""", encoding="utf8")
+            fake.chmod(0o700)
+            env["PATH"] = str(self.root) + os.pathsep + env["PATH"]
         proc = subprocess.Popen([BIN], env=env, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         self.addCleanup(proc.wait, 10)
         self.addCleanup(proc.terminate)
@@ -73,6 +86,63 @@ class OpenApi(unittest.TestCase):
         encrypted, = self.db.execute("select secret from api_keys where id=?", (key,)).fetchone()
         self.assertTrue(encrypted.startswith("v1:") and secret not in encrypted)
         return key, {"Authorization": f"Bearer qm_{key}_{secret}"}
+
+    def test_operations(self):
+        previous = self.admin
+        self.call("POST", "/api/login", {}, {"password": self.password})
+        sessions = self.call("GET", "/api/sessions", self.admin)["items"]
+        self.assertEqual([item["current"] for item in sessions], [True, False])
+        self.assertNotIn("token", json.dumps(sessions))
+        self.call("POST", "/api/sessions", self.admin)
+        self.call("GET", "/api/jobs", previous, status=401)
+        previous = self.admin
+        self.call("POST", "/api/login", {}, {"password": self.password})
+        self.call("POST", "/api/password", self.admin, dict(old=self.password, new=secrets.token_hex(16)))
+        self.call("GET", "/api/jobs", previous, status=401)
+        address = "https://example.invalid/" + secrets.token_hex(16)
+        saved = self.call("PUT", "/api/alerts", self.admin, dict(days=5, kind="webhook", endpoint=address))
+        self.assertNotIn(address, json.dumps(saved))
+        self.assertEqual(saved["suffix"], address[-4:])
+        sealed, = self.db.execute("SELECT secret FROM alerts").fetchone()
+        self.assertTrue(sealed.startswith("v1:") and address not in sealed)
+        if os.name == "posix":
+            self.call("POST", "/api/alerts/test", self.admin)
+            self.assertIn("已送达", self.call("GET", "/api/alerts", self.admin)["last"])
+        self.call("PUT", "/api/alerts", self.admin, dict(days=5, kind="off"))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM alerts").fetchone()[0], 0)
+        summary = self.call("GET", "/api/overview", self.admin)
+        self.assertEqual(summary["health_days"], 5)
+        self.assertEqual(len(summary["trend"]), 7)
+
+    def test_preview_and_drill(self):
+        _, auth = self.key()
+        data = dict(name="素材", type="mirror", source="photos")
+        (self.source / "photos" / "a.txt").write_bytes(b"demo")
+        task = self.call("PUT", "/api/v1/tasks/assets", auth, data)
+        job = "/api/jobs/" + str(task["id"])
+        preview = self.call("POST", job + "/dry-run", self.admin)
+        self.assertEqual(preview["added"]["count"], 1)
+        self.assertEqual(preview["upload_bytes"], 4)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM files").fetchone()[0], 0)
+        url = job + "/drill"
+        self.call("POST", url, self.admin, {}, 400)
+        with self.db:
+            self.db.execute("INSERT INTO files(job_id,rel,size,mtime_ns,remote_path,updated_at) VALUES(?, 'a.txt',4,0,?,0)",
+                            (task["id"], task["remote_dir"] + "/a.txt"))
+        self.call("PUT", url, self.admin, dict(days=7))
+        result = self.call("GET", url, self.admin)
+        self.assertEqual((result["count"],result["bytes"],result["days"]), (1,4,7))
+        self.call("PUT", url, self.admin, dict(days=0))
+        self.assertIsNone(self.call("GET", url, self.admin)["next"])
+        # 没有 CD2 凭据时演练必须失败，且不产生虚假的成功备份记录。
+        self.call("POST", url, self.admin, {})
+        for _ in range(100):
+            result = self.call("GET", url, self.admin)
+            if not result["active"]:
+                break
+            time.sleep(.05)
+        self.assertIn("未通过",result["result"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM runs").fetchone()[0], 0)
 
     def test_registration(self):
         key, auth = self.key()

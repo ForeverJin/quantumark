@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -169,7 +169,11 @@ pub async fn run(
         });
     }
     // 中断残留是本任务自己的临时名，先清掉再谈内容（空队列稳态下通常是 0 行）
-    cleanup_pending(ctx, dest.as_ref(), store, job_id).await?;
+    cleanup_pending(ctx, dest.as_ref(), store, job_id, remote_dir).await?;
+
+    if scan.unreadable > 0 {
+        ctx.with_stats(|s| s.scan_incomplete = true);
+    }
 
     if scan.files.is_empty() {
         if !is_inbound && scan.unreadable == 0 {
@@ -180,7 +184,7 @@ pub async fn run(
         // 入站任务必须走账本那条路（越权校验、信任检查都在里面），否则队列一空，
         // 客户端后续写的删除标记就会被无校验地执行。
         let local_rels: HashSet<&str> = HashSet::new();
-        if opts.inbound.is_some() && scan.unreadable > 0 {
+        if scan.unreadable > 0 {
             // 读不出来的目录里可能还有文件：空队列 + 扫描不完整同样不能删。
             ctx.warn(format!(
                 "扫描有 {} 处无法读取，本轮跳过删除标记的处理（标记保留，下一轮重新校验）",
@@ -291,11 +295,7 @@ pub async fn run(
         }
         local_bytes = local_bytes.saturating_add(f.size.max(0) as u64);
         match index.get(&f.rel) {
-            Some(row)
-                if row.size == f.size
-                    && row.mtime_ns == f.mtime_ns
-                    && row.remote_path == expected =>
-            {
+            Some(row) if same_version(row, f, &expected) => {
                 skipped += 1;
                 if opts.delete_local {
                     already_in_cloud.push(f.clone());
@@ -458,6 +458,14 @@ pub async fn run(
         }
     }
 
+    // 认领、静置、隔离及预算筛选完成后，分母只包含本轮实际要上传的文件。
+    let pending_bytes = upload_order
+        .iter()
+        .fold(0u64, |sum, f| sum.saturating_add(f.size.max(0) as u64));
+    ctx.with_stats(|s| {
+        s.pending_initial_files = Some(upload_order.len() as u64);
+        s.pending_initial_bytes = Some(pending_bytes);
+    });
     let mut chunk: Vec<PendingUpload> = Vec::with_capacity(batch);
 
     for f in &upload_order {
@@ -517,17 +525,18 @@ pub async fn run(
     }
 
     // 7. 同步删除
+    if scan.unreadable > 0 {
+        if opts.inbound.is_none() && (opts.sync_delete || !scan.tombstones.is_empty()) {
+            ctx.warn("扫描不完整，本轮跳过同步删除和删除标记，保留标记以便下轮复核");
+        }
+        return Ok(());
+    }
     if opts.sync_delete {
         let local: HashSet<&str> = scan.files.iter().map(|f| f.rel.as_str()).collect();
         let mut gone: Vec<FileRow> = index
             .values()
             .filter(|r| !local.contains(r.rel.as_str()))
-            .filter(|r| {
-                !dest_root
-                    .as_deref()
-                    .map(|root| crate::manifest::is_reserved_path(root, &r.remote_path))
-                    .unwrap_or(false)
-            })
+            .filter(|r| indexed_target(r, remote_dir, dest_root.as_deref()))
             .cloned()
             .collect();
         gone.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -610,66 +619,29 @@ fn consume_capacity_reports(
     Ok(())
 }
 
-/// 预览：只扫本地并与索引比对，不碰远端、不写任何东西。
-#[derive(serde::Serialize)]
-pub struct Preview {
-    pub scanned: u64,
-    pub candidates: u64,
-    pub unchanged: u64,
-    pub excluded: u64,
-    pub symlinks: u64,
-    pub first_run: bool,
-    pub sample: Vec<String>,
+pub(crate) fn same_version(row: &FileRow, file: &LocalFile, expected: &str) -> bool {
+    row.size == file.size && row.mtime_ns == file.mtime_ns && row.remote_path == expected
 }
 
-pub async fn preview(
-    store: &Store,
-    job_id: i64,
-    remote_dir: &str,
-    opts: &MirrorOptions,
-) -> Result<Preview, String> {
-    if opts.source.trim().is_empty() {
-        return Err("源目录不能为空".to_string());
+/// 运行和预览都只信任属于当前目录、相对路径完全一致的索引行。
+pub(crate) fn indexed_target(row: &FileRow, remote_dir: &str, root: Option<&str>) -> bool {
+    is_safe_rel(&row.rel)
+        && row.remote_path == remote_path_of(remote_dir, &row.rel)
+        && !root.is_some_and(|r| crate::manifest::is_reserved_path(r, &row.remote_path))
+}
+
+/// 兼容旧版单路径标记。路径合法性和删除授权由调用方单独复核。
+pub(crate) fn marker_rels(text: &str) -> Option<Vec<String>> {
+    match serde_json::from_str::<serde_json::Value>(text).ok()? {
+        serde_json::Value::Array(items) => Some(
+            items
+                .into_iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+        ),
+        serde_json::Value::String(s) => Some(vec![s]),
+        _ => None,
     }
-    let include = compile(&opts.include)?;
-    let exclude = compile(&opts.exclude)?;
-    let root = Path::new(&opts.source).to_path_buf();
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let is_inbound = opts.inbound.is_some();
-    let scan = tokio::task::spawn_blocking(move || {
-        scan_local(&root, &include, &exclude, &cancel, is_inbound)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    let index: HashMap<String, FileRow> = store
-        .load_files(job_id)?
-        .into_iter()
-        .map(|r| (r.rel.clone(), r))
-        .collect();
-    let mut candidates = 0u64;
-    let mut sample = Vec::new();
-    for f in &scan.files {
-        let expected = remote_path_of(remote_dir, &f.rel);
-        let changed = match index.get(&f.rel) {
-            Some(r) => !(r.size == f.size && r.mtime_ns == f.mtime_ns && r.remote_path == expected),
-            None => true,
-        };
-        if changed {
-            candidates += 1;
-            if sample.len() < 20 {
-                sample.push(f.rel.clone());
-            }
-        }
-    }
-    Ok(Preview {
-        scanned: scan.files.len() as u64,
-        candidates,
-        unchanged: scan.files.len() as u64 - candidates,
-        excluded: scan.skipped_excluded,
-        symlinks: scan.skipped_symlinks,
-        first_run: index.is_empty(),
-        sample,
-    })
 }
 
 /// 删除本地文件前复核：扫描之后这个文件没有被写端替换过。
@@ -784,7 +756,7 @@ async fn apply_inbound_tombstones(
         .into_iter()
         .map(|r| (r.rel.clone(), r))
         .collect();
-    let dir_prefix = format!("{}/", remote_dir.trim_end_matches('/'));
+    let root = super::destination_root(store, job_id);
     let policy = ctx.policy().clone();
     let mut streak = 0u32;
 
@@ -801,16 +773,9 @@ async fn apply_inbound_tombstones(
                 continue;
             }
         };
-        let rels = match serde_json::from_str::<serde_json::Value>(&text) {
-            Ok(serde_json::Value::Array(items)) => items
-                .into_iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect::<Vec<_>>(),
-            Ok(serde_json::Value::String(s)) => vec![s],
-            _ => {
-                ctx.warn(format!("删除标记格式不对，跳过：{marker}"));
-                continue;
-            }
+        let Some(rels) = marker_rels(&text) else {
+            ctx.warn(format!("删除标记格式不对，跳过：{marker}"));
+            continue;
         };
 
         for rel in rels {
@@ -900,15 +865,9 @@ async fn apply_inbound_tombstones(
                 .map_err(RunAbort::Error)?;
             continue;
         }
-        if super::is_reserved_target(store, job_id, &index_row.remote_path) {
+        if !indexed_target(index_row, remote_dir, root.as_deref()) {
             store
-                .mark_tombstone(row.id, ts::SKIPPED, Some("目标位于 QuantumArk 保留目录"))
-                .map_err(RunAbort::Error)?;
-            continue;
-        }
-        if !index_row.remote_path.starts_with(&dir_prefix) {
-            store
-                .mark_tombstone(row.id, ts::SKIPPED, Some("远端路径不在本任务目录下"))
+                .mark_tombstone(row.id, ts::SKIPPED, Some("索引路径不匹配或位于保留目录"))
                 .map_err(RunAbort::Error)?;
             continue;
         }
@@ -990,7 +949,7 @@ async fn process_tombstones(
         .map(|r| (r.rel.clone(), r))
         .collect();
     let policy = ctx.policy().clone();
-    let dir_prefix = format!("{}/", remote_dir.trim_end_matches('/'));
+    let root = super::destination_root(store, job_id);
     let mut streak = 0u32;
 
     for (path, rel_dir) in tombstones {
@@ -1001,17 +960,9 @@ async fn process_tombstones(
                 continue;
             }
         };
-        let rels = match serde_json::from_str::<serde_json::Value>(&text) {
-            Ok(serde_json::Value::Array(items)) => items
-                .into_iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect::<Vec<_>>(),
-            // 兼容只写了一个路径的旧格式
-            Ok(serde_json::Value::String(s)) => vec![s],
-            _ => {
-                ctx.warn(format!("删除标记格式不对，跳过：{}", path.display()));
-                continue;
-            }
+        let Some(rels) = marker_rels(&text) else {
+            ctx.warn(format!("删除标记格式不对，跳过：{}", path.display()));
+            continue;
         };
 
         let mut failed = false;
@@ -1033,16 +984,9 @@ async fn process_tombstones(
                 // 索引里没有：从没上传过，或已经被删过，没什么可做
                 continue;
             };
-            if super::is_reserved_target(store, job_id, &row.remote_path) {
+            if !indexed_target(row, remote_dir, root.as_deref()) {
                 ctx.warn(format!(
-                    "{}: 目标位于 QuantumArk 保留目录，跳过删除",
-                    row.remote_path
-                ));
-                continue;
-            }
-            if !row.remote_path.starts_with(&dir_prefix) {
-                ctx.warn(format!(
-                    "{}: 远端路径不在本任务目录下，跳过删除",
+                    "{}: 索引路径不匹配或位于保留目录，跳过删除",
                     row.remote_path
                 ));
                 continue;
@@ -1217,7 +1161,7 @@ async fn stage_one(
     let file = tokio::fs::File::open(&f.abs)
         .await
         .map_err(|e| DestError::Other(format!("打开 {} 失败: {e}", f.abs)))?;
-    let progress = Arc::new(AtomicU64::new(0));
+    let progress = ctx.upload_counter();
     let cancel = ctx.cancel_flag();
 
     let ticker = {
@@ -1607,6 +1551,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dest.upload_count(), 2, "两个文件（@eaDir 被排除）");
+        assert_eq!(ctx.stats_snapshot().pending_initial_files, Some(2));
+        assert_eq!(ctx.stats_snapshot().pending_initial_bytes, Some(6));
         assert!(dest.exists("/115open/backup/a.txt"));
         assert!(dest.exists("/115open/backup/sub/b.txt"));
         assert!(!dest.exists("/115open/backup/@eaDir/thumb.jpg"));
@@ -1809,6 +1755,36 @@ mod tests {
             matches!(result, Err(RunAbort::RiskControl(_))),
             "实际: {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn 不删除旧目录里的索引文件或临时文件() {
+        let src = sample_source();
+        let (_sd, store, id) = store_with_root_job("/115open/backup/current").await;
+        let dest = Arc::new(FakeDest::new());
+        let old = "/115open/backup/previous/x";
+        let temp = "/115open/backup/previous/x.bmpart";
+        dest.put(old, b"x");
+        dest.put(temp, b"partial");
+        store.upsert_file(&index_row(id, "x", 1, 0, old)).unwrap();
+        store.add_pending(id, temp).unwrap();
+        let mut o = opts(src.path().to_str().unwrap());
+        o.sync_delete = true;
+        let (ctx, _log) = test_ctx(fast_policy());
+        run(
+            &ctx,
+            &as_dyn(&dest),
+            &store,
+            id,
+            "/115open/backup/current",
+            &o,
+        )
+        .await
+        .unwrap();
+        assert!(dest.exists(old));
+        assert!(dest.exists(temp));
+        assert_eq!(store.list_pending(id).unwrap().len(), 1);
+        assert_eq!(dest.list_count(), 0);
     }
 
     #[tokio::test]
