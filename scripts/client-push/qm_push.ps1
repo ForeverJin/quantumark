@@ -71,10 +71,12 @@ param(
     [string]$StateDir = (Join-Path $env:LOCALAPPDATA "quantumark-push"),
     [string]$ReceiptConfig,
     [string]$Queue,
+    [string[]]$ExcludeNames = @(),
     [int]$IntervalSeconds = 0,
     [switch]$Full,
     [switch]$DryRun,
-    [switch]$Fsync
+    [switch]$Fsync,
+    [hashtable]$CapacityBatch = @{ Remaining = 1; Bytes = 0L; Files = 0L }
 )
 
 $ErrorActionPreference = "Stop"
@@ -105,6 +107,7 @@ function Get-FilesRecursive([string]$Root) {
         }
         foreach ($entry in $entries) {
             try {
+                if ($entry.Name -in $ExcludeNames) { continue }
                 # 不跟随符号链接 / junction，避免把别的目录卷进来
                 if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
                     if ($entry -is [System.IO.FileInfo]) {
@@ -353,6 +356,7 @@ if ([System.IO.File]::Exists($TombstonePath)) {
 
 $seen = [System.Collections.Generic.HashSet[string]]::new()
 $total = 0; $sent = 0; $skipped = 0; $adopted = 0; $adoptedFixed = 0; $failed = 0
+$sourceBytes = [int64]0
 $sentBytes = [int64]0
 $receiptsOk = $false
 if ($ReceiptConfig) {
@@ -363,7 +367,7 @@ $srcPrefix = $srcFull + '\'
 
 foreach ($file in Get-FilesRecursive $srcFull) {
     $name = $file.Name
-    if ($name -like '*.qm-receipt*' -or $name -in @('qm_push.py', 'qm_push.ps1', 'qm_push.command', 'qm_push.cmd', '.DS_Store', 'Thumbs.db', $Tombstone) -or
+    if ($name -like '*.qm-managed*' -or $name -like '*.qm-receipt*' -or $name -like 'quantumark-*.qm-access*.json' -or $name -in @('qm_push.py', 'qm_push.ps1', 'qm_push.command', 'qm_push.cmd', '.DS_Store', 'Thumbs.db', $Tombstone) -or
         $name.StartsWith('._') -or $name.StartsWith('.Trash') -or
         $name.EndsWith('.tmp') -or $name.EndsWith('.part') -or $name.EndsWith('.bmpart')) {
         continue
@@ -384,6 +388,7 @@ foreach ($file in Get-FilesRecursive $srcFull) {
         Stop-Fatal ("读取 {0} 失败，本轮停止，不同步删除: {1}" -f $file.FullName, $_.Exception.Message)
     }
 
+    $sourceBytes += $size
     $target = Join-Path $Base $rel.Replace('/', '\')
     if ($AdoptMode) {
         $exact = $false
@@ -489,7 +494,9 @@ foreach ($file in Get-FilesRecursive $srcFull) {
 }
 
 # 删除：清单里记过、本次源端没看到的文件 → 写删除标记，服务端下一轮删云端
-$deleted = @($files.Keys | Where-Object { -not $seen.Contains($_) })
+$deleted = @($files.Keys | Where-Object {
+    -not $seen.Contains($_) -and -not ($_.Split('/') | Where-Object { $_ -in $ExcludeNames })
+})
 if ($deleted.Count -gt 0) {
     foreach ($rel in $deleted) {
         $null = $pending.Add($rel)
@@ -542,6 +549,25 @@ if (-not $DryRun) {
     catch {
         $failed++
         Write-Log ("错误: 保存清单失败（{0}）: {1}" -f $ManifestPath, $_.Exception.Message)
+    }
+}
+
+# 与 Python 客户端共用空文件协议。仅所有源目录都成功时发布一次。
+if (-not $DryRun -and $failed -eq 0) {
+    $CapacityBatch.Bytes += $sourceBytes
+    $CapacityBatch.Files += $total
+    $CapacityBatch.Remaining--
+    if ($CapacityBatch.Remaining -eq 0) {
+        try {
+            $deviceRoot = Join-Path $Dest $Client
+            [IO.Directory]::CreateDirectory($deviceRoot) | Out-Null
+            $stamp = ([DateTime]::UtcNow.Ticks - 621355968000000000L) * 100L
+            $marker = Join-Path $deviceRoot ".qm-capacity-v1-$stamp-$($CapacityBatch.Bytes)-$($CapacityBatch.Files).tmp"
+            [IO.File]::Open($marker, [IO.FileMode]::CreateNew).Dispose()
+            Write-Log ("已上报本地容量：{0} 个文件，{1} 字节" -f $CapacityBatch.Files, $CapacityBatch.Bytes)
+        } catch {
+            Write-Log ("警告：容量上报失败，已发送的文件不受影响：{0}" -f $_.Exception.Message)
+        }
     }
 }
 

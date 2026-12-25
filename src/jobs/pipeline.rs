@@ -39,7 +39,7 @@ const STDERR_CAP: usize = 16 * 1024;
 pub struct Pipeline {
     names: Vec<String>,
     children: Vec<Option<Child>>,
-    copies: Vec<JoinHandle<()>>,
+    copies: Vec<JoinHandle<Option<u64>>>,
     stderr: Vec<Arc<Mutex<Vec<u8>>>>,
     stderr_tasks: Vec<JoinHandle<()>>,
     reader: Option<Box<dyn AsyncRead + Send + Unpin>>,
@@ -93,7 +93,7 @@ impl Pipeline {
                 .and_then(|c| c.stdin.take())
                 .ok_or_else(|| "流水线内部错误：缺少标准输入".to_string())?;
             copies.push(tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut out, &mut next_in).await;
+                tokio::io::copy(&mut out, &mut next_in).await.ok()
                 // next_in 在这里 drop，等于给下一段发 EOF
             }));
         }
@@ -147,9 +147,18 @@ impl Pipeline {
     }
 
     /// 等所有子进程结束，检查退出码。
-    pub async fn finish(mut self) -> Result<(), String> {
-        for h in self.copies.drain(..) {
-            let _ = h.await;
+    pub async fn finish(self) -> Result<(), String> {
+        self.finish_with_input_size().await.map(|_| ())
+    }
+
+    /// 复用第一段管道的复制计数，统计 tar 在压缩前的大小，无需再遍历源目录。
+    pub async fn finish_with_input_size(mut self) -> Result<Option<u64>, String> {
+        let mut input_size = None;
+        for (i, h) in self.copies.drain(..).enumerate() {
+            let bytes = h.await.ok().flatten();
+            if i == 0 {
+                input_size = bytes;
+            }
         }
         // 先把各段 stderr 文本取出来，避免后面可变借用和不可变借用打架
         let stderr_texts: Vec<String> = (0..self.stderr.len())
@@ -177,7 +186,7 @@ impl Pipeline {
             let _ = h.await;
         }
         if problems.is_empty() {
-            Ok(())
+            Ok(input_size)
         } else {
             Err(problems.join("；"))
         }
@@ -410,6 +419,20 @@ pub async fn program_available(program: &str) -> bool {
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn 归档统计压缩前的第一段流量() {
+        use tokio::io::AsyncReadExt;
+        let mut pipe = Pipeline::start(vec![
+            StageSpec::new("sh", vec!["-c".into(), "printf abcdef".into()]),
+            StageSpec::new("wc", vec!["-c".into()]),
+            StageSpec::new("cat", vec![]),
+        ]).unwrap();
+        let mut output = String::new();
+        pipe.take_reader().read_to_string(&mut output).await.unwrap();
+        assert_eq!(output.trim(), "6");
+        assert_eq!(pipe.finish_with_input_size().await.unwrap(), Some(6));
+    }
 
     #[tokio::test]
     async fn 反向流水线错误退出透传stderr() {

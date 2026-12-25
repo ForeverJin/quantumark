@@ -75,6 +75,12 @@ async fn security_headers(req: Request<Body>, next: Next) -> Response {
 
 pub fn router(state: Arc<AppState>) -> Router {
     let protected = Router::new()
+        .route("/api/devices", get(api::devices::list).post(api::devices::create))
+        .route("/api/devices/default", put(api::devices::set_default))
+        .route("/api/devices/{id}", post(api::devices::change))
+        .route("/api/devices/{id}/install", post(api::devices::install))
+        .route("/api/access-keys", get(api::open::keys).post(api::open::create_key))
+        .route("/api/access-keys/{id}", axum::routing::delete(api::open::revoke))
         .route("/api/overview", get(api::overview))
         .route("/api/password", post(api::change_password))
         // 目的地
@@ -127,6 +133,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/jobs/{id}",
             put(api::update_job).delete(api::delete_job),
         )
+        .route("/api/jobs/{id}/enabled", put(api::set_job_enabled))
         .route("/api/jobs/{id}/run", post(api::run_job))
         .route("/api/jobs/{id}/stop", post(api::stop_job))
         .route("/api/jobs/{id}/dry-run", post(api::dry_run_job))
@@ -187,6 +194,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/setup", post(api::setup))
         // 设备只读接口使用单独的设备凭据，不接受管理员 Cookie。
         .route("/api/inbound/{id}/receipts", post(api::device_receipts))
+        .route("/api/device-sync/{id}", post(api::devices::sync))
+        .nest("/api/v1", api::open::routes(state.clone()))
         .merge(protected)
         .layer(middleware::from_fn(security_headers))
         .with_state(state)

@@ -1,3 +1,5 @@
+pub mod devices;
+pub mod open;
 // JSON 接口实现。
 
 use std::sync::Arc;
@@ -214,6 +216,7 @@ pub async fn overview(State(state): State<Arc<AppState>>) -> ApiResult<Json<Valu
             "remote_dir": job.remote_dir,
             "cron": job.cron,
             "keep": job.keep,
+            "waiting_for_push": mirror::waiting_for_push(&state.store, &job).await,
             "running": state.runner.is_active(job.id).await,
             "last_run": last.map(|r| run_view(&r, Some(&job.name))),
             "next_run": next,
@@ -226,14 +229,43 @@ pub async fn overview(State(state): State<Arc<AppState>>) -> ApiResult<Json<Valu
             let is_dump = mode.is_empty() || mode == "dump";
             view["mode"] = json!(if is_dump { "dump" } else { mode.as_str() });
             if is_dump {
-                if let Some((at, sizes)) = state.store.last_mysql_sizes(job.id)? {
+                let usage = state.store.archive_usage(job.id)?;
+                view["mysql_history"] = json!({ "files": usage.files, "bytes": usage.bytes });
+                // 比较只用同一次完整导出的数据，旧记录仍可展示整轮上传量。
+                if let Some((at, stats)) = usage.latest.filter(|(_, s)| {
+                    s.uploaded > 0 && s.failed == 0 && s.uploaded == s.mysql_sizes.len() as u64
+                }) {
+                    view["mysql_sizes"] = json!(stats.mysql_sizes);
+                    view["mysql_sizes_at_text"] = json!(fmt_ts(at));
+                    view["mysql_uploaded_bytes"] = json!(stats.uploaded_bytes);
+                    view["mysql_uploaded"] = json!(stats.mysql_uploaded);
+                } else if let Some((at, sizes)) = state.store.last_mysql_sizes(job.id)? {
                     view["mysql_sizes"] = json!(sizes);
                     view["mysql_sizes_at_text"] = json!(fmt_ts(at));
                 }
             }
         }
-        if job.kind == "mirror" && inbound_options(job).is_ok() {
-            view["devices"] = json!(device_usage(&state.store, job.id)?);
+        if job.kind == "mirror" {
+            if inbound_options(job).is_ok() {
+                view["devices"] = json!(device_usage(&state, job.id)?);
+            } else {
+                let (files, bytes) = state.store.mirror_usage(job.id)?;
+                let latest = state.store.last_success_stats(job.id)?;
+                view["local_backup"] = json!({
+                    "source_bytes": latest.as_ref().and_then(|(_, s)| s.local_bytes),
+                    "at_text": latest.map(|(at, _)| fmt_ts(at)),
+                    "cloud_bytes": bytes, "files": files,
+                });
+            }
+        } else if job.kind == "archive" {
+            let usage = state.store.archive_usage(job.id)?;
+            let latest = usage.latest.filter(|(_, s)| s.uploaded == 1);
+            view["local_backup"] = json!({
+                "source_bytes": latest.as_ref().and_then(|(_, s)| s.local_bytes),
+                "cloud_bytes": latest.as_ref().map(|(_, s)| s.uploaded_bytes),
+                "at_text": latest.map(|(at, _)| fmt_ts(at)),
+                "history_bytes": usage.bytes, "files": usage.files,
+            });
         }
         job_views.push(view);
     }
@@ -969,6 +1001,7 @@ fn prepare_job(state: &AppState, input: &JobInput) -> ApiResult<PreparedJob> {
 pub async fn list_jobs(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
     let jobs = state.store.list_jobs()?;
     let dests = state.store.list_destinations()?;
+    let origins = state.store.api_task_names()?;
     let mut items = Vec::new();
     for job in &jobs {
         let dest_name = dests
@@ -988,6 +1021,7 @@ pub async fn list_jobs(State(state): State<Arc<AppState>>) -> ApiResult<Json<Val
         };
         items.push(json!({
             "id": job.id,
+            "api_app": origins.get(&job.id),
             "name": job.name,
             "enabled": job.enabled,
             "kind": job.kind,
@@ -998,6 +1032,7 @@ pub async fn list_jobs(State(state): State<Arc<AppState>>) -> ApiResult<Json<Val
             "keep": job.keep,
             "options": serde_json::from_str::<Value>(&job.options_json).unwrap_or(Value::Null),
             "has_secret": job.secret_sealed.is_some(),
+            "waiting_for_push": mirror::waiting_for_push(&state.store, &job).await,
             "running": state.runner.is_active(job.id).await,
             "last_run": last.map(|r| run_view(&r, Some(&job.name))),
             "next_run": next,
@@ -1036,6 +1071,9 @@ pub async fn update_job(
     if state.runner.is_active(id).await {
         return Err(ApiError("任务正在运行，先停止再改".into()));
     }
+    if inbound_job(&state, id).is_ok() {
+        return Err("入站计划请在设备管理的 NAS 上传计划中编辑".into());
+    }
     let job = prepare_job(&state, &input)?;
     state
         .store
@@ -1063,6 +1101,21 @@ pub async fn delete_job(
     }
     state.store.delete_job(id)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub struct JobEnabled {
+    enabled: bool,
+}
+
+/// 只切换定时状态，避免重写目录、入站选项和已加密的凭据。
+pub async fn set_job_enabled(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(input): Json<JobEnabled>,
+) -> ApiResult<Json<Value>> {
+    state.store.set_job_enabled(id, input.enabled)?;
+    Ok(Json(json!({ "id": id, "enabled": input.enabled })))
 }
 
 pub async fn run_job(
@@ -1383,6 +1436,11 @@ pub async fn update_inbound_job(
     let (old_job, old_opts) = inbound_job(&state, id)?;
     let (job, opts) = prepare_inbound_job(&state, &input)?;
     check_inbound_overlap(&state, &opts.source, Some(id))?;
+    if (old_opts.source != opts.source || old_job.destination_id != job.destination_id || old_job.remote_dir != job.remote_dir)
+        && state.store.managed(None)?.iter().any(|d| d.job == id && d.secret.is_some())
+    {
+        return Err("更换位置前请撤销关联设备的脚本授权，修改后重新安装".into());
+    }
     // 队列名换了或子目录换了 → 源目录变了，游标与失败隔离作废
     if old_job.name != job.name || old_opts.source != opts.source {
         reset_inbound_state(&state.store, id);
@@ -1408,14 +1466,22 @@ fn fmt_ts_opt(ts: Option<i64>) -> Option<String> {
     ts.map(fmt_ts)
 }
 
-fn device_usage(store: &crate::store::Store, id: i64) -> ApiResult<Vec<Value>> {
+fn device_usage(state: &AppState, id: i64) -> ApiResult<Vec<Value>> {
+    let store = &state.store;
     let mut usage = store.inbound_usage(id)?;
     // 已登记但尚未上传的设备也计入总数，恢复回填的索引可独立参与统计。
+    let mut sources = std::collections::BTreeMap::new();
     for d in store.list_inbound_devices(id)? {
-        usage.entry(d.name).or_default();
+        usage.entry(d.name.clone()).or_default();
+        if let (Some(bytes), Some(files), Some(at)) = (d.source_bytes, d.source_files, d.source_at_ns) {
+            sources.insert(d.name, json!({
+                "bytes": bytes, "files": files, "at_text": fmt_ts(at / 1_000_000_000),
+            }));
+        }
     }
+    devices::add_sources(state, id, &mut sources)?;
     Ok(usage.into_iter().map(|(name, (files, bytes))| {
-        json!({ "name": name, "files": files, "bytes": bytes })
+        json!({ "name": name, "files": files, "bytes": bytes, "source": sources.get(&name) })
     }).collect())
 }
 
@@ -1451,6 +1517,7 @@ pub async fn inbound_overview(State(state): State<Arc<AppState>>) -> ApiResult<J
             "remote_dir": job.remote_dir,
             "cron": job.cron,
             "inbound": opts.inbound,
+            "waiting_for_push": mirror::waiting_for_push(&state.store, &job).await,
             "running": state.runner.is_active(job.id).await,
             "last_run": last.map(|r| run_view(&r, Some(&job.name))),
             "stats": stats,

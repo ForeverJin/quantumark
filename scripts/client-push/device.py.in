@@ -8,12 +8,13 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import tempfile
 
 config = json.loads(bytes.fromhex("__CONFIG__"))
 client = bytes.fromhex("__CLIENT__")
 name = "quantumark-" + config["key"]
 folder = Path.home() / ".local" / "share" / "quantumark" / name
-runner = folder / "device.py"
+runner = folder / ("device.qm-managed.py" if "roots" in config else "device.py")
 
 
 def schedule(remove):
@@ -22,6 +23,8 @@ def schedule(remove):
         path = Path.home() / "Library" / "LaunchAgents" / (name + ".plist")
         domain = "gui/" + str(os.getuid())
         if remove:
+            if not path.exists():
+                return
             subprocess.run(["launchctl", "bootout", domain, str(path)], check=True)
             path.unlink()
             return
@@ -47,7 +50,7 @@ def schedule(remove):
             return
         units.mkdir(parents=True, exist_ok=True)
         with service.open("x") as output:
-            output.write(f'[Service]\nType=oneshot\nExecStart=/usr/bin/env python3 "%h/.local/share/quantumark/{name}/device.py"\n')
+            output.write(f'[Service]\nType=oneshot\nExecStart=/usr/bin/env python3 "%h/.local/share/quantumark/{name}/{runner.name}"\n')
         try:
             with timer.open("x") as output:
                 output.write(f"[Timer]\nOnActiveSec=10s\nOnUnitInactiveSec={minutes}min\n[Install]\nWantedBy=timers.target\n")
@@ -63,19 +66,124 @@ def schedule(remove):
             raise
 
 
+def pair():
+    return json.loads(bytes.fromhex("__PAIR__"))
+
+
+# __MAC__
+
+
+def locked_push(action=None):
+    import fcntl
+    with (folder / ".qm-managed.lock").open("a") as guard:
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if action:
+                raise RuntimeError("已有推送正在进行，请稍后再试")
+            return 0
+        return managed_push(action)
+
+
+def managed_push(action):
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args):
+            return None
+
+    url, token = pair()
+    opener = urllib.request.build_opener(NoRedirect)
+
+    def sync(payload):
+        req = urllib.request.Request(url, json.dumps(payload).encode(), {
+            "Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        with opener.open(req, timeout=20) as resp:
+            return json.load(resp)
+
+    results = []
+    manual = bool(action)
+    plan = sync({"manual": True} if manual else {})
+    items = plan["folders"]
+    if not items:
+        if manual:
+            raise RuntimeError("没有可推送目录，请检查设备和目录是否已启用")
+        return 0
+    if action == "选择目录推送":
+        options = [f"{n} · /{item['subdir']}" for n, item in enumerate(items, 1)]
+        selected = choose("可多选目录", options, multiple=True)
+        items = [item for item, option in zip(items, options) if option in selected]
+        if not items:
+            return 0
+    if config.get("smb"):
+        mac_mount(manual)
+    elif not os.path.ismount(config["mount"]):
+        raise RuntimeError("请先在 Finder 中挂载 SMB 共享")
+    for item in items:
+        report = dict(id=item["id"], ok=False, bytes=0, files=0)
+        results.append(report)
+        sub = item["subdir"]
+        src = Path("/") / sub
+        # 授权根只取自本机确认的脚本。拒绝跳级、符号链接、共享和脚本本身。
+        if (any(p in ("", ".", "..") for p in sub.split("/"))
+                or not any(sub == r or sub.startswith(r + "/") for r in config["roots"])
+                or src.resolve() != src or not src.is_dir()
+                or src in runner.resolve().parents or src in Path(__file__).resolve().parents
+                or Path(config["mount"]).resolve() in [src, *src.parents]):
+            print("目录不可访问或超出本机授权范围", file=sys.stderr)
+            continue
+        with tempfile.TemporaryDirectory() as batch:
+            sizes = Path(batch) / "sizes"
+            result = subprocess.run([sys.executable, "-", "--src", str(src), "--subdir", sub,
+                "--dest", config["mount"], "--queue", config["queue"], "--client", config["device"],
+                "--capacity-batch", str(sizes), "--capacity-count", "2",
+                *("--exclude-name=" + name for name in item["exclude"])], input=client)
+            if result.returncode == 0 and sizes.exists():
+                size, files = map(int, sizes.read_text().split())
+                report.update(ok=True, bytes=size, files=files)
+    if results:
+        sync(dict(revision=plan["revision"], results=results, manual=manual))
+    if manual:
+        passed = sum(r["ok"] for r in results)
+        total = sum(r["files"] for r in results)
+        summary = f"完成 {passed}/{len(results)} 个目录，检查 {total} 个文件。"
+        if passed != len(results):
+            raise RuntimeError(summary + "部分目录失败，请查看推送记录")
+        apple('display notification (item 1 of argv) with title "QuantumArk"', summary + "云端结果请查看 NAS 上传计划。")
+    return int(any(not r["ok"] for r in results))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--install", action="store_true")
     mode.add_argument("--uninstall", action="store_true")
     mode.add_argument("--receipt-config", type=Path)
+    mac = config.get("platform") == "macos" and sys.platform == "darwin"
+    if mac:
+        mode.add_argument("--shortcut", action="store_true")
     args = parser.parse_args()
+    if mac and args.shortcut:
+        try:
+            return mac_shortcut()
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            message = str(error) if isinstance(error, RuntimeError) else "操作失败，请检查 NAS 网络、设备授权与系统权限"
+            apple('display dialog (item 1 of argv) with title "QuantumArk" buttons {"好"}', message)
+            return 1
     if args.uninstall:
         schedule(True)
+        if "roots" in config and runner.is_file() and runner.read_bytes() == Path(__file__).read_bytes():
+            runner.unlink()
         return 0
-    if not os.path.ismount(config["mount"]):
+    if not config.get("smb") and not os.path.ismount(config["mount"]):
         sys.exit("请先挂载 SMB 共享，挂载点必须是共享根目录")
     if args.install:
+        if "roots" in config:
+            print("允许推送到", config["mount"], config["queue"], config["device"])
+            print("授权目录及其全部子目录", *("/" + r for r in config["roots"]), sep="\n")
+            if input("确认授权并安装定时任务？输入 YES 继续 ").strip() != "YES":
+                return 1
+            os.umask(0o077)
         for item in config["sources"]:
             if not Path(item["src"]).is_dir():
                 sys.exit("源目录不可访问：" + item["src"])
@@ -87,15 +195,21 @@ def main():
         schedule(False)
         print("定时推送已安装，安装目录为", folder)
         return 0
+    if "roots" in config:
+        if runner.resolve() != Path(__file__).resolve():
+            sys.exit("请先使用 --install 确认授权，定时任务将自动执行")
+        return locked_push()
     receipt = args.receipt_config or folder / "receipt.json"
     extra = ["--receipt-config", str(receipt)] if args.receipt_config or receipt.is_file() else []
     code = 0
-    for item in config["sources"]:
-        result = subprocess.run([sys.executable, "-", "--src", item["src"],
-                                 "--subdir", item["subdir"], "--dest", config["mount"],
-                                 "--queue", config["queue"], "--client", config["device"],
-                                 *extra], input=client)
-        code = max(code, result.returncode if result.returncode >= 0 else 2)
+    with tempfile.TemporaryDirectory() as batch:
+        extra += ["--capacity-batch", str(Path(batch) / "sizes"), "--capacity-count", str(len(config["sources"]))]
+        for item in config["sources"]:
+            result = subprocess.run([sys.executable, "-", "--src", item["src"],
+                                     "--subdir", item["subdir"], "--dest", config["mount"],
+                                     "--queue", config["queue"], "--client", config["device"],
+                                     *extra], input=client)
+            code = max(code, result.returncode if result.returncode >= 0 else 2)
     return code
 
 

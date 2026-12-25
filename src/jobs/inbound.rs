@@ -168,6 +168,38 @@ pub fn device_key(rel: &str) -> String {
         .unwrap_or_default()
 }
 
+/// 设备根下的零字节容量标记。时间戳仅用于区分批次，不依赖客户端时钟。
+#[derive(Debug)]
+pub struct CapacityReport {
+    pub device: String,
+    pub bytes: i64,
+    pub files: i64,
+    pub stamp: i64,
+    pub marker: LocalFile,
+}
+
+impl CapacityReport {
+    pub fn parse(device: &str, name: &str, marker: LocalFile) -> Option<Self> {
+        validate_device_name(device).ok()?;
+        let body = name.strip_prefix(".qm-capacity-v1-")?.strip_suffix(".tmp")?;
+        let mut parts = body.split('-');
+        let mut number = || {
+            let part = parts.next()?;
+            if !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            part.parse::<i64>().ok()
+        };
+        let stamp = number()?;
+        let bytes = number()?;
+        let files = number()?;
+        if parts.next().is_some() || marker.size != 0 || (files == 0 && bytes != 0) {
+            return None;
+        }
+        Some(Self { device: device.to_owned(), bytes, files, stamp, marker })
+    }
+}
+
 /// 入站目录里出现过的设备（按目录名，不含根散文件）。
 pub fn seen_devices(files: &[LocalFile]) -> HashSet<String> {
     files
@@ -446,7 +478,13 @@ pub fn device_script(windows: bool, config: &serde_json::Value) -> String {
             .replace("\r\n", "\n")
             .replace('\n', "\r\n")
     } else {
+        let shortcut = if config["platform"] == "macos" {
+            include_str!("../../scripts/client-push/mac_shortcut.py.in")
+        } else {
+            ""
+        };
         include_str!("../../scripts/client-push/device.py.in")
+            .replace("# __MAC__", shortcut)
             .replace("__CONFIG__", &encoded)
             .replace("__CLIENT__", &hex::encode(include_bytes!("../../scripts/client-push/qm_push.py")))
     }
@@ -498,6 +536,8 @@ pub fn render_script(
     out.push_str("# 一个源失败不挡住后面的源；退出码取最大值（2 > 1 > 0）。\n");
     out.push_str("# 可选：运行脚本时将设备回执配置文件路径作为第一个参数。\n");
     out.push_str("if [ $# -gt 0 ]; then set -- \"--receipt-config\" \"$1\"; fi\n");
+    out.push_str("batch=$(mktemp) || exit 2\ntrap 'rm -f \"$batch\"' EXIT\n");
+    out.push_str(&format!("set -- --capacity-batch \"$batch\" --capacity-count {} \"$@\"\n", sources.len()));
     out.push_str("rc=0\n");
     for source in sources {
         let subdir = derive_subdir(source)?;

@@ -322,6 +322,12 @@ pub struct RunStats {
     /// 本轮 MySQL 逻辑导出前各库的数据与索引估算字节数。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub mysql_sizes: std::collections::BTreeMap<String, u64>,
+    /// 本轮逻辑导出成功的各库压缩包大小（旧运行记录只有上传总量）。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub mysql_uploaded: std::collections::BTreeMap<String, u64>,
+    /// 本机镜像的完整扫描字节数，或目录归档压缩前的 tar 字节数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_bytes: Option<u64>,
     /// 源端扫描到的文件数
     pub scanned: u64,
     /// 需要处理的文件数
@@ -479,6 +485,9 @@ pub struct InboundDeviceRow {
     pub last_seen_at: Option<i64>,
     pub last_success_at: Option<i64>,
     pub receipts_enabled: bool,
+    pub source_bytes: Option<i64>,
+    pub source_files: Option<i64>,
+    pub source_at_ns: Option<i64>,
     /// 是否已确认（只有确认过的设备才能凭 `.qm-delete` 删云端文件）
     pub trusted: bool,
 }

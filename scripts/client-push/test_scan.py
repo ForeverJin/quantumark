@@ -40,7 +40,39 @@ class ScanSafety(unittest.TestCase):
         # 恢复正常扫描后，真实删除仍应生效。
         self.file.unlink()
         self.assertEqual(run(False), 0)
+        self.assertTrue(list(self.base.parent.glob(".qm-capacity-v1-*-0-0.tmp")))
         self.assertEqual(set(json.loads(self.marker.read_bytes())), {"old.txt", "docs/a.txt"})
+
+    def test_capacity_batch(self):
+        extra = self.root / "other"
+        extra.mkdir()
+        (extra / "file").write_bytes(b"12345")
+        (extra / "skip.tmp").write_bytes(b"tmp")
+        batch = self.root / "batch"
+        device = self.dest / "family" / "pc"
+
+        def push(src, *flags):
+            cmd = [sys.executable, str(Path(qm_push.__file__)), "--src", str(src),
+                   "--dest", str(self.dest), "--queue", "family", "--client", "pc",
+                   "--state-dir", str(self.state), "--capacity-batch", str(batch),
+                   "--capacity-count", "2", *flags]
+            return subprocess.run(cmd, capture_output=True).returncode
+
+        for _ in range(2):  # 下一次没有新增文件，也应报告完整容量
+            self.assertEqual(push(self.src), 0)
+            self.assertFalse(list(device.glob(".qm-capacity*")))
+            self.assertEqual(push(extra), 0)
+            marker, = device.glob(".qm-capacity*")
+            self.assertRegex(marker.name, r"^\.qm-capacity-v1-\d+-8-2\.tmp$")
+            self.assertEqual(marker.stat().st_size, 0)
+            marker.unlink()
+            batch.unlink()
+
+        self.assertEqual(push(self.src, "--dry-run"), 0)
+        self.assertFalse(batch.exists())
+        self.assertNotEqual(push(self.root / "absent"), 0)
+        self.assertEqual(push(extra), 0)
+        self.assertFalse(list(device.glob(".qm-capacity*")))
 
     def test_python(self):
         scan = os.scandir

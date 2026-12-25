@@ -60,6 +60,7 @@ import http.client
 from urllib.parse import urlsplit
 import json
 import os
+from pathlib import Path
 import re
 import stat
 import sys
@@ -85,7 +86,9 @@ TOMBSTONE = ".qm-delete"
 
 
 def is_ignored(name: str) -> bool:
-    if ".qm-receipt" in name.lower() or name in TOOL_FILES or name in SKIP_FILES or name == TOMBSTONE:
+    if ".qm-managed" in name.lower():
+        return True
+    if ".qm-receipt" in name.lower() or (name.startswith("quantumark-") and ".qm-access" in name and name.endswith(".json")) or name in TOOL_FILES or name in SKIP_FILES or name == TOMBSTONE:
         return True
     if name.startswith("._") or name.startswith(".Trash"):
         return True
@@ -182,7 +185,7 @@ def save_pending(base: str, pending: set[str]) -> None:
     os.replace(tmp, path)
 
 
-def walk_files(root: str) -> Iterator[tuple[str, str]]:
+def walk_files(root: str, exclude=()) -> Iterator[tuple[str, str]]:
     """产出 (绝对路径, 相对路径)；不跟随符号链接，跳过目录链接。"""
     stack = [root]
     while stack:
@@ -190,7 +193,7 @@ def walk_files(root: str) -> Iterator[tuple[str, str]]:
         try:
             with os.scandir(current) as entries:
                 for entry in entries:
-                    if entry.is_symlink():
+                    if entry.name in exclude or entry.is_symlink():
                         continue
                     if entry.is_dir(follow_symlinks=False):
                         if entry.name not in SKIP_DIRS:
@@ -361,10 +364,28 @@ def check_receipts(config_path, client, subdir, files, src, dest, share):
     return True
 
 
+def report_capacity(args, device, size, count):
+    """多根目录逐个运行，只有全部成功才发布一次设备快照。"""
+    if args.capacity_batch:
+        with args.capacity_batch.open("a+", encoding="ascii") as batch:
+            batch.write(f"{size} {count}\n")
+            batch.seek(0)
+            rows = [tuple(map(int, line.split())) for line in batch]
+        if len(rows) != args.capacity_count:
+            return
+        size, count = map(sum, zip(*rows))
+    # 空文件名携带总量，创建即完整；旧服务会忽略 .tmp。
+    device.mkdir(parents=True, exist_ok=True)
+    marker = device / f".qm-capacity-v1-{time.time_ns()}-{size}-{count}.tmp"
+    marker.touch(exist_ok=False)
+    log(f"已上报本地容量：{count} 个文件，{size} 字节")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="把目录增量推送到 quantumark 的 SMB 投递目录"
     )
+    ap.add_argument("--exclude-name", action="append", default=[], help="排除指定文件名或目录名")
     ap.add_argument("--src", required=True, help="要备份的本地目录")
     ap.add_argument("--dest", required=True, help="SMB 投递目录的挂载点（本机路径）")
     ap.add_argument("--client", required=True, help="客户端名，会作为投递目录下的第一层子目录")
@@ -380,6 +401,8 @@ def main() -> int:
     )
     ap.add_argument("--state-dir", default=default_state_dir(), help="已发送清单的存放目录")
     ap.add_argument("--queue", help="以 --dest 为共享根，自动建立指定队列子目录")
+    ap.add_argument("--capacity-batch", type=Path, help=argparse.SUPPRESS)
+    ap.add_argument("--capacity-count", type=int, default=1, help=argparse.SUPPRESS)
     ap.add_argument("--interval", type=int, default=0, help="每轮结束后等待的秒数，0 只执行一次")
     ap.add_argument("--receipt-config", help="设备专用回执配置文件，放在源目录和共享目录之外")
     ap.add_argument("--full", action="store_true", help="忽略清单，全部重发")
@@ -495,7 +518,7 @@ def push_once(args) -> int:
     pending = load_pending(base)
 
     total = sent = skipped = adopted = adopted_fixed = failed = 0
-    sent_bytes = 0
+    source_bytes = sent_bytes = 0
     receipts_ok = False
     if args.receipt_config:
         receipts_ok = check_receipts(args.receipt_config, client, subdir, files, src, dest,
@@ -504,7 +527,8 @@ def push_once(args) -> int:
             failed += 1
     tasks: list[tuple[str, str, os.stat_result, str]] = []
 
-    for abs_path, rel in walk_files(src):
+    excluded = set(args.exclude_name)
+    for abs_path, rel in walk_files(src, excluded):
         if skip_prefix and abs_path.startswith(skip_prefix):
             continue
         total += 1
@@ -515,6 +539,7 @@ def push_once(args) -> int:
         except OSError as exc:
             fail(f"读取 {rel} 失败，本轮停止，不同步删除: {exc}", 1)
 
+        source_bytes += st.st_size
         target = os.path.join(base, *rel.split("/"))
 
         adopt = try_adopt(target, st) if adopt_mode else None
@@ -597,7 +622,7 @@ def push_once(args) -> int:
                     save_manifest(manifest_path, layouts)
 
     # 删除：清单里记过、本次源端没看到的文件 → 写删除标记，服务端下一轮删云端
-    deleted = [rel for rel in files if rel not in seen]
+    deleted = [rel for rel in files if rel not in seen and not excluded.intersection(rel.split("/"))]
     if deleted:
         for rel in deleted:
             pending.add(rel)
@@ -637,6 +662,12 @@ def push_once(args) -> int:
         except OSError as exc:
             failed += 1
             log(f"错误: 保存清单失败（{manifest_path}）: {exc}")
+
+    if not failed and not args.dry_run:
+        try:
+            report_capacity(args, Path(dest) / client, source_bytes, total)
+        except OSError as exc:
+            log(f"警告：容量上报失败，已发送的文件不受影响：{exc}")
 
     if receipts_ok:
         states = [f.get("receipt", "pending") for f in files.values()]

@@ -23,6 +23,52 @@ use crate::destination::{
 use crate::model::{FileRow, MirrorOptions};
 use crate::store::Store;
 
+// 不写探测文件。在共享根不可用或权限不足时，仍走正常执行路径记录错误。
+fn check_inbox(dir: &Path) -> std::io::Result<()> {
+    std::fs::read_dir(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+        // SAFETY: path 在调用期间保持有效且以 NUL 结尾。
+        if unsafe { libc::access(path.as_ptr(), libc::R_OK | libc::W_OK | libc::X_OK) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+async fn first_push_pending(store: &Store, id: i64, source: &str) -> Result<bool, String> {
+    if !store.awaiting_first_push(id)? {
+        return Ok(false);
+    }
+    let root = PathBuf::from(source);
+    tokio::task::spawn_blocking(move || {
+        let Some(parent) = root.parent() else { return Ok(false) };
+        check_inbox(parent).map_err(|e| format!("中转目录不可用，请检查挂载和权限：{}（{e}）", parent.display()))?;
+        match std::fs::symlink_metadata(&root) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Ok(meta) if meta.is_dir() => {
+                check_inbox(&root).map_err(|e| format!("计划目录不可用：{}（{e}）", root.display()))?;
+                Ok(std::fs::read_dir(&root).is_ok_and(|mut entries| entries.next().is_none()))
+            }
+            _ => Ok(false),
+        }
+    }).await.map_err(|e| format!("检查中转目录失败: {e}"))?
+}
+
+/// 定时执行与界面共用同一个判断。异常交给实际运行记录，不能当作等待。
+pub async fn waiting_for_push(store: &Store, job: &crate::model::JobRow) -> bool {
+    if job.kind != "mirror" {
+        return false;
+    }
+    let Ok(opts) = serde_json::from_str::<MirrorOptions>(&job.options_json) else {
+        return false;
+    };
+    opts.inbound.is_some() && opts.delete_local && !opts.sync_delete && opts.local_trash.is_none()
+        && first_push_pending(store, job.id, &opts.source).await.unwrap_or(false)
+}
+
 pub async fn run(
     ctx: &RunCtx,
     dest: &Arc<dyn Destination>,
@@ -82,25 +128,26 @@ pub async fn run(
     // 1. 扫本地
     ctx.info(format!("开始扫描源目录 {}", opts.source));
     let root = Path::new(&opts.source).to_path_buf();
-    // 计划子目录由推送脚本首次创建。父目录不可访问、路径是坏链接或已有设备时仍按扫描异常处理。
     if opts.inbound.is_some()
-        && tokio::fs::symlink_metadata(&root)
-            .await
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        && let Some(parent) = root.parent()
-        && tokio::fs::read_dir(parent).await.is_ok()
-        && store.list_inbound_devices(job_id).map_err(RunAbort::Error)?.is_empty()
+        && first_push_pending(store, job_id, &opts.source).await.map_err(RunAbort::Error)?
     {
         ctx.checkpoint()?;
-        ctx.info("等待首台设备推送，尚未创建计划子目录");
+        ctx.info("等待设备首次推送");
         return Ok(());
     }
     let cancel = ctx.cancel_flag();
-    let scan = tokio::task::spawn_blocking(move || scan_local(&root, &include, &exclude, &cancel))
-        .await
-        .map_err(|e| RunAbort::Error(format!("扫描任务异常: {e}")))?
-        .map_err(RunAbort::Error)?;
+    let is_inbound = opts.inbound.is_some();
+    let scan = tokio::task::spawn_blocking(move || {
+        scan_local(&root, &include, &exclude, &cancel, is_inbound)
+    })
+    .await
+    .map_err(|e| RunAbort::Error(format!("扫描任务异常: {e}")))?
+    .map_err(RunAbort::Error)?;
     ctx.checkpoint()?;
+
+    if !scan.reports.is_empty() {
+        consume_capacity_reports(ctx, store, job_id, Path::new(&opts.source), &scan.reports)?;
+    }
 
     ctx.info(format!(
         "扫描完成：{} 个文件、{} 个目录（跳过符号链接 {}，按规则排除 {}，无法读取 {}）",
@@ -125,6 +172,9 @@ pub async fn run(
     cleanup_pending(ctx, dest.as_ref(), store, job_id).await?;
 
     if scan.files.is_empty() {
+        if !is_inbound && scan.unreadable == 0 {
+            ctx.with_stats(|s| s.local_bytes = Some(0));
+        }
         ctx.warn("源目录里没有可备份的文件，本轮结束");
         // 共享里可能只剩下删除标记；删除是独立动作，不受「空目录不删除」的保护影响。
         // 入站任务必须走账本那条路（越权校验、信任检查都在里面），否则队列一空，
@@ -222,6 +272,7 @@ pub async fn run(
     let mut skipped: u64 = 0;
     // 本次不需要上传、但索引里已有确认记录的文件：开了删本地时可以直接清
     let mut already_in_cloud: Vec<LocalFile> = Vec::new();
+    let mut local_bytes = 0u64;
     let mut reserved_skipped = 0u64;
     for f in &scan.files {
         // 本轮刚按删除标记删掉的路径（客户端又重新放回来了）：下一轮再当新文件传
@@ -238,6 +289,7 @@ pub async fn run(
             reserved_skipped += 1;
             continue;
         }
+        local_bytes = local_bytes.saturating_add(f.size.max(0) as u64);
         match index.get(&f.rel) {
             Some(row)
                 if row.size == f.size
@@ -253,6 +305,9 @@ pub async fn run(
         }
     }
     ctx.with_stats(|s| {
+        if !is_inbound && scan.unreadable == 0 {
+            s.local_bytes = Some(local_bytes);
+        }
         s.skipped = skipped;
         s.candidates = candidates.len() as u64;
     });
@@ -518,6 +573,43 @@ pub async fn run(
     Ok(())
 }
 
+/// 没有增量文件也要消费容量快照。每台设备只写一次，时间以 NAS 为准。
+fn consume_capacity_reports(
+    ctx: &RunCtx,
+    store: &Store,
+    job_id: i64,
+    root: &Path,
+    reports: &[inbound::CapacityReport],
+) -> Result<(), RunAbort> {
+    let mut groups = std::collections::BTreeMap::new();
+    for report in reports {
+        groups.entry(&report.device).or_insert_with(Vec::new).push(report);
+    }
+    let base = root.canonicalize().ok();
+    for (device, reports) in groups {
+        ctx.checkpoint()?;
+        let latest = reports.iter().max_by_key(|r| (r.marker.mtime_ns, r.stamp)).unwrap();
+        if let Err(e) = store.save_device_capacity(
+            job_id, device, latest.bytes, latest.files, latest.marker.mtime_ns,
+        ) {
+            ctx.warn(format!("{device}: {e}，下轮重试"));
+            continue;
+        }
+        for report in reports {
+            let file = &report.marker;
+            let path = Path::new(&file.abs);
+            if local_still_matches(file)
+                && let (Some(base), Ok(real)) = (&base, path.canonicalize())
+                && real == base.join(&file.rel)
+                && let Err(e) = std::fs::remove_file(real)
+            {
+                ctx.warn(format!("{device}: 清理容量标记失败：{e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 预览：只扫本地并与索引比对，不碰远端、不写任何东西。
 #[derive(serde::Serialize)]
 pub struct Preview {
@@ -543,9 +635,12 @@ pub async fn preview(
     let exclude = compile(&opts.exclude)?;
     let root = Path::new(&opts.source).to_path_buf();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let scan = tokio::task::spawn_blocking(move || scan_local(&root, &include, &exclude, &cancel))
-        .await
-        .map_err(|e| e.to_string())??;
+    let is_inbound = opts.inbound.is_some();
+    let scan = tokio::task::spawn_blocking(move || {
+        scan_local(&root, &include, &exclude, &cancel, is_inbound)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let index: HashMap<String, FileRow> = store
         .load_files(job_id)?
         .into_iter()
@@ -883,7 +978,8 @@ async fn process_tombstones(
     remote_dir: &str,
     tombstones: &[(PathBuf, String)],
 ) -> Result<(), RunAbort> {
-    if tombstones.is_empty() {
+    // 开放接口创建的普通镜像只做备份，不接受源目录里的云端删除指令。
+    if tombstones.is_empty() || store.api_grant(job_id).map_err(RunAbort::Error)?.is_some() {
         return Ok(());
     }
     // 上传阶段可能刚写过索引，重新读一次，避免漏掉本轮刚上传的文件
@@ -1523,6 +1619,7 @@ mod tests {
         assert_eq!(dest.upload_count(), 2, "未变化不应重传");
         assert_eq!(dest.list_count(), lists, "二次运行不应再列远端目录");
         assert_eq!(ctx2.stats_snapshot().skipped, 2);
+        assert_eq!(ctx2.stats_snapshot().local_bytes, Some(6), "包含未变化文件，排除 @eaDir");
     }
 
     #[tokio::test]
@@ -2035,6 +2132,17 @@ mod tests {
         let missing = inbound_opts(path.join("子目录").to_str().unwrap());
         assert!(run(&ctx, &remote, &store, id, "/inbox", &missing).await.is_err());
         store.register_inbound_device(id, "pc", None).unwrap();
+        store.manage(id, "pc", "test").unwrap();
+        store.manage(id, "pc2", "test").unwrap();
+        run(&ctx, &remote, &store, id, "/inbox", &o).await.unwrap();
+        assert!(!path.exists());
+        assert_eq!(dest.list_count(), 0);
+        std::fs::create_dir(&path).unwrap();
+        assert!(first_push_pending(&store, id, &o.source).await.unwrap());
+        std::fs::write(path.join("标记"), b"").unwrap();
+        assert!(!first_push_pending(&store, id, &o.source).await.unwrap());
+        std::fs::remove_dir_all(&path).unwrap();
+        store.touch_inbound_device(id, "pc2", 1).unwrap();
         assert!(run(&ctx, &remote, &store, id, "/inbox", &o).await.is_err());
     }
 
@@ -2055,6 +2163,41 @@ mod tests {
                 .unwrap();
         }
         dir
+    }
+
+    #[tokio::test]
+    async fn 空队列只消费每台设备最新的合法容量标记() {
+        let src = inbox_with(&[
+            ("pc/.qm-capacity-v1-1-321-2.tmp", b""),
+            ("pc/.qm-capacity-v1-2-0-0.tmp", b""),
+            ("phone/.qm-capacity-v1-3-5000000000-1.tmp", b""),
+            ("other/.qm-capacity-v1-5-7-1.tmp", b"x"),
+            ("pc/nested/.qm-capacity-v1-4-9-1.tmp", b""),
+            ("bad/.qm-capacity-v1-5-999999999999999999999-1.tmp", b""),
+        ]);
+        let (_sd, store, id) = store_with_job().await;
+        store.set_inbound_device_trusted(id, "pc", true).unwrap();
+        let dest = Arc::new(FakeDest::new());
+        let mut opts = inbound_opts(src.path().to_str().unwrap());
+        opts.exclude.push("*.tmp".into());
+        let (ctx, _log) = test_ctx(fast_policy());
+        run(&ctx, &as_dyn(&dest), &store, id, "/inbox", &opts).await.unwrap();
+        let devices = store.list_inbound_devices(id).unwrap();
+        assert_eq!(devices.len(), 2);
+        assert!(devices[0].trusted);
+        assert_eq!(devices[0].source_bytes, Some(0));
+        assert_eq!(devices[1].source_bytes, Some(5_000_000_000));
+        assert_eq!(devices[1].source_files, Some(1));
+        assert!(!devices[1].trusted);
+        assert!(devices[1].last_success_at.is_none());
+        assert!(!src.path().join("pc/.qm-capacity-v1-2-0-0.tmp").exists());
+        assert!(src.path().join("other/.qm-capacity-v1-5-7-1.tmp").exists());
+        assert!(src.path().join("pc/nested/.qm-capacity-v1-4-9-1.tmp").exists());
+        assert_eq!(ctx.stats_snapshot().scanned, 0);
+        assert_eq!(dest.list_count(), 0);
+        assert!(store.load_files(id).unwrap().is_empty());
+        store.save_device_capacity(id, "pc", 10, 1, 1).unwrap();
+        assert_eq!(store.list_inbound_devices(id).unwrap()[0].source_bytes, Some(0));
     }
 
     #[tokio::test]

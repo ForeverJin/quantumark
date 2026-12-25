@@ -298,6 +298,13 @@ a:hover { color: var(--accent-strong); text-decoration: underline; text-underlin
 .dashboard-jobs { container-type: inline-size; border-top: 1px solid var(--border); padding-top: 18px; }
 .dashboard-jobs h2 { font-size: 20px; }
 .dashboard-jobs td:first-child { overflow-wrap: anywhere; }
+.dashboard-jobs :is(th, td):nth-child(2) { text-align: center; }
+.dashboard-jobs td:nth-child(2) .badge {
+  min-width: calc(4em + 20px);
+  justify-content: center;
+  white-space: nowrap;
+  vertical-align: middle;
+}
 @container (max-width: 860px) {
   .dashboard-jobs table, .dashboard-jobs tbody { display: block; min-width: 0; }
   .dashboard-jobs thead { display: none; }
@@ -916,13 +923,19 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 }
 .ib-device { margin-top: 16px; overflow-wrap: anywhere; }
 .ib-device fieldset { border: 0; padding: 0; min-width: 0; margin: 0; }
+.ib-device .grid2 { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; }
+.ib-device .grid2 > div { min-width: 0; }
+.ib-device .grid2 :is(input, select) { min-height: 44px; padding-inline: 8px; }
+@media (max-width: 680px) {
+  .ib-device .grid2 { grid-template-columns: minmax(0, 1fr); }
+}
 .ib-device textarea { width: 100%; margin: 6px 0 12px; }
 .ib-device code { overflow-wrap: anywhere; }
 
-/* 首页数据库容量 */
+/* 首页本地与云端容量 */
 .capacity-row {
   display: grid;
-  grid-template-columns: 166px minmax(0, 1fr) 160px;
+  grid-template-columns: 140px minmax(0, 1fr) 156px;
   align-items: center;
   gap: 16px;
   border: 1px solid var(--border);
@@ -931,16 +944,26 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 }
 
 .capacity-row:first-of-type { border-radius: 0; }
-.capacity-row:last-child { border-radius: 0; border-top: none; }
+.capacity-row + .capacity-row { border-top: none; }
 .capacity-row a { color: var(--text); font-weight: 700; gap: 12px; }
 .capacity-row a:hover { color: var(--accent); }
 .capacity-row svg { color: var(--muted); }
 .capacity-row > span { text-align: right; color: var(--muted); font-size: 14px; }
 @media (max-width: 760px) {
   .capacity-row { grid-template-columns: auto 1fr; gap: 4px 8px; padding: 14px; }
-  .capacity-row .db-track { grid-column: 1 / -1; grid-row: 2; }
+  .capacity-row .capacity-scale { grid-column: 1 / -1; grid-row: 2; }
   .capacity-row > span { font-size: 13px; }
   .capacity-row a { gap: 6px; }
+}
+.capacity-scale { min-width: 0; }
+.capacity-values {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 8px;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 .db-track {
   position: relative;
@@ -954,7 +977,7 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 .db-segment:last-child { border-radius: 0; border-radius: 0; }
 button.db-segment {
   flex: 0 1 0;
-  min-width: 0;
+  min-width: min(6px, var(--segment-limit));
   min-height: 0;
   padding: 0;
   border: 0;
@@ -967,7 +990,10 @@ button.db-segment::before { content: ""; display: block; height: 26px; margin: -
 .db-segment:nth-child(4n+2) { background: #999999; }
 .db-segment:nth-child(4n+3) { background: #707070; }
 .db-segment:nth-child(4n) { background: #bbbbbb; }
-.db-segment:not([data-empty]) { min-width: min(3px, var(--segment-limit)); }
+.db-track.db-compare {
+  background: linear-gradient(to right, #dedede var(--fill), #505054 var(--fill));
+}
+.db-compare button.db-segment { background: transparent; }
 .db-segment:is(:hover, :focus) { box-shadow: inset 0 0 0 2px var(--text); }
 .db-tip {
   display: none;
@@ -977,7 +1003,7 @@ button.db-segment::before { content: ""; display: block; height: 26px; margin: -
   left: 50%;
   transform: translateX(-50%);
   width: max-content;
-  max-width: 100%;
+  max-width: min(310px, 80vw);
   padding: 9px 14px;
   border-radius: 0;
   background: var(--toast-bg);
@@ -987,7 +1013,7 @@ button.db-segment::before { content: ""; display: block; height: 26px; margin: -
   white-space: normal;
   pointer-events: none;
 }
-.db-tip small { display: block; margin-top: 4px; opacity: .8; }
+.db-tip small { display: block; white-space: pre-line; margin-top: 4px; opacity: .8; }
 .db-segment:hover .db-tip,
 .db-track:not(:has(.db-segment:hover)) .db-segment:focus-visible .db-tip { display: block; }
 @media (hover: none) {
@@ -1013,4 +1039,73 @@ svg .tint { fill: currentColor; fill-opacity: .16; }
   .dashboard-heading h1 { font-size: 20px; }
   .sidebar-nav button.active::after { display:none; }
   .dashboard-metrics a { padding-inline: 0; }
+}
+
+/* 开放接口授权 */
+#access-panel .copybox input { min-width: 0; }
+#access-panel .copybox button { flex: none; }
+#access-form { border-block: 1px solid var(--border); margin: 16px 0; padding: 4px 0 16px; }
+.access-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 20px; }
+.access-wide { grid-column: 1 / -1; }
+@media (max-width: 680px) {
+  .access-fields { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* 设备列表与目录详情 */
+.dm-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin:18px 0; }
+.dm-bar h2 { margin:0; }
+.dm-list { background:var(--panel); border:1px solid var(--border); margin-bottom:20px; }
+.dm-line, button.dm-line {
+  display:grid; grid-template-columns:28px minmax(0,1.3fr) minmax(0,1fr) minmax(0,1fr) 18px;
+  align-items:center; gap:16px; padding:20px; width:100%; background:transparent;
+  border:none; text-align:left; color:var(--text-secondary); font-size:var(--fs-14);
+}
+.dm-line + .dm-line, .dm-folder + .dm-folder { border-top:1px solid var(--border); }
+button.dm-line:hover { background:var(--panel-soft); }
+.dm-line strong { color:var(--text); font-size:var(--fs-15); }
+.dm-line span, .dm-folder, .dm-bar { overflow-wrap:anywhere; min-width:0; }
+.dm-line svg { width:100%; height:auto; color:var(--accent); }
+.dm-line small { display:block; color:var(--muted); margin-top:6px; font-size:var(--fs-13); }
+.dm-folder { padding:20px; }
+.dm-folder summary { cursor:pointer; color:var(--text-secondary); }
+.dm-folder .dm-bar, .dm-form .dm-bar { margin-top:0; }
+.dm-form .grid2 { grid-template-columns:repeat(2,minmax(0,1fr)); align-items:end; margin-bottom:15px; }
+.dm-form input, .dm-form select { min-height:44px; }
+@media(max-width:800px){
+  .dm-line, button.dm-line { grid-template-columns:24px minmax(0,1fr) auto; gap:10px; padding:14px; }
+  .dm-line > :nth-child(3) { grid-column:2; }
+  .dm-line > :nth-child(4) { grid-row:1; grid-column:3; max-width:125px; }
+  .dm-line > :nth-child(5) { width:18px; justify-self:end; }
+  .dm-form .grid2 { grid-template-columns:minmax(0,1fr); }
+}
+.dm-path { overflow-wrap:anywhere; }
+#push-records select { width:auto; max-width:230px; }
+#push-records .table-wrap { max-height:320px; overflow:auto; }
+#push-records .dm-bar { margin-top:0; }
+
+/* 任务分组与设备详情共用目录列表 */
+.task-filters { margin:18px 0; }
+.task-filters select, .folder-tools select { width:auto; max-width:100%; }
+.task-filters span, .folder-tools, .task-group summary span { color:var(--muted); font-size:var(--fs-13); }
+.task-group { border-top:1px solid var(--border); }
+.task-group summary { padding:18px 0; cursor:pointer; font-weight:600; overflow-wrap:anywhere; }
+.task-group summary span { margin-left:10px; white-space:nowrap; font-weight:400; }
+.task-group .records { margin:0 0 16px; }
+.folder-list { container-type:inline-size; margin-bottom:16px; background:var(--panel); border:1px solid var(--border); }
+.folder-tools, .folder-row { padding:12px 14px; }
+.folder-tools [hidden] { display:none; }
+.folder-list label { display:flex; align-items:center; gap:10px; margin:0; cursor:pointer; }
+.folder-row {
+  display:grid; grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) minmax(0,1fr) minmax(0,1.4fr);
+  gap:12px; align-items:center; border-top:1px solid var(--border); overflow-wrap:anywhere;
+}
+.folder-row small { display:block; margin-top:5px; color:var(--muted); font-size:var(--fs-13); font-weight:400; }
+.folder-row .row-actions { justify-content:flex-end; }
+@container (max-width: 900px) {
+  .folder-row { grid-template-columns:minmax(0,1.3fr) 1fr 1fr; }
+  .folder-row .row-actions { grid-column:1/-1; justify-content:flex-start; }
+}
+@container (max-width: 540px) {
+  .folder-row { grid-template-columns:1fr 1fr; }
+  .folder-row label { grid-column:1/-1; }
 }

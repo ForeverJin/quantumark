@@ -11,11 +11,24 @@ $config = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
 $name = 'Quantumark-' + $config.key
 $dir = Join-Path $env:LOCALAPPDATA "Quantumark\$name"
 $runner = Join-Path $dir 'device.ps1'
+if ($config.roots) {
+    $runner = Join-Path $dir 'device.qm-managed.ps1'
+    if ($env:QM_SCRIPT -and -not $Uninstall) { $Install = $true }
+}
 if ($Uninstall) {
     Unregister-ScheduledTask -TaskName $name -Confirm:$false
+    if ($config.roots -and (Test-Path -LiteralPath $runner)) {
+        Remove-Item -LiteralPath $runner -Force
+    }
     return
 }
 if ($Install) {
+    if ($config.roots) {
+        Write-Host "推送目标 $($config.mount) / $($config.queue) / $($config.device)"
+        Write-Host '授权以下目录及其子目录'
+        foreach ($root in $config.roots) { Write-Host $root.Insert(1, ':').Replace('/', '\') }
+        if ((Read-Host '确认授权并安装定时任务？输入 YES 继续') -cne 'YES') { throw '已取消' }
+    }
     if ($ReceiptConfig) { throw '定时回执请放到安装目录下，命名为 receipt.json' }
     if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) {
         throw '该设备已有定时任务，请先用 -Uninstall 取消旧任务'
@@ -25,7 +38,7 @@ if ($Install) {
         if (-not [IO.Directory]::Exists($item.src)) { throw "源目录不可访问：$($item.src)" }
     }
     [IO.Directory]::CreateDirectory($dir) | Out-Null
-    Copy-Item -LiteralPath $PSCommandPath -Destination $runner
+    Copy-Item -LiteralPath $PSCommandPath -Destination $runner -Force
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -File "' + $runner + '"')
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes $config.minutes)
     Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger | Out-Null
@@ -38,13 +51,73 @@ if (-not $ReceiptConfig -and [IO.File]::Exists((Join-Path $dir 'receipt.json')))
 $client = @'
 __CLIENT__
 '@
+function Invoke-ManagedPush {
+    $hexPair = '__PAIR__'
+    $buf = [byte[]]::new($hexPair.Length / 2)
+    for ($i = 0; $i -lt $buf.Length; $i++) {
+        $buf[$i] = [Convert]::ToByte($hexPair.Substring(2 * $i, 2), 16)
+    }
+    $pair = [Text.Encoding]::UTF8.GetString($buf) | ConvertFrom-Json
+    $request = @{ Uri = $pair[0]; Method = 'POST'; ContentType = 'application/json'
+        Headers = @{ Authorization = 'Bearer ' + $pair[1] }; MaximumRedirection = 0; TimeoutSec = 20 }
+    # Windows PowerShell 5.1 对未标明字符集的 JSON 可能按系统代码页解码。
+    $reply = Invoke-WebRequest @request -UseBasicParsing -Body '{}'
+    $plan = [Text.Encoding]::UTF8.GetString($reply.RawContentStream.ToArray()) | ConvertFrom-Json
+    $reports = @()
+    $code = 0
+    foreach ($item in $plan.folders) {
+        $report = @{ id = $item.id; ok = $false; bytes = 0L; files = 0L }
+        $reports += $report
+        $sub = [string]$item.subdir
+        $allowed = $false
+        foreach ($root in $config.roots) {
+            if ($sub.Equals($root, [StringComparison]::OrdinalIgnoreCase) -or
+                $sub.StartsWith($root + '/', [StringComparison]::OrdinalIgnoreCase)) { $allowed = $true }
+        }
+        if (-not $allowed -or $sub -notmatch '^[A-Za-z]/' -or $sub -match '[\\:*?"<>|\x00-\x1f]|(^|/)(\.|\.\.|[^/]*[. ]|)(/|$)') {
+            Write-Warning '超出本机授权范围'
+            $code = 1
+            continue
+        }
+        $path = $sub.Insert(1, ':').Replace('/', '\')
+        try {
+            $info = [IO.DirectoryInfo]::new($path)
+            while ($null -ne $info) {
+                if (-not $info.Exists -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    throw '目录不可用或含重解析点'
+                }
+                $info = $info.Parent
+            }
+            if ($runner.StartsWith($path + '\', [StringComparison]::OrdinalIgnoreCase) -or
+                ($env:QM_SCRIPT -and $env:QM_SCRIPT.StartsWith($path + '\', [StringComparison]::OrdinalIgnoreCase))) {
+                throw '请将脚本移出备份范围'
+            }
+            $batch = @{ Remaining = 2; Bytes = 0L; Files = 0L }
+            & $temp -Source $path -Subdir $sub -Dest $config.mount -Queue $config.queue -Client $config.device -CapacityBatch $batch -ExcludeNames $item.exclude
+            if ($LASTEXITCODE -ne 0 -or $batch.Remaining -ne 1) { throw '推送失败' }
+            $report.ok = $true
+            $report.bytes = $batch.Bytes
+            $report.files = $batch.Files
+        } catch {
+            Write-Warning '推送失败，请检查目录、授权范围和共享权限'
+            $code = 1
+        }
+    }
+    if ($reports.Count) {
+        $payload = @{ revision = $plan.revision; results = $reports } | ConvertTo-Json -Depth 4 -Compress
+        $null = Invoke-RestMethod @request -Body $payload
+    }
+    $script:code = $code
+}
 $temp = Join-Path ([IO.Path]::GetTempPath()) ("qm-" + [guid]::NewGuid() + ".ps1")
 $code = 0
+$capacity = @{ Remaining = @($config.sources).Count; Bytes = 0L; Files = 0L }
 try {
     # 内嵌脚本本身带 BOM，写入时仅保留编码器生成的一个。
     [IO.File]::WriteAllText($temp, $client.TrimStart([char]0xFEFF), [Text.UTF8Encoding]::new($true))
+    if ($config.roots) { Invoke-ManagedPush }
     foreach ($item in $config.sources) {
-        & $temp -Source $item.src -Subdir $item.subdir -Dest $config.mount -Queue $config.queue -Client $config.device -ReceiptConfig $ReceiptConfig
+        & $temp -Source $item.src -Subdir $item.subdir -Dest $config.mount -Queue $config.queue -Client $config.device -ReceiptConfig $ReceiptConfig -CapacityBatch $capacity
         $code = [Math]::Max($code, [int]$LASTEXITCODE)
     }
 } finally {

@@ -230,7 +230,9 @@ async fn run_dump(
                     .map_err(RunAbort::Error)?;
                 ctx.with_stats(|s| {
                     s.uploaded += 1;
-                    s.uploaded_bytes += out.size.max(0) as u64;
+                    let bytes = out.size.max(0) as u64;
+                    s.uploaded_bytes += bytes;
+                    s.mysql_uploaded.insert(db.clone(), bytes);
                 });
                 ctx.info(format!(
                     "{db}: 完成（{}）",

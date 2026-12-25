@@ -45,7 +45,7 @@ struct Inner {
     config: Config,
     tx: mpsc::Sender<WorkItem>,
     /// 正在跑或排队中的备份任务
-    active: Mutex<HashSet<i64>>,
+    active: Mutex<HashMap<i64, String>>,
     /// 正在跑的备份任务 → 取消标志
     cancels: Mutex<HashMap<i64, Arc<AtomicBool>>>,
     /// 正在跑或排队中的恢复任务
@@ -62,7 +62,7 @@ impl Runner {
             sealer,
             config,
             tx,
-            active: Mutex::new(HashSet::new()),
+            active: Mutex::new(HashMap::new()),
             cancels: Mutex::new(HashMap::new()),
             active_restores: Mutex::new(HashSet::new()),
             restore_cancels: Mutex::new(HashMap::new()),
@@ -79,6 +79,13 @@ impl Runner {
                     WorkItem::Backup { job_id, trigger } => {
                         if let Err(e) = worker.run_job(job_id, &trigger).await {
                             tracing::error!(job_id, "任务执行失败: {e}");
+                            // 目的地凭据缺失等可能在创建运行记录前失败，调用方仍需能查到终态。
+                            if trigger.starts_with("api-")
+                                && matches!(inner.store.api_run_id(job_id, &trigger), Ok(None))
+                                && let Ok(id) = inner.store.start_run(job_id, &trigger, "")
+                            {
+                                let _ = inner.store.finish_run(id, "failed", &Default::default(), Some("启动任务失败，请检查服务日志"));
+                            }
                         }
                         inner.active.lock().await.remove(&job_id);
                     }
@@ -103,10 +110,10 @@ impl Runner {
     pub async fn enqueue(&self, job_id: i64, trigger: &str) -> Result<(), String> {
         {
             let mut active = self.inner.active.lock().await;
-            if active.contains(&job_id) {
+            if active.contains_key(&job_id) {
                 return Err("任务正在运行或排队中".to_string());
             }
-            active.insert(job_id);
+            active.insert(job_id, trigger.to_string());
         }
         if let Err(e) = self
             .inner
@@ -197,7 +204,11 @@ impl Runner {
     }
 
     pub async fn is_active(&self, job_id: i64) -> bool {
-        self.inner.active.lock().await.contains(&job_id)
+        self.inner.active.lock().await.contains_key(&job_id)
+    }
+
+    pub async fn has_trigger(&self, job_id: i64, handle: &str) -> bool {
+        self.inner.active.lock().await.get(&job_id).is_some_and(|v| v == handle)
     }
 
     pub async fn is_restore_active(&self, restore_id: i64) -> bool {
@@ -221,11 +232,21 @@ impl Runner {
                 let until_text = chrono::DateTime::from_timestamp(until, 0)
                     .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
                     .unwrap_or_else(|| "稍后".to_string());
+                if trigger.starts_with("api-") {
+                    return Err("风控冷却中，跳过接口触发的任务".into());
+                }
                 if trigger == "schedule" {
                     tracing::warn!(job_id, "处于风控冷却期（到 {until_text}），跳过本轮");
                     return Ok(());
                 }
             }
+        }
+
+        // 只省略首次投递前的空定时轮次。手动和接口触发仍可查到运行记录。
+        if trigger == "schedule" && mirror::waiting_for_push(&store, &job).await
+            && store.check_api_source(&job, &self.inner.config.data_dir).is_ok()
+        {
+            return Ok(());
         }
 
         // 目的地
@@ -259,6 +280,13 @@ impl Runner {
             "开始运行：{}（{}，目的地 {} {}，远端目录 {}）",
             job.name, job.kind, dest_row.name, dest_cfg.address, job.remote_dir
         ));
+
+        // 每次实际执行（含定时触发）复核授权路径，防止注册后改成指向其他目录的链接。
+        if let Err(e) = store.check_api_source(&job, &self.inner.config.data_dir) {
+            finish(&store, &ctx, run_id, Err(RunAbort::Error(e)));
+            self.inner.cancels.lock().await.remove(&job_id);
+            return Ok(());
+        }
 
         let destination: std::sync::Arc<dyn crate::destination::Destination> =
             match Cd2Destination::new(&dest_cfg.address, secret, &dest_cfg.root, &policy) {
@@ -573,5 +601,51 @@ pub fn get_cooldown(store: &Store) -> Option<i64> {
 pub fn set_cooldown(store: &Store, until: i64) {
     if let Err(e) = store.set_setting(COOLDOWN_KEY, &until.to_string()) {
         tracing::error!("写入冷却时间失败: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn 首次投递前定时跳过但手动运行和挂载故障保留记录() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = dir.path().join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
+        let config = Config {
+            data_dir: dir.path().to_owned(),
+            inbound_dir: inbox.display().to_string(),
+            smb_share: None,
+            bind: String::new(),
+            admin_password: None,
+            log_level: String::new(),
+        };
+        let store = Arc::new(Store::open(&config.db_path()).unwrap());
+        let sealer = Arc::new(Sealer::from_key([0; 32]));
+        let secret = sealer.seal(r#"{"kind":"token","token":"test"}"#).unwrap();
+        let dest = store.insert_destination(
+            "测试", "clouddrive2", r#"{"address":"http://127.0.0.1:1","root":"/backup"}"#,
+            Some(&secret),
+        ).unwrap();
+        let opts = serde_json::json!({"source":inbox.join("多设备备份"),"delete_local":true,"inbound":{}});
+        let id = store.insert_job("多设备备份", true, "mirror", dest, "/backup", Some("0 * * * *"),
+            None, &opts.to_string(), None).unwrap();
+        store.manage(id, "pc", "test").unwrap();
+        let runner = Runner::start(store.clone(), sealer, config);
+        runner.run_job(id, "schedule").await.unwrap();
+        assert!(store.list_runs(Some(id), 10).unwrap().is_empty());
+
+        std::fs::remove_dir(&inbox).unwrap();
+        runner.run_job(id, "schedule").await.unwrap();
+        assert_eq!(store.list_runs(Some(id), 10).unwrap()[0].status, "failed");
+
+        std::fs::create_dir(&inbox).unwrap();
+        // 冷却中允许手动运行，同时避免测试连接外部服务同步清单。
+        set_cooldown(&store, now() + 600);
+        runner.run_job(id, "manual").await.unwrap();
+        let runs = store.list_runs(Some(id), 10).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].status, "success");
     }
 }

@@ -183,6 +183,7 @@ pub struct LocalFile {
 #[derive(Debug, Default)]
 pub struct ScanResult {
     pub files: Vec<LocalFile>,
+    pub reports: Vec<inbound::CapacityReport>,
     pub dirs: u64,
     pub skipped_symlinks: u64,
     pub skipped_excluded: u64,
@@ -203,6 +204,7 @@ pub fn scan_local(
     include: &GlobSet,
     exclude: &GlobSet,
     cancel: &AtomicBool,
+    is_inbound: bool,
 ) -> Result<ScanResult, String> {
     if !root.is_dir() {
         return Err(format!("源目录不存在或不是目录: {}", root.display()));
@@ -256,6 +258,27 @@ pub fn scan_local(
             };
             if meta.file_type().is_symlink() {
                 out.skipped_symlinks += 1;
+                continue;
+            }
+            // 在 *.tmp 排除规则前单独识别。即使格式错误也不作为文件或删除标记。
+            if is_inbound && meta.is_file() && name.starts_with(".qm-capacity-v1-")
+                && name.ends_with(".tmp")
+            {
+                let marker = LocalFile {
+                    rel,
+                    size: meta.len() as i64,
+                    mtime_ns: mtime_ns(&meta),
+                    abs: abs.to_string_lossy().to_string(),
+                };
+                if let Some(report) = inbound::CapacityReport::parse(&rel_dir, &name, marker) {
+                    out.reports.push(report);
+                }
+                continue;
+            }
+            if meta.is_file() && (name.contains(".qm-managed") || name.starts_with("quantumark-")
+                && name.contains(".qm-access") && name.ends_with(".json"))
+            {
+                out.skipped_excluded += 1;
                 continue;
             }
             // 删除标记单独收集，绝不作为普通文件上传
@@ -501,7 +524,7 @@ mod tests {
         let exclude = build(&["@eaDir", "*.tmp"]);
         let include = build(&[]);
         let cancel = AtomicBool::new(false);
-        let res = scan_local(dir.path(), &include, &exclude, &cancel).unwrap();
+        let res = scan_local(dir.path(), &include, &exclude, &cancel, false).unwrap();
         let rels: Vec<_> = res.files.iter().map(|f| f.rel.as_str()).collect();
         assert_eq!(rels, vec!["a.mkv", "b.mkv", "sub/c.mkv"]);
         assert_eq!(res.skipped_excluded, 2);
@@ -517,6 +540,7 @@ mod tests {
             &build(&["*.mkv"]),
             &build(&[]),
             &AtomicBool::new(false),
+            false,
         )
         .unwrap();
         assert_eq!(res.files.len(), 1);
@@ -526,7 +550,7 @@ mod tests {
     #[test]
     fn 取消后尽早返回() {
         let dir = tempfile::tempdir().unwrap();
-        let res = scan_local(dir.path(), &build(&[]), &build(&[]), &AtomicBool::new(true));
+        let res = scan_local(dir.path(), &build(&[]), &build(&[]), &AtomicBool::new(true), false);
         assert!(res.is_ok());
     }
 

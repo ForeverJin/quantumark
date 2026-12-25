@@ -7,6 +7,9 @@
 //   - 索引表 files 是「115 上有什么」的唯一事实来源：为了不触发 115 列目录配额，
 //     除首次认领外不扫描远端目录。
 
+pub mod access;
+pub mod devices;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -36,8 +39,15 @@ fn row_to_tombstone(r: &rusqlite::Row<'_>) -> rusqlite::Result<InboundTombstoneR
 /// 设备名对应的（文件数，字节数）。仅缓存索引汇总，读写都先持有连接锁。
 type DeviceUsage = BTreeMap<String, (u64, u64)>;
 
+pub struct ArchiveUsage {
+    pub latest: Option<(i64, RunStats)>,
+    pub files: i64,
+    pub bytes: i64,
+}
+
 pub struct Store {
     device_usage: Mutex<BTreeMap<i64, DeviceUsage>>,
+    mirror_usage: Mutex<BTreeMap<i64, (i64, i64)>>,
     conn: Mutex<Connection>,
 }
 
@@ -59,6 +69,7 @@ impl Store {
         let store = Store {
             conn: Mutex::new(conn),
             device_usage: Mutex::default(),
+            mirror_usage: Mutex::default(),
         };
         store.migrate()?;
         Ok(store)
@@ -97,6 +108,34 @@ impl Store {
                 created_at     INTEGER NOT NULL,
                 updated_at     INTEGER NOT NULL,
                 FOREIGN KEY (destination_id) REFERENCES destinations(id)
+            );
+
+            CREATE TABLE IF NOT EXISTS managed_devices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                name TEXT NOT NULL COLLATE NOCASE,
+                config TEXT NOT NULL,
+                secret TEXT,
+                seen INTEGER,
+                UNIQUE(job_id,name)
+            );
+
+            CREATE TABLE IF NOT EXISTS api_keys (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                grant_json TEXT NOT NULL,
+                can_run INTEGER NOT NULL,
+                secret TEXT,
+                suffix TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                last_used INTEGER
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS api_active_names ON api_keys(name) WHERE secret IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS api_tasks (
+                job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+                key_id INTEGER NOT NULL REFERENCES api_keys(id),
+                external_id TEXT NOT NULL COLLATE NOCASE,
+                UNIQUE(key_id, external_id)
             );
 
             CREATE TABLE IF NOT EXISTS runs (
@@ -242,7 +281,10 @@ impl Store {
              ON inbound_tombstones(job_id, marker_path, rel) WHERE marker_consumed = 0;",
         )
         .map_err(|e| format!("创建删除标记索引失败: {e}"))?;
-        for (column, ty) in [("secret", "TEXT"), ("last_success_at", "INTEGER")] {
+        for (column, ty) in [
+            ("secret", "TEXT"), ("last_success_at", "INTEGER"),
+            ("source_bytes", "INTEGER"), ("source_files", "INTEGER"), ("source_at_ns", "INTEGER"),
+        ] {
             let exists: bool = conn
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('inbound_devices') WHERE name=?1)",
@@ -255,7 +297,7 @@ impl Store {
                     .map_err(|e| format!("升级设备表失败: {e}"))?;
             }
         }
-        conn.pragma_update(None, "user_version", 4)
+        conn.pragma_update(None, "user_version", 7)
             .map_err(|e| format!("写入 schema 版本失败: {e}"))?;
         Ok(())
     }
@@ -627,6 +669,22 @@ impl Store {
 
     fn invalidate_usage(&self, job_id: i64) {
         self.device_usage.lock().unwrap().remove(&job_id);
+        self.mirror_usage.lock().unwrap().remove(&job_id);
+    }
+
+    /// 普通镜像包括根目录文件，按整个任务缓存，索引变更时一起失效。
+    pub fn mirror_usage(&self, job_id: i64) -> Result<(i64, i64), String> {
+        let conn = self.lock();
+        let mut cache = self.mirror_usage.lock().unwrap();
+        if let Some(usage) = cache.get(&job_id) {
+            return Ok(*usage);
+        }
+        let usage = conn.query_row(
+            "SELECT count(*), coalesce(sum(max(size, 0)), 0) FROM files WHERE job_id=?1",
+            [job_id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).map_err(|e| format!("查询镜像容量失败: {e}"))?;
+        cache.insert(job_id, usage);
+        Ok(usage)
     }
 
     pub fn inbound_usage(&self, job_id: i64) -> Result<DeviceUsage, String> {
@@ -649,11 +707,26 @@ impl Store {
         Ok(usage)
     }
 
+    /// 网页和开放 API 都能预登记设备。只有实际投递、扫描或索引记录才表明计划用过。
+    pub fn awaiting_first_push(&self, id: i64) -> Result<bool, String> {
+        self.lock().query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM inbound_devices WHERE job_id=?1
+                       AND (last_seen_at IS NOT NULL OR last_success_at IS NOT NULL OR source_at_ns IS NOT NULL))
+                AND NOT EXISTS (SELECT 1 FROM files WHERE job_id=?1)
+                AND NOT EXISTS (SELECT 1 FROM inbound_failures WHERE job_id=?1)
+                AND NOT EXISTS (SELECT 1 FROM inbound_tombstones WHERE job_id=?1)
+                AND NOT EXISTS (SELECT 1 FROM pending_uploads WHERE job_id=?1)",
+            [id],
+            |row| row.get(0),
+        ).map_err(|e| format!("检查首次推送状态失败: {e}"))
+    }
+
     pub fn list_inbound_devices(&self, job_id: i64) -> Result<Vec<InboundDeviceRow>, String> {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT job_id, name, note, created_at, last_seen_at, trusted, last_success_at, secret IS NOT NULL
+                "SELECT job_id, name, note, created_at, last_seen_at, trusted, last_success_at, secret IS NOT NULL,
+                        source_bytes, source_files, source_at_ns
                  FROM inbound_devices WHERE job_id = ?1 ORDER BY name",
             )
             .map_err(|e| format!("查询入站设备失败: {e}"))?;
@@ -668,11 +741,30 @@ impl Store {
                     trusted: r.get::<_, i64>(5)? != 0,
                     last_success_at: r.get(6)?,
                     receipts_enabled: r.get(7)?,
+                    source_bytes: r.get(8)?,
+                    source_files: r.get(9)?,
+                    source_at_ns: r.get(10)?,
                 })
             })
             .map_err(|e| format!("查询入站设备失败: {e}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("查询入站设备失败: {e}"))
+    }
+
+    /// 仅更新展示数据，旧标记重试不能回退容量或改变设备信任状态。
+    pub fn save_device_capacity(
+        &self, job: i64, name: &str, bytes: i64, files: i64, at_ns: i64,
+    ) -> Result<(), String> {
+        let ts = now();
+        let at_ns = at_ns.clamp(0, (ts + 1) * 1_000_000_000 - 1);
+        self.lock().execute(
+            "INSERT INTO inbound_devices(job_id,name,created_at,last_seen_at,source_bytes,source_files,source_at_ns)
+             VALUES(?1,?2,?3,?3,?4,?5,?6)
+             ON CONFLICT(job_id,name) DO UPDATE SET last_seen_at=?3,source_bytes=?4,source_files=?5,source_at_ns=?6
+             WHERE source_at_ns IS NULL OR source_at_ns <= ?6",
+            params![job, name, ts, bytes, files, at_ns],
+        ).map_err(|e| format!("保存设备容量失败: {e}"))?;
+        Ok(())
     }
 
     /// 登记设备；已登记则原样保留（不覆盖 note）。
@@ -1165,6 +1257,26 @@ impl Store {
             .map_err(|e| format!("读取运行记录失败: {e}"))
     }
 
+    pub fn last_success_stats(&self, job_id: i64) -> Result<Option<(i64, RunStats)>, String> {
+        let latest = self.lock().query_row(
+            "SELECT started_at, stats FROM runs WHERE job_id=?1 AND status='success'
+             AND stats IS NOT NULL ORDER BY id DESC LIMIT 1",
+            [job_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        ).optional().map_err(|e| format!("查询成功运行结果失败: {e}"))?
+            .and_then(|(at, raw)| Some((at, serde_json::from_str::<RunStats>(&raw).ok()?)));
+        Ok(latest)
+    }
+
+    /// 最新一次成功的归档或逻辑导出与历史版本分开计算。
+    pub fn archive_usage(&self, job_id: i64) -> Result<ArchiveUsage, String> {
+        let latest = self.last_success_stats(job_id)?;
+        let (files, bytes) = self.lock().query_row(
+            "SELECT count(*), coalesce(sum(size),0) FROM archives WHERE job_id=?1",
+            [job_id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).map_err(|e| format!("查询归档容量失败: {e}"))?;
+        Ok(ArchiveUsage { latest, files, bytes })
+    }
+
     /// 最近一次采到非空 MySQL 容量的运行开始时间与容量表。
     /// 首页用它展示最近一次已知容量，避免运行中（stats 未落库）或单轮采集失败时数据消失。
     pub fn last_mysql_sizes(
@@ -1585,16 +1697,42 @@ mod tests {
         put(1, "pc2/a", 4);
         put(1, "根文件", 99);
         put(2, "pc/D/a", 3);
+        assert_eq!(store.mirror_usage(1).unwrap(), (4, 113));
         let usage = store.inbound_usage(1).unwrap();
         assert_eq!(usage.len(), 2);
         assert_eq!(usage["pc"], (2, 10));
         put(1, "pc/D/a", 20);
+        assert_eq!(store.mirror_usage(1).unwrap(), (4, 123));
         assert_eq!(store.inbound_usage(1).unwrap()["pc"], (2, 20));
         store.delete_file_row(1, "pc/D/a").unwrap();
         assert_eq!(store.inbound_usage(1).unwrap()["pc"], (1, 0));
         store.clear_files(1).unwrap();
         assert!(store.inbound_usage(1).unwrap().is_empty());
+        assert_eq!(store.mirror_usage(1).unwrap(), (0, 0));
         assert_eq!(store.inbound_usage(2).unwrap()["pc"], (1, 3));
+    }
+
+    #[test]
+    fn mysql最新成功导出不计入失败轮次和历史版本() {
+        let (_dir, store) = temp_store();
+        let mut stats = RunStats::default();
+        stats.mysql_sizes.insert("app".into(), 1024);
+        stats.mysql_uploaded.insert("app".into(), 200);
+        stats.uploaded = 1;
+        stats.uploaded_bytes = 200;
+        let id = store.start_run(1, "manual", "").unwrap();
+        store.finish_run(id, "success", &stats, None).unwrap();
+        store.add_archive(1, "/old", 100, None).unwrap();
+        store.add_archive(1, "/new", 200, None).unwrap();
+        store.add_archive(2, "/other", 400, None).unwrap();
+        let id = store.start_run(1, "manual", "").unwrap();
+        store.finish_run(id, "partial", &RunStats::default(), None).unwrap();
+        let usage = store.archive_usage(1).unwrap();
+        assert_eq!((usage.files, usage.bytes), (2, 300));
+        let (_, latest) = usage.latest.unwrap();
+        assert_eq!(latest.mysql_sizes["app"], 1024);
+        assert_eq!(latest.mysql_uploaded["app"], 200);
+        assert_eq!(latest.uploaded_bytes, 200);
     }
 
     #[test]
@@ -1632,7 +1770,7 @@ mod tests {
     }
 
     #[test]
-    fn 旧库从_v2_和_v3_升级到_v4_保留数据() {
+    fn 旧库从_v2_和_v3_升级到_v6_保留数据() {
         // 两个旧版本的表结构：v2 没有 marker_consumed / secret / last_success_at，
         // v3 有 marker_consumed 但设备表还没有回执密钥与最近成功时间。
         // 升级必须幂等、不丢数据，终态账本要补成「已消费」，旧设备信任保持原样。
@@ -1697,7 +1835,7 @@ mod tests {
                 conn.pragma_query_value(None, "user_version", |r| r.get(0))
                     .unwrap()
             };
-            assert_eq!(version, 4);
+            assert_eq!(version, 7);
 
             // 原有数据都在
             assert_eq!(store.load_files(1).unwrap().len(), 1);
@@ -1722,7 +1860,7 @@ mod tests {
                 Some("sealed")
             );
 
-            // 再打开一次仍是 v4（幂等）
+            // 再打开一次仍是 v6（幂等）
             drop(store);
             let store = Store::open(&path).unwrap();
             let version: i32 = {
@@ -1730,7 +1868,7 @@ mod tests {
                 conn.pragma_query_value(None, "user_version", |r| r.get(0))
                     .unwrap()
             };
-            assert_eq!(version, 4);
+            assert_eq!(version, 7);
             assert_eq!(store.receipt_secret(1, "pc").unwrap().as_deref(), Some("sealed"));
         }
     }

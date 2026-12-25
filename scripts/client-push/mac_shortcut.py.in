@@ -1,0 +1,86 @@
+# 仅注入受管 Mac 脚本。AppleScript 参数始终作为数据传递。
+def apple(script, *values, timeout=None):
+    result = subprocess.run(["/usr/bin/osascript", "-e", "on run argv\n" + script + "\nend run",
+                             *values], capture_output=True, text=True, timeout=timeout)
+    if result.returncode:
+        if "-128" in result.stderr:
+            raise SystemExit(0)
+        raise RuntimeError("系统操作失败，请检查快捷指令权限及 NAS 连接")
+    return result.stdout.strip()
+
+
+def choose(prompt, options, multiple=False):
+    script = """
+    set choices to items 2 thru -1 of argv
+    set picked to choose from list choices with title "QuantumArk" with prompt (item 1 of argv)
+    if picked is false then return ""
+    set AppleScript's text item delimiters to linefeed
+    return picked as text
+    """
+    if multiple:
+        script = script.replace("of argv)\n", "of argv) with multiple selections allowed\n")
+    picked = apple(script, prompt, *options)
+    if not picked:
+        raise SystemExit(0)
+    return picked.splitlines()
+
+
+def mac_setup():
+    if runner.exists():
+        raise RuntimeError("已有安装，请先用原脚本卸载")
+    target = config.get("smb")
+    share = ("smb://" + target["host"] + config["mount"][len("/Volumes"):]) if target else config["mount"]
+    prompt = ("设备 " + config["device"] + "\n目标 " + share + "\n允许备份以下目录及子目录\n"
+              + "\n".join("/" + root for root in config["roots"]))
+    mode = choose(prompt, ["仅使用快捷指令", "快捷指令和定时任务（每 5 分钟检查）"])[0]
+    os.umask(0o077)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if any(Path("/", root).resolve() in runner.resolve().parents for root in config["roots"]):
+        raise RuntimeError("授权范围包含设备脚本，请改选具体的备份子目录")
+    with runner.open("xb") as out:
+        out.write(Path(__file__).read_bytes())
+    if mode.startswith("快捷指令和"):
+        try:
+            schedule(False)
+        except Exception:
+            runner.unlink()
+            raise
+
+
+def mac_mount(interactive):
+    from urllib.parse import quote, unquote
+    import unicodedata
+    smb = config["smb"]
+    volume = Path("/Volumes") / smb["share"]
+    if not os.path.ismount(volume) and interactive:
+        url = "smb://" + smb["host"] + "/" + quote(smb["share"], safe="")
+        apple("mount volume (item 1 of argv)", url, timeout=60)
+    if not os.path.ismount(volume):
+        raise RuntimeError("共享未连接，请在快捷指令中手动推送一次")
+    # 防止同名本地目录或另一台 NAS 的同名共享被当成目标。
+    def normalize(value):
+        return unicodedata.normalize("NFC", value).casefold()
+
+    listing = subprocess.check_output(["/sbin/mount", "-t", "smbfs"], text=True)
+    for line in listing.splitlines():
+        remote, sep, local = line.partition(" on ")
+        if not sep or normalize(local.rsplit(" (", 1)[0]) != normalize(str(volume)):
+            continue
+        host, _, share = remote.lstrip("/").partition("/")
+        if (normalize(host.rsplit("@", 1)[-1]) == normalize(smb["host"])
+                and normalize(unquote(share)) == normalize(smb["share"])):
+            target = Path(config["mount"])
+            if target.is_dir() and target.resolve() == target:
+                return
+    raise RuntimeError("共享地址与挂载位置不一致，请核对 Finder 中的服务器、共享及子目录")
+
+
+def mac_shortcut():
+    if runner.resolve() != Path(__file__).resolve():
+        mac_setup()
+    action = choose(config["device"], ["立即推送全部", "选择目录推送", "查看运行记录", "打开设备管理"])[0]
+    if action in ("查看运行记录", "打开设备管理"):
+        base = pair()[0].split("/api/device-sync/")[0]
+        subprocess.run(["/usr/bin/open", base + ("/#runs" if action == "查看运行记录" else "/#devices")], check=True)
+        return 0
+    return locked_push(action)

@@ -87,6 +87,9 @@ pub async fn run(
     for e in &opts.exclude {
         tar_args.push(format!("--exclude={e}"));
     }
+    tar_args.push("--exclude=*.qm-managed*".to_string());
+    tar_args.push("--exclude=quantumark-*.qm-access*.json".to_string());
+    tar_args.push("--".to_string());
     tar_args.push(dir_name.clone());
 
     let mut stages = vec![StageSpec::new("tar", tar_args)];
@@ -147,13 +150,14 @@ pub async fn run(
     ticker.abort();
 
     match upload {
-        Ok(out) => match pipe.finish().await {
-            Ok(()) => {
+        Ok(out) => match pipe.finish_with_input_size().await {
+            Ok(input_size) => {
                 store.remove_pending(pending_id).ok();
                 store
                     .add_archive(job_id, &dst, out.size, None)
                     .map_err(RunAbort::Error)?;
                 ctx.with_stats(|s| {
+                    s.local_bytes = input_size;
                     s.uploaded += 1;
                     s.uploaded_bytes += out.size.max(0) as u64;
                 });
