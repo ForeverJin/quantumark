@@ -285,9 +285,9 @@ async function boot() {
     const me = await (await fetch('/api/me')).json();
     if (me.logged_in) {
       S.csrf = me.csrf;
+      S.view = readHashView() || 'dashboard';
       await loadAll();
       restoreStoredUiState();
-      S.view = readHashView() || 'dashboard';
       syncHash();
       if (S.view === 'runs') await loadRuns();
       if (S.view === 'inbound') await loadInbound();
@@ -309,7 +309,7 @@ async function boot() {
 
 async function loadAll() {
   const [jobs, dests, overview, policy, keys, devices] = await Promise.all([
-    api('/jobs'), api('/destinations'), api('/overview'), api('/policy'), api('/access-keys'), api('/devices'),
+    api('/jobs'), api('/destinations'), api(S.view==='dashboard'?'/overview?transfers=true':'/overview'), api('/policy'), api('/access-keys'), api('/devices'),
   ]);
   S.devices = devices;
   S.jobs = jobs.items || [];
@@ -362,8 +362,8 @@ async function doLogin() {
     }).then(async (r) => ({ ok: r.ok, data: await r.json().catch(() => ({})) }));
     if (!res.ok) throw new Error(res.data.error || '登录失败');
     S.csrf = res.data.csrf;
-    await loadAll();
     S.view = readHashView() || 'dashboard';
+    await loadAll();
     syncHash();
     if (S.view === 'runs') await loadRuns();
     if (S.view === 'inbound') await loadInbound();
@@ -389,8 +389,8 @@ async function doSetup() {
     if (!res.ok) throw new Error(res.data.error || '设置失败');
     S.csrf = res.data.csrf;
     S.setupRequired = false;
-    await loadAll();
     S.view = readHashView() || 'dashboard';
+    await loadAll();
     syncHash();
     if (S.view === 'runs') await loadRuns();
     if (S.view === 'inbound') await loadInbound();
@@ -695,6 +695,11 @@ function render() {
     nav.scrollLeft = active.offsetLeft - (nav.clientWidth - active.offsetWidth) / 2;
   }
   document.title = `${title} · QuantumArk`;
+  // 首次中转统计异步完成，先快速回读一次，长扫描由常规轮询接手。
+  clearTimeout(S.transferRefresh);
+  if (S.view === 'dashboard' && S.overview?.jobs.some(j => j.inbox === null)) {
+    S.transferRefresh = setTimeout(refreshDashboardIfActive, 800);
+  }
 
 }
 
@@ -708,7 +713,7 @@ function capacityDiff(local, cloud, compressed = false) {
   return '节省 ' + ((local - cloud) / local * 100).toFixed(1) + '%';
 }
 
-function capacityBar(entries, local, cloud, title) {
+function capacityBar(entries, local, cloud, title, fixedOrder = false) {
   if (!entries.length) {
     return `<div class="db-track db-empty" role="img" aria-label="${esc(title)}，暂无数据"></div>`;
   }
@@ -716,11 +721,12 @@ function capacityBar(entries, local, cloud, title) {
   const max = Math.max(local || 0, cloud || 0);
   const fill = !max ? 0 : local == null || cloud == null ? null : Math.min(local, cloud) / max * 100;
   const total = entries.reduce((sum, e) => sum + e.weight, 0);
-  const segments = entries.sort((a, b) => b.weight - a.weight).map(e => {
+  if (!fixedOrder) entries.sort((a, b) => b.weight - a.weight);
+  const segments = entries.map(e => {
     const share = total ? e.weight / total * 100 : 100 / entries.length;
     const percent = share > 0 && share < 0.1 ? '<0.1%' : share.toFixed(1) + '%';
     const detail = total ? e.detail + '\n' + e.basis + '占比 ' + percent : e.detail;
-    return `<button type="button" class="db-segment" style="flex-grow:${share}" aria-label="${esc(e.name + ' · ' + detail)}">
+    return `<button type="button" class="db-segment${e.cloud ? ' cloud-share' : ''}" style="flex-grow:${share}" aria-label="${esc(e.name + ' · ' + detail)}">
       <span class="db-tip" aria-hidden="true"><strong>${esc(e.name)}</strong><small>${esc(detail)}</small></span>
     </button>`;
   }).join('');
@@ -739,25 +745,72 @@ function capacityRow({ href, icon, title, entries, local, cloud, summary, localL
   </div>`;
 }
 
-function deviceCapacity(jobs) {
+function deviceTransfers(jobs) {
   const plans = jobs.filter(j => Array.isArray(j.devices));
-  const devices = plans.flatMap(j => j.devices.map(d => ({ ...d, plan: j.name })));
-  const reported = devices.filter(d => d.source);
-  const complete = reported.length === devices.length;
-  const local = complete ? reported.reduce((sum, d) => sum + d.source.bytes, 0) : null;
-  const cloud = devices.reduce((sum, d) => sum + d.bytes, 0);
-  const bySource = complete && local > 0;
-  const entries = devices.map(d => {
-    const src = d.source;
-    const detail = [src ? `本地 ${fmtBytes(src.bytes)} · ${src.files.toLocaleString()} 个文件` : '本地未上报，请更新并运行推送脚本',
-      `云端 ${fmtBytes(d.bytes)} · ${d.files.toLocaleString()} 个文件`,
-      capacityDiff(src?.bytes, d.bytes), src ? '上报 ' + src.at_text : ''].filter(Boolean).join('\n');
-    return { name: d.name + ' · ' + d.plan, weight: bySource ? src.bytes : d.bytes, basis: bySource ? '本地' : '云端', detail };
-  });
-  const summary = !plans.length ? '未建计划' : !devices.length ? '等待推送'
-    : !complete ? `${reported.length}/${devices.length} 台已上报` : capacityDiff(local, cloud);
-  return capacityRow({ href: 'devices', icon: 'laptop', title: '设备备份', entries, local, cloud, summary,
-    localLabel: complete ? null : reported.length ? '部分上报' : '未上报' });
+  if (!plans.length) return '';
+  const size = (files,bytes) => `${Number(files).toLocaleString()} 个 · ${fmtBytes(bytes)}`;
+  function row(job, d) {
+    const info = Object.hasOwn(job.transfer || {}, d.name) ? job.transfer[d.name] : {};
+    const queue = job.inbox;
+    const pending = Object.hasOwn(queue?.devices || {}, d.name) ? queue.devices[d.name] : { files:0, bytes:0 };
+    const available = queue && !queue.unavailable;
+    const online = info.enabled===false ? '已暂停' : info.paired===false ? '待授权'
+      : info.online==null ? '' : info.online ? '在线' : '离线';
+    const report = info.reported_at || d.source?.at_text;
+    const push = info.sent!=null ? size(info.sent,info.sent_bytes)
+      : report ? '已上报' : pending.files ? '已到达 NAS' : '暂无回执';
+    const processing = job.running && job.last_run?.status === 'running';
+    const waiting = !queue ? '统计中' : queue.unavailable ? '目录不可用'
+      : queue.incomplete ? '统计不完整' : pending.quarantined ? `${pending.quarantined} 个隔离`
+      : pending.failed ? `${pending.failed} 个失败` : pending.files ? (processing?'计划执行中':job.running?'已排队':!job.enabled?'定时已暂停':'等待上传')
+      : d.files ? '队列已清空' : '等待推送';
+    const warning = queue?.unavailable || queue?.incomplete || pending.failed;
+    const local = d.source ? '本地 ' + fmtBytes(d.source.bytes) : '本地未上报';
+    const comparison = d.source ? size(d.source.files,d.source.bytes) + ' · ' + capacityDiff(d.source.bytes,d.bytes) : local;
+    const cloud = size(d.files,d.bytes);
+    const nas = available ? size(pending.files,pending.bytes) : '—';
+    // 两端可能包含同一文件的不同版本，条形图仅表示容量分布。
+    const total = pending.bytes + d.bytes;
+    const bar = available && !queue.incomplete && total ? capacityBar([
+      {name:'fnOS 待上传',detail:nas,weight:pending.bytes,basis:'容量'},
+      {name:'115 已备份',detail:cloud,weight:d.bytes,basis:'容量',cloud:true},
+    ].filter(v=>v.weight),null,null,d.name+' · 中转与云端容量分布',true) : '';
+    return `<div class="transfer-line">
+      <div class="transfer-name"><strong>${esc(d.name || '根目录文件')}</strong> <small>${online}</small>
+        <small title="${esc(comparison)}">${esc(local)}</small></div>
+      <div data-caption="设备 → fnOS" class="${info.failed?'transfer-error':''}">${esc(push)}
+        <small>${esc(report || '—')}</small>${info.failed?`<small class="transfer-error">${info.failed} 个目录推送失败</small>`:''}</div>
+      <div data-caption="fnOS 待上传">${nas}
+        <small class="${warning?'transfer-error':''}">${waiting}</small></div>
+      <div data-caption="115 已备份">${cloud}
+        <small>${esc(info.uploaded_at || (d.files?'已有索引':'尚无上传记录'))}</small></div>
+      ${bar?`<div class="transfer-scale">${bar}</div>`:''}
+    </div>`;
+  }
+  return `<section class="transfers">
+    <div class="dashboard-heading"><h2>设备传输</h2><a href="#runs">推送与上传记录 →</a></div>
+    ${plans.map(job=>{
+      const rows = [...job.devices];
+      const known = new Set(rows.map(d=>d.name));
+      for (const name of Object.keys(job.inbox?.devices || {})) {
+        if (!known.has(name)) rows.push({name,files:0,bytes:0});
+      }
+      const busy = job.running || S.busy['run-'+job.id];
+      const activeLabel = job.last_run?.status==='running'?'计划执行中':'已排队';
+      const next = !job.enabled ? '定时已暂停' : job.next_run ? '下次 '+job.next_run : '仅手动';
+      return `<div class="transfer-plan">
+        <div class="transfer-head">
+          <strong>${esc(job.name)}</strong><small>${esc(next)}</small>
+          <button class="small primary" data-act="run-job" data-upload="1" data-id="${job.id}"
+            title="立即执行整个 NAS 上传计划，处理所有设备的中转文件" ${busy?'disabled':''}>${busy?(job.running?activeLabel:'提交中'):'立即上传'}</button>
+        </div>
+        ${!rows.length && job.inbox?.unavailable ? '<p class="hint transfer-error">中转目录不可用，请检查挂载与权限。</p>' :
+          rows.length ? `<div class="transfer-columns"><span>设备</span><span>设备 → fnOS · 最近推送</span><span>fnOS 待上传</span><span>115 已备份</span></div>
+          ${rows.map(d=>row(job,d)).join('')}` : '<p class="hint">暂无设备投递。</p>'}
+        <div class="transfer-foot"><span>fnOS → 115 · 上传计划内全部设备 · 云端按索引统计</span>
+          <span>${job.inbox?.at?'中转统计 '+esc(job.inbox.at):job.waiting_for_push?'等待设备推送':'正在统计中转目录'}</span></div>
+      </div>`;
+    }).join('')}</section>`;
 }
 
 function localCapacity(jobs) {
@@ -862,7 +915,7 @@ function viewDashboard() {
     </div>`;
   const capacity = S.overview ? `
     <section class="capacity-rows"><h2>容量分布</h2>
-      ${localCapacity(jobs)}${deviceCapacity(jobs)}${mysqlCapacity(jobs)}
+      ${localCapacity(jobs)}${mysqlCapacity(jobs)}
     </section>` : '';
 
   if (!jobs.length) {
@@ -895,7 +948,7 @@ function viewDashboard() {
       </div></td>
     </tr>`;
   }).join('');
-  return cards + capacity + `<section class="dashboard-jobs">
+  return cards + deviceTransfers(jobs) + capacity + `<section class="dashboard-jobs">
     <div class="dashboard-heading"><h2>最近任务</h2><a href="#jobs">管理任务 →</a></div>
     <div class="table-wrap"><table><thead><tr><th>任务</th><th>状态</th><th>上次运行</th><th>上次上传</th><th>下次</th><th></th></tr></thead>
     <tbody>${rows}</tbody></table></div></section>`;
@@ -1845,7 +1898,7 @@ async function refreshDashboardIfActive() {
   if (!S.csrf || S.view !== 'dashboard' || document.hidden || S.busy.overview || S.busy.refresh) return;
   S.busy.overview = true;
   try {
-    const ov = await api('/overview');
+    const ov = await api('/overview?transfers=true');
     if (S.view === 'dashboard' && JSON.stringify(ov) !== JSON.stringify(S.overview)) {
       S.overview = ov;
       render();
@@ -3254,6 +3307,7 @@ const actions = {
   async tab(elm) {
     snapshotForms();
     S.view = elm.dataset.view;
+    if (S.view === 'dashboard') await refreshDashboardIfActive();
     if (S.view === 'devices' || S.view === 'jobs') {
       S.deviceId = S.deviceEdit = null;
       try { await loadAll(); } catch(e) { toast(e.message,true); }
@@ -3308,11 +3362,14 @@ const actions = {
     const id = elm.dataset.id;
     const key = 'run-' + id;
     if (S.busy[key]) return;
+    const upload = elm.dataset.upload;
+    if (upload && S.overview?.cooldown_until && !confirm('当前处于风控冷却期，仍要手动运行整个上传计划吗？')) return;
     S.busy[key] = true;
+    elm.disabled = true;
     snapshotForms();
     try {
       await api(`/jobs/${id}/run`, 'POST');
-      toast('已加入队列');
+      toast(upload ? 'NAS 上传计划已加入队列' : '已加入队列');
       await loadAll();
     } catch (e) { toast(e.message, true); }
     finally { S.busy[key] = false; render(); }
@@ -4753,6 +4810,7 @@ window.addEventListener('hashchange', async () => {
   if (!view || view === S.view) return;
   snapshotForms();
   S.view = view;
+  if (view === 'dashboard') await refreshDashboardIfActive();
   if (view === 'devices') { S.deviceId = S.deviceEdit = null; await loadAll(); }
   if (view === 'runs') await loadRuns();
   if (view === 'inbound') await loadInbound();

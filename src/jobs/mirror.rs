@@ -1121,7 +1121,7 @@ fn prune_empty_dirs(ctx: &RunCtx, root: &Path) {
     }
 }
 
-fn compile(patterns: &[String]) -> Result<GlobSet, String> {
+pub(crate) fn compile(patterns: &[String]) -> Result<GlobSet, String> {
     let mut b = GlobSetBuilder::new();
     for p in patterns {
         let glob = Glob::new(p).map_err(|e| format!("规则 {p} 不合法: {e}"))?;

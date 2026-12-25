@@ -27,6 +27,7 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub sealer: Arc<Sealer>,
     pub runner: Runner,
+    pub transfers: api::transfers::Cache,
     pub config: Config,
     /// 首次启动的设置码（没配置管理员密码时才有）
     pub setup_code: Option<String>,
@@ -76,7 +77,11 @@ async fn security_headers(req: Request<Body>, next: Next) -> Response {
 pub fn router(state: Arc<AppState>) -> Router {
     let protected = Router::new()
         .route("/api/mac-shortcut", get(|| async {
-            include_bytes!("../../scripts/client-push/QuantumArk.shortcut").as_slice()
+            // 直接访问下载地址时没有网页链接的 download 属性，需保留 macOS 识别的扩展名。
+            (
+                [(header::CONTENT_DISPOSITION, "attachment; filename=\"QuantumArk.shortcut\"")],
+                include_bytes!("../../scripts/client-push/QuantumArk.shortcut").as_slice(),
+            )
         }))
         .route("/api/mac-command", get(|| async {
             include_str!("../../scripts/client-push/mac-shortcut.zsh")

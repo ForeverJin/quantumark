@@ -88,14 +88,36 @@ pub(super) fn add_sources(
     s: &AppState,
     job: i64,
     sources: &mut std::collections::BTreeMap<String, Value>,
+    details: &mut transfers::Details,
 ) -> ApiResult<()> {
-    for d in s
-        .store
-        .managed(None)?
-        .into_iter()
-        .filter(|d| d.job == job && d.secret.is_some())
-    {
+    for d in s.store.managed(None)?.into_iter().filter(|d| d.job == job) {
         let p = Profile::read(s, &d)?;
+        let info = details.entry(d.name.clone()).or_default();
+        info["online"] = json!(d.seen.is_some_and(|at| now() - at < 900));
+        info["enabled"] = json!(p.enabled);
+        info["paired"] = json!(d.secret.is_some());
+        info["failed"] = json!(
+            p.folders
+                .iter()
+                .filter(|f| f.enabled && f.ok == Some(false))
+                .count()
+        );
+        // 一次批量回执可能只包含部分目录，不把累计扫描量当成本次发送量。
+        if let Some(last) = p.folders.iter().filter_map(|f| f.last).max() {
+            let batch: Vec<_> = p
+                .folders
+                .iter()
+                .filter(|f| f.last == Some(last))
+                .filter_map(|f| f.history.first())
+                .collect();
+            let sum = |key: &str| batch.iter().map(|r| r[key].as_u64()).sum::<Option<u64>>();
+            info["reported_at"] = json!(fmt_ts(last));
+            info["sent"] = json!(sum("sent"));
+            info["sent_bytes"] = json!(sum("sent_bytes"));
+        }
+        if d.secret.is_none() {
+            continue;
+        }
         sources.remove(&d.name);
         if !p.folders.is_empty() && p.folders.iter().all(|f| f.bytes.is_some()) {
             let bytes: i64 = p.folders.iter().filter_map(|f| f.bytes).sum();
@@ -528,6 +550,7 @@ pub async fn sync(
             return Err(conflict);
         }
         let mut seen = std::collections::HashSet::new();
+        let reported_at = now();
         for r in results {
             if !seen.insert(r.id.clone()) {
                 return Err(conflict);
@@ -546,11 +569,11 @@ pub async fn sync(
             {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            f.last = Some(now());
+            f.last = Some(reported_at);
             f.ok = Some(r.ok);
             f.history.insert(
                 0,
-                json!({"at":fmt_ts(now()),"ok":r.ok,"bytes":r.bytes,"files":r.files,
+                json!({"at":fmt_ts(reported_at),"ok":r.ok,"bytes":r.bytes,"files":r.files,
                        "sent":r.sent,"sent_bytes":r.sent_bytes}),
             );
             f.history.truncate(20);

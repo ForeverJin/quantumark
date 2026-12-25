@@ -206,6 +206,22 @@ pub fn scan_local(
     cancel: &AtomicBool,
     is_inbound: bool,
 ) -> Result<ScanResult, String> {
+    let mut files = Vec::new();
+    let mut out = walk_local(root, include, exclude, cancel, is_inbound, |f| files.push(f))?;
+    files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    out.files = files;
+    Ok(out)
+}
+
+// 仪表盘只累计数量与字节，复用相同的过滤规则，不必保存和排序所有文件路径。
+pub(crate) fn walk_local(
+    root: &Path,
+    include: &GlobSet,
+    exclude: &GlobSet,
+    cancel: &AtomicBool,
+    is_inbound: bool,
+    mut visit: impl FnMut(LocalFile),
+) -> Result<ScanResult, String> {
     if !root.is_dir() {
         return Err(format!("源目录不存在或不是目录: {}", root.display()));
     }
@@ -302,7 +318,7 @@ pub fn scan_local(
                 continue;
             }
             let mtime_ns = mtime_ns(&meta);
-            out.files.push(LocalFile {
+            visit(LocalFile {
                 rel,
                 size: meta.len() as i64,
                 mtime_ns,
@@ -310,7 +326,6 @@ pub fn scan_local(
             });
         }
     }
-    out.files.sort_by(|a, b| a.rel.cmp(&b.rel));
     Ok(out)
 }
 

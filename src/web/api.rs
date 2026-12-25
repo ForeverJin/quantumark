@@ -1,5 +1,6 @@
 pub mod devices;
 pub mod open;
+pub mod transfers;
 // JSON 接口实现。
 
 use std::sync::Arc;
@@ -192,7 +193,16 @@ pub async fn change_password(
 
 // ---------- 概览 ----------
 
-pub async fn overview(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+#[derive(Deserialize)]
+pub struct OverviewQuery {
+    #[serde(default)]
+    transfers: bool,
+}
+
+pub async fn overview(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<OverviewQuery>,
+) -> ApiResult<Json<Value>> {
     let jobs = state.store.list_jobs()?;
     let destinations = state.store.list_destinations()?;
     let mut job_views = Vec::new();
@@ -246,8 +256,13 @@ pub async fn overview(State(state): State<Arc<AppState>>) -> ApiResult<Json<Valu
             }
         }
         if job.kind == "mirror" {
-            if inbound_options(job).is_ok() {
-                view["devices"] = json!(device_usage(&state, job.id)?);
+            if let Ok(opts) = inbound_options(job) {
+                let mut details = std::collections::BTreeMap::new();
+                view["devices"] = json!(device_usage(&state, job.id, &mut details)?);
+                if query.transfers {
+                    view["inbox"] = state.transfers.snapshot(&state.store, job, opts, &view, &details);
+                    view["transfer"] = json!(details);
+                }
             } else {
                 let (files, bytes) = state.store.mirror_usage(job.id)?;
                 let latest = state.store.last_success_stats(job.id)?;
@@ -1466,20 +1481,21 @@ fn fmt_ts_opt(ts: Option<i64>) -> Option<String> {
     ts.map(fmt_ts)
 }
 
-fn device_usage(state: &AppState, id: i64) -> ApiResult<Vec<Value>> {
+fn device_usage(state: &AppState, id: i64, details: &mut transfers::Details) -> ApiResult<Vec<Value>> {
     let store = &state.store;
     let mut usage = store.inbound_usage(id)?;
     // 已登记但尚未上传的设备也计入总数，恢复回填的索引可独立参与统计。
     let mut sources = std::collections::BTreeMap::new();
     for d in store.list_inbound_devices(id)? {
         usage.entry(d.name.clone()).or_default();
+        details.insert(d.name.clone(), json!({"uploaded_at":fmt_ts_opt(d.last_success_at)}));
         if let (Some(bytes), Some(files), Some(at)) = (d.source_bytes, d.source_files, d.source_at_ns) {
             sources.insert(d.name, json!({
                 "bytes": bytes, "files": files, "at_text": fmt_ts(at / 1_000_000_000),
             }));
         }
     }
-    devices::add_sources(state, id, &mut sources)?;
+    devices::add_sources(state, id, &mut sources, details)?;
     Ok(usage.into_iter().map(|(name, (files, bytes))| {
         json!({ "name": name, "files": files, "bytes": bytes, "source": sources.get(&name) })
     }).collect())
@@ -3093,6 +3109,7 @@ mod tests {
             sealer: sealer.clone(),
             runner,
             config,
+            transfers: Default::default(),
             setup_code: None,
         };
         let dest_id = store

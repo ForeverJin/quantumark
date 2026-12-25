@@ -52,12 +52,14 @@ pub fn decode_cursor(cursor: &str) -> Option<(i64, String)> {
     Some((ts.parse().ok()?, rel.to_string()))
 }
 
+pub fn is_partial(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    PARTIAL_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix))
+}
+
 /// 这个文件是否应该在本轮跳过（返回原因给日志用）。
 pub fn skip_reason(f: &LocalFile, now_s: i64) -> Option<&'static str> {
-    if PARTIAL_SUFFIXES
-        .iter()
-        .any(|suffix| f.rel.to_ascii_lowercase().ends_with(suffix))
-    {
+    if is_partial(&f.rel) {
         return Some("客户端半成品（.part/.tmp）");
     }
     // 负年龄（客户端时钟偏快、mtime 在未来）按「已落定」放行：

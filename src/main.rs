@@ -105,6 +105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sealer,
         runner,
         config: cfg.clone(),
+        transfers: Default::default(),
         setup_code,
     });
 

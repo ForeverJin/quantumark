@@ -569,7 +569,7 @@ async fn capacity(State(s): State<Arc<AppState>>, Extension(k): Extension<Access
         };
         let mut item = json!({"id":id,"name":job.name});
         if let Grant::Device { device, .. } = &k.grant {
-            item["device"] = device_usage(&s, id)?
+            item["device"] = device_usage(&s, id, &mut Default::default())?
                 .into_iter()
                 .find(|d| d["name"] == *device)
                 .unwrap_or(Value::Null);

@@ -182,6 +182,61 @@ class OpenApi(unittest.TestCase):
         self.db.commit()
         check(False)
 
+    def test_mac_shortcut_download(self):
+        path = "/api/mac-shortcut"
+        self.call("GET", path, {}, status=401)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(conn.close)
+        conn.request("GET", path, headers=self.admin)
+        res = conn.getresponse()
+        self.assertEqual(res.status, 200)
+        self.assertEqual(res.headers.get_content_disposition(), "attachment")
+        self.assertEqual(res.headers.get_filename(), "QuantumArk.shortcut")
+        shortcut = Path(__file__).parent / "client-push" / "QuantumArk.shortcut"
+        self.assertEqual(res.read(), shortcut.read_bytes())
+
+    def test_dashboard_transfers(self):
+        job = self.call("POST", "/api/inbound", self.admin,
+                        dict(name="family", destination_id=1, remote_dir="/backup"))["id"]
+        self.call("POST", "/api/devices", self.admin,
+                  dict(name="pc", job=job, platform="windows", schedule="manual"))
+        url = "/api/overview?transfers=true"
+        self.call("GET", url, {}, status=401)
+        def overview():
+            for _ in range(80):
+                row = self.call("GET", url, self.admin)["jobs"][0]
+                if row["inbox"] is not None:
+                    return row
+                time.sleep(.05)
+            self.fail("未取得中转统计")
+
+        queue = self.root / "inbox" / "family"
+        pc = queue / "pc"
+        pc.mkdir(parents=True)
+        (pc / "new").write_bytes(b"abc")
+        for name in ["a.tmp", "a.PART", ".qm-delete", "a.qm-managed.py", ".qm-capacity-v1-1-321-2.tmp"]:
+            (pc / name).touch()
+        (pc / "link").symlink_to(pc / "new")
+        (queue / "mac").mkdir()
+        (queue / "mac" / "data").write_bytes(b"hi")
+        self.db.execute("INSERT INTO files VALUES(?, 'pc/old', 12, 0, NULL, '/backup/pc/old', 1)", (job,))
+        self.db.execute("UPDATE inbound_devices SET last_success_at=10 WHERE job_id=?", (job,))
+        self.db.execute("INSERT INTO inbound_failures(job_id,rel,attempts,quarantined,last_size,last_mtime_ns,first_failed_at,last_failed_at,last_error) VALUES(?, 'pc/new', 3, 1, 3, ?, 1, 2, 'test')",
+                        (job, (pc / "new").stat().st_mtime_ns))
+        self.db.commit()
+        row = overview()
+        pending = row["inbox"]["devices"]
+        self.assertEqual(pending["pc"], dict(files=1, bytes=3, failed=1, quarantined=1))
+        self.assertEqual(pending["mac"]["bytes"], 2)
+        self.assertEqual(row["devices"][0]["bytes"], 12)
+        self.assertTrue(row["transfer"]["pc"]["uploaded_at"])
+        self.assertTrue((pc / ".qm-delete").exists())
+        self.assertNotIn("inbox", self.call("GET", "/api/overview", self.admin)["jobs"][0])
+        queue.rename(self.root / "moved")
+        self.db.execute("INSERT INTO runs(job_id, trigger, status, started_at) VALUES(?, 'manual','failed',1)", (job,))
+        self.db.commit()
+        self.assertTrue(overview()["inbox"]["unavailable"])
+
     def test_mac_manual(self):
         plan = self.call("POST", "/api/inbound", self.admin,
                          dict(name="family", destination_id=1, remote_dir="/backup"))
@@ -222,6 +277,8 @@ class OpenApi(unittest.TestCase):
         self.call("POST", sync, auth, dict(manual=True, revision=revision, results=[report]))
         row = self.call("GET", "/api/devices", self.admin)["items"][0]["folders"][1]["history"][0]
         self.assertEqual((row["bytes"], row["files"], row["sent_bytes"], row["sent"]), (30, 4, 8, 1))
+        stats = self.call("GET", "/api/overview?transfers=true", self.admin)["jobs"][0]["transfer"]["mac"]
+        self.assertEqual((stats["sent"], stats["sent_bytes"]), (1, 8))
         post("toggle")
         self.assertFalse(poll()["folders"])
         post("revoke")
