@@ -1,3 +1,41 @@
+def mac_schedule(path, domain, minutes, remove):
+    import shlex
+
+    # macOS identifies a legacy background item by its executable name.
+    launcher = folder / "QuantumArk 备份"
+    if remove:
+        service = domain + "/" + name
+        if subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0:
+            subprocess.run(["launchctl", "bootout", service], check=True)
+        path.unlink(missing_ok=True)
+        launcher.unlink(missing_ok=True)
+        return
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    command = shlex.join([sys.executable, "-I", str(runner), "--poll"])
+    job = dict(Label=name, RunAtLoad=True, ProgramArguments=[str(launcher)],
+               StartCalendarInterval=[{"Minute": m} for m in range(0, 60, minutes)])
+    # Publish complete files exclusively. Roll back only files created here.
+    with tempfile.TemporaryDirectory(dir=folder) as staging:
+        temp = Path(staging) / launcher.name
+        temp.write_text("#!/bin/sh\nexec " + command + "\n")
+        temp.chmod(0o700)
+        os.link(temp, launcher)
+    try:
+        with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+            plist = Path(staging) / path.name
+            plist.write_bytes(plistlib.dumps(job))
+            os.link(plist, path)
+        try:
+            subprocess.run(["launchctl", "bootstrap", domain, str(path)], check=True)
+        except Exception:
+            path.unlink()
+            raise
+    except Exception:
+        launcher.unlink()
+        raise
+
+
 # 仅注入受管 Mac 脚本。AppleScript 参数始终作为数据传递。
 def apple(script, *values, timeout=None):
     result = subprocess.run(["/usr/bin/osascript", "-e", "on run argv\n" + script + "\nend run",
@@ -9,7 +47,7 @@ def apple(script, *values, timeout=None):
     return result.stdout.strip()
 
 
-def choose(prompt, options, multiple=False):
+def choose(prompt, options, multiple=False, default=False):
     script = """
     set choices to items 2 thru -1 of argv
     set picked to choose from list choices with title "QuantumArk" with prompt (item 1 of argv)
@@ -19,68 +57,273 @@ def choose(prompt, options, multiple=False):
     """
     if multiple:
         script = script.replace("of argv)\n", "of argv) with multiple selections allowed\n")
+    if default:
+        script = script.replace("of argv)\n", "of argv) default items {item 1 of choices}\n")
     picked = apple(script, prompt, *options)
     if not picked:
         raise SystemExit(0)
     return picked.splitlines()
 
 
-def mac_setup():
-    if runner.exists():
-        raise RuntimeError("已有安装，请先用原脚本卸载")
-    target = config.get("smb")
-    share = ("smb://" + target["host"] + config["mount"][len("/Volumes"):]) if target else config["mount"]
-    prompt = ("设备 " + config["device"] + "\n目标 " + share + "\n允许备份以下目录及子目录\n"
-              + "\n".join("/" + root for root in config["roots"]))
-    mode = choose(prompt, ["仅使用快捷指令", "快捷指令和定时任务（每 5 分钟检查）"])[0]
-    os.umask(0o077)
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if any(Path("/", root).resolve() in runner.resolve().parents for root in config["roots"]):
-        raise RuntimeError("授权范围包含设备脚本，请改选具体的备份子目录")
-    with runner.open("xb") as out:
-        out.write(Path(__file__).read_bytes())
-    if mode.startswith("快捷指令和"):
-        try:
-            schedule(False)
-        except Exception:
-            runner.unlink()
-            raise
+def keychain(account, secret=None, remove=False):
+    """Use Security.framework directly: no secrets in process arguments."""
+    import ctypes as c
+    sec = c.CDLL("/System/Library/Frameworks/Security.framework/Security")
+    sec.SecKeychainSetUserInteractionAllowed(False)
+    service = b"QuantumArk"
+    user = account.encode()
+    key = (None, len(service), service, len(user), user)
+    length, data, item = c.c_uint(), c.c_void_p(), c.c_void_p()
+    status = sec.SecKeychainFindGenericPassword(*key, c.byref(length), c.byref(data), c.byref(item))
+    if status == 0:
+        value = c.string_at(data, length.value).decode()
+        sec.SecKeychainItemFreeContent(None, data)
+        if remove:
+            status = sec.SecKeychainItemDelete(item)
+        elif secret:
+            status = sec.SecKeychainItemModifyAttributesAndData(item, None, len(secret), secret.encode())
+        else:
+            return value
+    elif status == -25300:
+        if remove:
+            return
+        if secret:
+            status = sec.SecKeychainAddGenericPassword(*key, len(secret), secret.encode(), None)
+    if status:
+        raise RuntimeError("无法访问登录钥匙串，请解锁并用安装时的 Python 重新授权")
+
+
+def mac_pair():
+    url, _ = embedded_pair()
+    return url, keychain(url)
+
+
+def mounts():
+    from urllib.parse import unquote
+    listing = subprocess.check_output(["/sbin/mount", "-t", "smbfs"], text=True, timeout=8)
+    for line in listing.splitlines():
+        remote, sep, local = line.partition(" on /Volumes/")
+        if not sep:
+            continue
+        host, _, share = remote[2:].partition("/")
+        yield host.rsplit("@", 1)[-1], unquote(share), Path("/Volumes") / local.rsplit(" (", 1)[0]
+
+
+def smb_identity():
+    smb = config["smb"]
+    return "smb://" + smb["host"] + "/" + smb["share"] + config["suffix"]
+
+
+def mounted_target(probe=False):
+    import unicodedata
+    def normal(value):
+        return unicodedata.normalize("NFC", value).casefold()
+
+    smb = config["smb"]
+    for host, share, volume in mounts():
+        if normal(host) == normal(smb["host"]) and normal(share) == normal(smb["share"]):
+            dest = Path(str(volume) + config["suffix"])
+            if probe:
+                try:
+                    subprocess.run(["/usr/bin/stat", "-f", "%d", str(dest)], timeout=8,
+                                   capture_output=True, check=True)
+                except subprocess.SubprocessError:
+                    continue
+            return dest
+
+
+def verify_mount(dest):
+    if (mounted_target(probe=True) != dest or dest.resolve(strict=True) != dest
+            or dest.stat().st_dev != Path(*dest.parts[:3]).stat().st_dev
+            or dest.stat().st_dev == Path("/Volumes").stat().st_dev):
+        raise RuntimeError("SMB 挂载已变化，停止写入")
 
 
 def mac_mount(interactive):
-    from urllib.parse import quote, unquote
-    import unicodedata
+    from urllib.parse import quote
     smb = config["smb"]
-    volume = Path("/Volumes") / smb["share"]
-    if not os.path.ismount(volume) and interactive:
+    dest = mounted_target(probe=True)
+    if not dest:
         url = "smb://" + smb["host"] + "/" + quote(smb["share"], safe="")
-        apple("mount volume (item 1 of argv)", url, timeout=60)
-    if not os.path.ismount(volume):
-        raise RuntimeError("共享未连接，请在快捷指令中手动推送一次")
-    # 防止同名本地目录或另一台 NAS 的同名共享被当成目标。
-    def normalize(value):
-        return unicodedata.normalize("NFC", value).casefold()
+        if interactive:
+            apple("mount volume (item 1 of argv)", url, timeout=60)
+        else:
+            script = """
+            ObjC.import('NetFS')
+            function run(argv) {
+                const opts = $.NSMutableDictionary.alloc.init
+                opts.setObjectForKey($('NoUI'), $('UIOption'))
+                return $.NetFSMountURLSync($.NSURL.URLWithString(argv[0]), null, null, null,
+                                          opts, null, Ref())
+            }"""
+            subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", script, url],
+                           capture_output=True, timeout=30)
+        dest = mounted_target(probe=True)
+    if not dest:
+        if mounted_target():
+            raise RuntimeError("SMB 子目录不存在或连接失效，请检查 Finder 挂载")
+        raise RuntimeError("SMB 未连接，请在 Finder 连接共享并保存密码")
+    try:
+        verify_mount(dest)
+        if not os.access(dest, os.W_OK | os.X_OK):
+            raise PermissionError
+    except OSError:
+        raise RuntimeError("中转目录不可写或挂载已失效，请在 Finder 检查共享和权限")
+    return dest
 
-    listing = subprocess.check_output(["/sbin/mount", "-t", "smbfs"], text=True)
-    for line in listing.splitlines():
-        remote, sep, local = line.partition(" on ")
-        if not sep or normalize(local.rsplit(" (", 1)[0]) != normalize(str(volume)):
-            continue
-        host, _, share = remote.lstrip("/").partition("/")
-        if (normalize(host.rsplit("@", 1)[-1]) == normalize(smb["host"])
-                and normalize(unquote(share)) == normalize(smb["share"])):
-            target = Path(config["mount"])
-            if target.is_dir() and target.resolve() == target:
-                return
-    raise RuntimeError("共享地址与挂载位置不一致，请核对 Finder 中的服务器、共享及子目录")
+
+def mac_setup():
+    url, token, *preferred = embedded_pair()
+    if not token:
+        raise RuntimeError("请重新下载设备脚本")
+    if any(Path("/", root).resolve() in runner.resolve().parents for root in config["roots"]):
+        raise RuntimeError("授权范围包含安装目录，请选择具体的备份子目录")
+    mount = Path(config["mount"])
+    if not config.get("smb"):
+        for host, share, volume in mounts():
+            if volume == mount or volume in mount.parents:
+                config["smb"] = dict(host=host, share=share)
+                break
+        else:
+            raise RuntimeError("请先在 Finder 挂载指定的 SMB 共享")
+    config["suffix"] = "".join("/" + part for part in mount.parts[3:])
+    modes = ["仅手动", "仅自动", "自动和手动"]
+    prompt = ("设备 " + config["device"] + "\n服务 " + url + "\n目标 " + smb_identity()
+              + "\n允许以下目录及子目录\n" + "\n".join("/" + root for root in config["roots"]))
+    if preferred and preferred[0] in modes:
+        modes.remove(preferred[0])
+        modes.insert(0, preferred[0])
+    mode = choose(prompt, modes, default=True)[0]
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if any(Path("/", root).resolve() in Path(__file__).resolve().parents for root in config["roots"]):
+        raise RuntimeError("请将下载文件移到授权目录之外，再运行快捷指令")
+    if runner.exists():
+        raise RuntimeError("请先在原快捷指令的备份状态中卸载旧脚本")
+    source = Path(__file__).read_text()
+    source = source.replace(encoded_config, json.dumps(config).encode().hex(), 1)
+    source = source.replace(encoded_pair, json.dumps([url, None]).encode().hex(), 1)
+    if encoded_pair in source or token.encode().hex() in source:
+        raise RuntimeError("安装文件格式错误")
+    # Publish a complete file exclusively, without replacing an existing installation.
+    with tempfile.NamedTemporaryFile(dir=folder, mode="w", delete=False) as out:
+        temp = Path(out.name)
+        out.write(source)
+    try:
+        os.link(temp, runner)
+    finally:
+        temp.unlink()
+    try:
+        keychain(url, token)
+        if mode != "仅手动":
+            schedule(False)
+    except Exception:
+        runner.unlink()
+        keychain(url, remove=True)
+        raise
+    return mode
+
+
+def notify(title, message):
+    try:
+        apple('display notification (item 2 of argv) with title (item 1 of argv)',
+              "QuantumArk · " + title, message, timeout=8)
+    except (RuntimeError, subprocess.SubprocessError):
+        pass
+
+
+def record(message):
+    import time
+    path = folder / "status.log"
+    if path.exists() and path.stat().st_size > 65536:
+        path.replace(folder / "previous.log")
+    with path.open("a") as out:
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), message.replace("\n", " "), file=out)
+
+
+def byte_size(size):
+    for unit in ("字节", "KB", "MB", "GB", "TB"):
+        if size < 1000 or unit == "TB":
+            return f"{size} 字节" if unit == "字节" else f"{size:.2f} {unit}"
+        size /= 1000
+
+
+def mac_summary(results, manual):
+    passed = sum(r["ok"] for r in results)
+    if passed != len(results):
+        raise RuntimeError(f"成功 {passed}/{len(results)} 个目录，请检查目录授权、文件权限和共享")
+
+    def total(key):
+        return sum(r[key] for r in results)
+
+    summary = (f"已检查 {passed} 个目录，扫描 {total('files')} 个文件（{byte_size(total('bytes'))}）\n"
+               f"实际推送 {total('sent')} 个文件，{byte_size(total('sent_bytes'))}")
+    record(summary)
+    if manual:
+        notify("推送完成", summary + ("\n已投递至 NAS，等待上传云端" if total("sent") else "\n没有新增或修改的文件"))
+
+
+def mac_remove():
+    schedule(True)
+    keychain(embedded_pair()[0], remove=True)
+    runner.unlink(missing_ok=True)
+    for filename in ("status.log", "previous.log", "error"):
+        (folder / filename).unlink(missing_ok=True)
 
 
 def mac_shortcut():
     if runner.resolve() != Path(__file__).resolve():
-        mac_setup()
-    action = choose(config["device"], ["立即推送全部", "选择目录推送", "查看运行记录", "打开设备管理"])[0]
-    if action in ("查看运行记录", "打开设备管理"):
-        base = pair()[0].split("/api/device-sync/")[0]
+        if mac_setup() == "仅自动":
+            return 0
+        return subprocess.call([sys.executable, "-I", str(runner), "--shortcut"])
+    action = choose(config["device"], ["立即备份全部目录", "选择目录备份", "查看备份状态",
+                                       "查看运行记录", "打开 QuantumArk 管理页面", "取消"])[0]
+    if action == "取消":
+        return 0
+    if action == "查看备份状态":
+        path = folder / "status.log"
+        lines = path.read_text().splitlines() if path.exists() else []
+        last = lines[-1] if lines else "暂无推送记录"
+        auto = (Path.home() / "Library/LaunchAgents" / (name + ".plist")).exists()
+        options = ["返回", "停止定时任务" if auto else "启用定时任务", "卸载或重新授权"]
+        selected = choose(("自动 · 每 5 分钟检查" if auto else "仅手动") + "\n" + last, options)[0]
+        if selected == options[1]:
+            schedule(auto)
+        elif selected == options[2]:
+            apple('display dialog "卸载脚本和本机密钥？重新授权时请再次运行快捷指令选择新脚本。" buttons {"取消", "卸载"} cancel button "取消"')
+            mac_remove()
+        return 0
+    if action in ("查看运行记录", "打开 QuantumArk 管理页面"):
+        base = embedded_pair()[0].split("/api/device-sync/")[0]
         subprocess.run(["/usr/bin/open", base + ("/#runs" if action == "查看运行记录" else "/#devices")], check=True)
         return 0
     return locked_push(action)
+
+
+def mac_main(args):
+    interactive = args.shortcut or args.install
+    try:
+        if interactive:
+            return mac_shortcut()
+        if runner.resolve() != Path(__file__).resolve():
+            raise RuntimeError("请使用快捷指令安装")
+        if args.uninstall:
+            mac_remove()
+        elif args.stop:
+            schedule(True)
+        else:
+            code = locked_push()
+            (folder / "error").unlink(missing_ok=True)
+            return code
+        return 0
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        message = str(error) if isinstance(error, RuntimeError) else "请检查 NAS 网络、设备密钥和系统访问权限"
+        if folder.exists():
+            record(message)
+        if interactive:
+            apple('display dialog (item 1 of argv) with title "QuantumArk" buttons {"好"}', message)
+        elif folder.exists():
+            marker = folder / "error"
+            if not marker.exists() or marker.read_text() != message:
+                marker.write_text(message)
+                notify("推送异常", message)
+        return 1

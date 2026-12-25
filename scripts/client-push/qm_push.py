@@ -178,7 +178,7 @@ def save_pending(base: str, pending: set[str]) -> None:
             pass
         return
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with open(tmp, "w", encoding="utf-8", opener=no_links) as f:
         json.dump(sorted(pending), f, ensure_ascii=False)
         f.flush()
         os.fsync(f.fileno())
@@ -254,8 +254,18 @@ def try_adopt(target: str, st: os.stat_result) -> str | None:
     return "size"
 
 
+def no_links(path, flags):
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0))
+
+
+def managed_open(path, flags):
+    # Darwin O_NOFOLLOW_ANY rejects symlinks in intermediate components too.
+    return os.open(path, flags | 0x20000000)
+
+
 def _copy_data(src: str, part: str, do_fsync: bool) -> None:
-    with open(src, "rb") as fin, open(part, "wb") as fout:
+    opener = managed_open if sys.platform == "darwin" and not os.path.isabs(part) else no_links
+    with open(src, "rb", opener=opener) as fin, open(part, "wb", opener=opener) as fout:
         while True:
             chunk = fin.read(COPY_BUFSIZE)
             if not chunk:
@@ -402,6 +412,9 @@ def main() -> int:
     ap.add_argument("--state-dir", default=default_state_dir(), help="已发送清单的存放目录")
     ap.add_argument("--queue", help="以 --dest 为共享根，自动建立指定队列子目录")
     ap.add_argument("--capacity-batch", type=Path, help=argparse.SUPPRESS)
+    ap.add_argument("--managed-stats", type=Path, help=argparse.SUPPRESS)
+    ap.add_argument("--smb-device", type=int, help=argparse.SUPPRESS)
+    ap.add_argument("--smb-identity", help=argparse.SUPPRESS)
     ap.add_argument("--capacity-count", type=int, default=1, help=argparse.SUPPRESS)
     ap.add_argument("--interval", type=int, default=0, help="每轮结束后等待的秒数，0 只执行一次")
     ap.add_argument("--receipt-config", help="设备专用回执配置文件，放在源目录和共享目录之外")
@@ -451,6 +464,8 @@ def push_once(args) -> int:
     dest = os.path.abspath(os.path.expanduser(args.dest))
     client = args.client.strip()
 
+    if args.smb_identity and os.path.realpath(src) != src:
+        fail("源目录包含符号链接")
     if not os.path.isdir(src):
         fail(f"源目录不存在或不是目录: {src}")
     if not os.path.isdir(dest):
@@ -483,7 +498,17 @@ def push_once(args) -> int:
     except ValueError:
         pass  # Windows 不同盘符
 
+    if args.smb_identity:
+        # Keep all writes relative to a live SMB cwd, even after a forced unmount.
+        if not args.queue or sys.platform != "darwin":
+            fail("需要 macOS SMB 共享和队列")
+        os.chdir(args.dest)
+        if os.stat(".").st_dev != args.smb_device or args.smb_device == os.stat("/Volumes").st_dev:
+            fail("共享已断开")
+        dest = queue
     base = os.path.join(dest, client, *subdir.split("/")) if subdir else os.path.join(dest, client)
+    if args.smb_identity and Path(base).resolve() != Path.cwd() / base:
+        fail("中转目录包含符号链接")
     try:
         mkdirs(base)
     except OSError as exc:
@@ -497,7 +522,8 @@ def push_once(args) -> int:
 
     # 清单按「目标共享 + 布局」分开存：换挂载点/换共享会被当成新目标重新全量推一次，
     # 不会出现“清单说已发送、但新的目标目录里其实没有文件”的情况。
-    layout = f"{dest}::{client}/{subdir}" if subdir else f"{dest}::{client}"
+    identity = os.path.join(args.smb_identity, queue) if args.smb_identity else dest
+    layout = f"{identity}::{client}/{subdir}" if subdir else f"{identity}::{client}"
     log(f"目标目录：{base}（并发 {args.jobs}）")
 
     manifest_path = os.path.join(state_abs, f"{client}.json")
@@ -665,6 +691,8 @@ def push_once(args) -> int:
 
     if not failed and not args.dry_run:
         try:
+            if args.managed_stats:
+                args.managed_stats.write_text(json.dumps(dict(sent=sent, sent_bytes=sent_bytes)))
             report_capacity(args, Path(dest) / client, source_bytes, total)
         except OSError as exc:
             log(f"警告：容量上报失败，已发送的文件不受影响：{exc}")

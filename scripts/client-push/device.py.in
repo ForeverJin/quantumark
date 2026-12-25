@@ -10,7 +10,9 @@ import subprocess
 import sys
 import tempfile
 
-config = json.loads(bytes.fromhex("__CONFIG__"))
+encoded_config = "__CONFIG__"
+encoded_pair = "__PAIR__"
+config = json.loads(bytes.fromhex(encoded_config))
 client = bytes.fromhex("__CLIENT__")
 name = "quantumark-" + config["key"]
 folder = Path.home() / ".local" / "share" / "quantumark" / name
@@ -22,6 +24,8 @@ def schedule(remove):
     if sys.platform == "darwin":
         path = Path.home() / "Library" / "LaunchAgents" / (name + ".plist")
         domain = "gui/" + str(os.getuid())
+        if config.get("platform") == "macos":
+            return mac_schedule(path, domain, minutes, remove)
         if remove:
             if not path.exists():
                 return
@@ -66,8 +70,8 @@ def schedule(remove):
             raise
 
 
-def pair():
-    return json.loads(bytes.fromhex("__PAIR__"))
+def embedded_pair():
+    return json.loads(bytes.fromhex(encoded_pair))
 
 
 # __MAC__
@@ -82,24 +86,39 @@ def locked_push(action=None):
             if action:
                 raise RuntimeError("已有推送正在进行，请稍后再试")
             return 0
-        return managed_push(action)
+        return managed_push(action, guard.fileno())
 
 
-def managed_push(action):
+def managed_push(action, lock_fd):
     import urllib.request
 
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args):
             return None
 
-    url, token = pair()
-    opener = urllib.request.build_opener(NoRedirect)
+    mac = config.get("platform") == "macos"
+    url, token = mac_pair() if mac else embedded_pair()
+    handlers = [NoRedirect]
+    if mac:
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
 
     def sync(payload):
         req = urllib.request.Request(url, json.dumps(payload).encode(), {
             "Authorization": "Bearer " + token, "Content-Type": "application/json"})
-        with opener.open(req, timeout=20) as resp:
-            return json.load(resp)
+        try:
+            with opener.open(req, timeout=20) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as error:
+            if not mac:
+                raise
+            if error.code == 401:
+                raise RuntimeError("设备授权已失效，请重新下载设备脚本")
+            raise RuntimeError("NAS 拒绝请求，请检查设备配置")
+        except OSError:
+            if not mac:
+                raise
+            raise RuntimeError("无法连接 QuantumArk，请检查网络和 NAS")
 
     results = []
     manual = bool(action)
@@ -109,17 +128,20 @@ def managed_push(action):
         if manual:
             raise RuntimeError("没有可推送目录，请检查设备和目录是否已启用")
         return 0
-    if action == "选择目录推送":
+    if action == "选择目录备份":
         options = [f"{n} · /{item['subdir']}" for n, item in enumerate(items, 1)]
         selected = choose("可多选目录", options, multiple=True)
         items = [item for item, option in zip(items, options) if option in selected]
         if not items:
             return 0
-    if config.get("smb"):
-        mac_mount(manual)
+    dest = config["mount"]
+    if mac:
+        dest = mac_mount(manual)
     elif not os.path.ismount(config["mount"]):
         raise RuntimeError("请先在 Finder 中挂载 SMB 共享")
     for item in items:
+        if mac and sync({"manual": manual})["revision"] != plan["revision"]:
+            raise RuntimeError("设备或目录配置已变更，已停止本轮推送")
         report = dict(id=item["id"], ok=False, bytes=0, files=0)
         results.append(report)
         sub = item["subdir"]
@@ -128,28 +150,33 @@ def managed_push(action):
         if (any(p in ("", ".", "..") for p in sub.split("/"))
                 or not any(sub == r or sub.startswith(r + "/") for r in config["roots"])
                 or src.resolve() != src or not src.is_dir()
+                or (mac and src.parts[:2] == ("/", "Volumes")
+                    and (len(src.parts) < 3 or not os.path.ismount(Path(*src.parts[:3]))))
                 or src in runner.resolve().parents or src in Path(__file__).resolve().parents
-                or Path(config["mount"]).resolve() in [src, *src.parents]):
+                or Path(dest).resolve() in [src, *src.parents]
+                or src in Path(dest).resolve().parents):
             print("目录不可访问或超出本机授权范围", file=sys.stderr)
             continue
         with tempfile.TemporaryDirectory() as batch:
             sizes = Path(batch) / "sizes"
-            result = subprocess.run([sys.executable, "-", "--src", str(src), "--subdir", sub,
-                "--dest", config["mount"], "--queue", config["queue"], "--client", config["device"],
+            stats = Path(batch) / "stats"
+            extra = ["--managed-stats", str(stats)]
+            if mac:
+                verify_mount(dest)
+                extra.extend(["--smb-identity", smb_identity(), "--smb-device", str(dest.stat().st_dev)])
+            result = subprocess.run([sys.executable, "-I", "-", "--src", str(src), "--subdir", sub,
+                "--dest", dest, *extra, "--queue", config["queue"], "--client", config["device"],
                 "--capacity-batch", str(sizes), "--capacity-count", "2",
-                *("--exclude-name=" + name for name in item["exclude"])], input=client)
+                *("--exclude-name=" + name for name in item["exclude"])], input=client,
+                pass_fds=(lock_fd,), stdout=subprocess.DEVNULL if mac else None)
             if result.returncode == 0 and sizes.exists():
                 size, files = map(int, sizes.read_text().split())
                 report.update(ok=True, bytes=size, files=files)
+                report.update(json.loads(stats.read_text()))
     if results:
         sync(dict(revision=plan["revision"], results=results, manual=manual))
-    if manual:
-        passed = sum(r["ok"] for r in results)
-        total = sum(r["files"] for r in results)
-        summary = f"完成 {passed}/{len(results)} 个目录，检查 {total} 个文件。"
-        if passed != len(results):
-            raise RuntimeError(summary + "部分目录失败，请查看推送记录")
-        apple('display notification (item 1 of argv) with title "QuantumArk"', summary + "云端结果请查看 NAS 上传计划。")
+    if mac:
+        mac_summary(results, manual)
     return int(any(not r["ok"] for r in results))
 
 
@@ -161,15 +188,14 @@ def main():
     mode.add_argument("--receipt-config", type=Path)
     mac = config.get("platform") == "macos" and sys.platform == "darwin"
     if mac:
-        mode.add_argument("--shortcut", action="store_true")
+        for option in ("--shortcut", "--poll", "--stop"):
+            mode.add_argument(option, action="store_true")
     args = parser.parse_args()
-    if mac and args.shortcut:
-        try:
-            return mac_shortcut()
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-            message = str(error) if isinstance(error, RuntimeError) else "操作失败，请检查 NAS 网络、设备授权与系统权限"
-            apple('display dialog (item 1 of argv) with title "QuantumArk" buttons {"好"}', message)
-            return 1
+    if config.get("platform") == "macos" and not mac:
+        sys.exit("此脚本只能在 macOS 上使用")
+    if mac:
+        os.umask(0o077)
+        return mac_main(args)
     if args.uninstall:
         schedule(True)
         if "roots" in config and runner.is_file() and runner.read_bytes() == Path(__file__).read_bytes():

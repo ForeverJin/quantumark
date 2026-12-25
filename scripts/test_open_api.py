@@ -18,7 +18,7 @@ class OpenApi(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.source = self.root / "app"
         (self.source / "photos").mkdir(parents=True)
         (self.root / "inbox").mkdir()
@@ -181,6 +181,51 @@ class OpenApi(unittest.TestCase):
         self.db.execute("UPDATE inbound_devices SET last_seen_at=1 WHERE name='pc'")
         self.db.commit()
         check(False)
+
+    def test_mac_manual(self):
+        plan = self.call("POST", "/api/inbound", self.admin,
+                         dict(name="family", destination_id=1, remote_dir="/backup"))
+        did = self.call("POST", "/api/devices", self.admin,
+                        dict(job=plan["id"], name="mac", platform="macos", schedule="manual"))["id"]
+        url = f"/api/devices/{did}"
+        sync = f"/api/device-sync/{did}"
+        token = secrets.token_hex(32)
+        auth = {"Authorization": "Bearer " + token}
+
+        def post(op, **kw):
+            return self.call("POST", url, self.admin, dict(op=op, **kw))
+
+        def poll():
+            return self.call("POST", sync, auth, dict(manual=True))
+
+        for name, schedule in [("文稿 1", ""), ("照片", "0 4 * * *")]:
+            post("save_folder", label=name, source="/Users/demo/" + name, schedule=schedule)
+        spec = dict(secret=token, roots=["/Users/demo"])
+        for mount in ["/vol3/docker", "smb://user:pass@nas/share", "smb://nas/share/../bad"]:
+            self.call("POST", url + "/install", self.admin, dict(spec, mount=mount), 400)
+        script = self.call("POST", url + "/install", self.admin,
+                           dict(spec, mount="smb://nas/共享 1/投递"))["script"]
+        compile(script, "mac.py", "exec")
+        self.assertNotIn(token, script)
+        self.assertEqual(script.count("__PAIR__"), 1)
+        self.assertFalse(self.call("POST", sync, auth, {})["folders"])
+        batch = poll()
+        self.assertEqual(len(batch["folders"]), 2)
+        first, second = [item["id"] for item in batch["folders"]]
+        post("batch", ids=[first], action="pause")
+        self.assertEqual([f["id"] for f in poll()["folders"]], [second])
+        report = dict(id=second, bytes=30, files=4, ok=True, sent=1, sent_bytes=8)
+        self.call("POST", sync, auth, dict(manual=True, revision=batch["revision"], results=[report]), 409)
+        revision = poll()["revision"]
+        self.call("POST", sync, auth, dict(manual=True, revision=revision,
+                                           results=[dict(report, sent_bytes=31)]), 400)
+        self.call("POST", sync, auth, dict(manual=True, revision=revision, results=[report]))
+        row = self.call("GET", "/api/devices", self.admin)["items"][0]["folders"][1]["history"][0]
+        self.assertEqual((row["bytes"], row["files"], row["sent_bytes"], row["sent"]), (30, 4, 8, 1))
+        post("toggle")
+        self.assertFalse(poll()["folders"])
+        post("revoke")
+        self.call("POST", sync, auth, dict(manual=True), 401)
 
     def test_managed_directories(self):
         """同一份脚本领取新增目录，超出授权范围的目录在客户端拦截。"""

@@ -75,6 +75,12 @@ async fn security_headers(req: Request<Body>, next: Next) -> Response {
 
 pub fn router(state: Arc<AppState>) -> Router {
     let protected = Router::new()
+        .route("/api/mac-shortcut", get(|| async {
+            include_bytes!("../../scripts/client-push/QuantumArk.shortcut").as_slice()
+        }))
+        .route("/api/mac-command", get(|| async {
+            include_str!("../../scripts/client-push/mac-shortcut.zsh")
+        }))
         .route("/api/devices", get(api::devices::list).post(api::devices::create))
         .route("/api/devices/default", put(api::devices::set_default))
         .route("/api/devices/{id}", post(api::devices::change))

@@ -422,10 +422,10 @@ pub async fn install(
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
             || host.trim_matches('.').is_empty()
-            || path.contains(['?', '#', '%'])
+            || path.starts_with('/')
         {
             return Err(
-                "SMB 地址请使用主机名或 IPv4 和原始共享名，不要填写账号、密码或转义字符".into(),
+                "SMB 地址请使用主机名或 IPv4 和原始共享名，不要填写账号、密码，共享名按 Finder 原文填写".into(),
             );
         }
         let path = plan::normalize_mount_input(&format!("/{path}"))?;
@@ -434,6 +434,9 @@ pub async fn install(
     } else {
         plan::normalize_mount_input(&b.mount)?
     };
+    if p.platform == "macos" && !mount.starts_with("/Volumes/") {
+        return Err("请填写 smb://主机/共享名 或 /Volumes/已挂载共享名".into());
+    }
     let mut roots = vec![];
     for raw in b.roots {
         let root = if win {
@@ -475,6 +478,8 @@ struct Report {
     ok: bool,
     bytes: i64,
     files: i64,
+    sent: Option<i64>,
+    sent_bytes: Option<i64>,
 }
 pub async fn sync(
     State(s): State<Arc<AppState>>,
@@ -535,11 +540,18 @@ pub async fn sync(
             if !(0..=1 << 55).contains(&r.bytes) || !(0..=1 << 45).contains(&r.files) {
                 return Err(StatusCode::BAD_REQUEST);
             }
+            if r.sent.is_some_and(|v| !(0..=r.files).contains(&v))
+                || r.sent_bytes.is_some_and(|v| !(0..=r.bytes).contains(&v))
+                || r.sent.is_some() != r.sent_bytes.is_some()
+            {
+                return Err(StatusCode::BAD_REQUEST);
+            }
             f.last = Some(now());
             f.ok = Some(r.ok);
             f.history.insert(
                 0,
-                json!({"at":fmt_ts(now()),"ok":r.ok,"bytes":r.bytes,"files":r.files}),
+                json!({"at":fmt_ts(now()),"ok":r.ok,"bytes":r.bytes,"files":r.files,
+                       "sent":r.sent,"sent_bytes":r.sent_bytes}),
             );
             f.history.truncate(20);
             f.requested = false;

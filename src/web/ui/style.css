@@ -1070,6 +1070,10 @@ button.dm-line:hover { background:var(--panel-soft); }
 .dm-folder summary { cursor:pointer; color:var(--text-secondary); }
 .dm-folder .dm-bar, .dm-form .dm-bar { margin-top:0; }
 .dm-form .grid2 { grid-template-columns:repeat(2,minmax(0,1fr)); align-items:end; margin-bottom:15px; }
+.mac-guide { line-height:1.65; overflow-wrap:anywhere; }
+.mac-guide details { padding:12px 0; border-block:1px solid var(--border); }
+.mac-guide summary { cursor:pointer; color:var(--accent); }
+.mac-guide textarea { width:100%; white-space:pre; }
 .dm-form input, .dm-form select { min-height:44px; }
 @media(max-width:800px){
   .dm-line, button.dm-line { grid-template-columns:24px minmax(0,1fr) auto; gap:10px; padding:14px; }

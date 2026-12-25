@@ -959,29 +959,22 @@ function dmStatus(d) {
 }
 function macShortcutGuide(d) {
   const filename = `quantumark-${d.id}.qm-managed.py`;
-  const command = `export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-file="$HOME/.local/share/quantumark/quantumark-managed-${d.id}/device.qm-managed.py"
-if [ ! -f "$file" ]; then
-  file=$(/usr/bin/osascript -e 'POSIX path of (choose file with prompt "选择下载的 ${filename}")') || exit 0
-  case "$file" in
-    */${filename}) ;;
-    *) echo "请选择 ${filename}" >&2; exit 1 ;;
-  esac
-fi
-exec python3 "$file" --shortcut`;
-  return `<div class="panel dm-form">${dmBar('添加 Mac 快捷指令',dmButton('cancel','完成'))}
-    <p>1. 在 Mac 上新建快捷指令「QuantumArk 备份」，添加「运行 Shell 脚本」操作，选择 zsh。需要 Python 3，首次使用请允许快捷指令运行脚本。</p>
-    <p>2. 复制下方命令并粘贴到操作中。命令不含设备密钥。</p>
-    <textarea readonly rows="5" id="dm-shortcut" aria-label="快捷指令命令">${esc(command)}</textarea>
-    <button data-act="copy" data-target="dm-shortcut">复制命令</button>
-    <p>3. 运行快捷指令，选择刚下载的 <code>${filename}</code>，核对授权目录，选择仅手动或同时开启定时任务。建议固定到菜单栏。</p>
-    <p class="hint">首次安装后可删除下载文件。仅手动模式不轮询网页任务，需在 Mac 上启动推送。脚本含设备密钥，请勿分享。</p>
+  return `<div class="panel dm-form mac-guide">${dmBar('第五步 · 安装 QuantumArk 备份',dmButton('cancel','完成'))}
+    <p><a href="/api/mac-shortcut" download="QuantumArk 备份.shortcut">下载「QuantumArk 备份」快捷指令</a>，双击添加，在详情中固定到菜单栏。需要 Python 3.9+，请在快捷指令的高级设置中允许运行脚本。</p>
+    <details><summary>无法导入？手动添加一个「运行 Shell 脚本」操作</summary>
+      <p>新建「QuantumArk 备份」，选择 zsh 并粘贴以下命令。</p>
+      <textarea readonly rows="6" id="dm-shortcut" aria-label="快捷指令命令">${esc(S.macCommand || '')}</textarea>
+      <button data-act="copy" data-target="dm-shortcut">复制命令</button>
+    </details>
+    <h3>第六步 · 测试连接和首次推送</h3>
+    <p>首次运行选择 <code>${filename}</code>，核对服务、共享、授权范围和运行方式。安装完成后删除含密钥的下载脚本。选择「立即备份全部目录」，在运行记录核对投递结果。首次连接请在 Finder 保存 SMB 密码。</p>
+    <p>通过「查看备份状态」停止定时或卸载。更新和重新授权时先卸载，再运行快捷指令选择新文件。在网页撤销密钥可立即阻止后续领取。</p>
   </div>`;
 }
 
 function macShare() {
   const share = (S.devices.share || '').replaceAll('\\','/');
-  return share.startsWith('//') && !share.includes('@') ? 'smb:' + share : clientMount('macos');
+  return share.startsWith('//') && !share.includes('@') ? 'smb:' + share : '';
 }
 
 function dmEditor(d, plans) {
@@ -994,7 +987,7 @@ function dmEditor(d, plans) {
     if (!plans.length) return `<div class="panel"><h2>先设置 NAS 备份位置</h2>
       <p>所有电脑可以共用同一份上传计划。</p><button data-act="tab" data-view="inbound">设置备份位置</button> ${cancel}</div>`;
     const old = S.deviceLegacy;
-    return `<div class="panel dm-form">${dmBar(old ? '接入已有设备' : '添加设备', cancel)}
+    return `<div class="panel dm-form">${dmBar(old ? '接入已有设备' : '第一步 · 添加设备', cancel)}
       ${old ? '<p>旧脚本中的目录不会自动导入。请补录原目录，安装新脚本前先停用旧定时任务。</p>' : ''}
       <div class="grid2">
       ${field('设备名 · 对应云端文件夹','dm-name',old?.name,'office-pc')}
@@ -1011,7 +1004,7 @@ function dmEditor(d, plans) {
     ${d.paired?dmButton('revoke','撤销脚本授权','','danger'):''}${dmButton('remove','解除管理','','danger')}</div></div>`;
   if (mode === 'folder') {
     const f = d.folders.find(f => f.id === S.folderId);
-    return `<div class="panel dm-form">${dmBar(f?'编辑目录':'添加备份目录',cancel)}
+    return `<div class="panel dm-form">${dmBar(f?'编辑目录':d.platform==='macos'?'第二步 · 添加备份目录':'添加备份目录',cancel)}
       <div class="grid2">${field('目录名称','dm-label',f?.label,'例如 工作文件')}${deviceTiming(f?.schedule || '','folder')}</div>
       <label for="dm-source">电脑上的完整路径</label><input id="dm-source" class="mono" value="${esc(f?.source)}" ${f?'readonly':''} placeholder="${d.platform==='windows'?'D:\\Work':'/home/user/docs'}">
       <label for="dm-exclude">排除文件名或目录名 · 可选，每行一个，精确匹配</label>
@@ -1019,18 +1012,28 @@ function dmEditor(d, plans) {
       <p class="hint">${f?'更换路径请新建条目，核对后再移除旧目录。':'每次添加一个目录，保留完整层级。已安装的电脑只执行授权范围内的目录。'}</p>
       ${dmButton('save-folder','保存目录',f?.id,'primary')}</div>`;
   }
-  if (mode === 'shortcut') return macShortcutGuide(d);
+  if (mode === 'shortcut') {
+    if (!S.macCommand) fetch('/api/mac-command').then(r => {
+      if (!r.ok) throw new Error();
+      return r.text();
+    }).then(command => {
+      S.macCommand = command;
+      const box = document.getElementById('dm-shortcut');
+      if (box) box.value = command;
+    }).catch(() => toast('读取快捷指令命令失败', true));
+    return macShortcutGuide(d);
+  }
   if (mode === 'install') {
     const win = d.platform === 'windows';
     const mac = d.platform === 'macos';
-    return `<div class="panel dm-form">${dmBar('下载设备脚本',cancel)}
+    return `<div class="panel dm-form">${dmBar(mac?'第三步 · 配置 SMB 共享':'下载设备脚本',cancel)}
       ${field(win?'SMB 共享根路径':mac?'Mac 共享地址或挂载点':'共享挂载点','dm-mount',win?S.devices.share:mac?macShare():clientMount(d.platform))}
       ${mac?'<p class="hint">建议填写 smb://主机/共享名/中转子目录，快捷指令可自动连接共享。不要包含账号和密码。若填写 /Volumes/共享名，需先自行挂载。</p>':''}
       <label for="dm-roots">电脑允许备份的范围 · 每行一个目录</label>
       <textarea id="dm-roots" rows="3">${esc(d.folders.map(f=>f.source).join('\n'))}</textarea>
       <p class="hint">授权包含子目录。例如计划备份 Work 下的多个项目，可只授权 Work。以后添加同级项目无需重装，扩大授权范围需重新安装。</p>
-      ${mac?`<p>下载后按网页提示添加快捷指令，可选择同时启用每 5 分钟检查一次的系统定时任务。需要 Python 3。</p>
-        ${d.paired?'<p class="hint">换密钥前请先用旧脚本执行 --uninstall。已安装新版脚本可直接查看命令。</p>'+dmButton('shortcut','查看快捷指令命令'):''}`:`
+      ${mac?`<label for="dm-mode">第四步 · 选择运行方式（安装时确认）</label><select id="dm-mode"><option>仅手动</option><option>仅自动</option><option>自动和手动</option></select><p>自动模式每 5 分钟查询到期任务。仅手动模式不安装定时任务。</p>
+        ${d.paired?'<p class="hint">换密钥前请从「查看备份状态」卸载。旧预览版请执行 --uninstall。已安装新版脚本可直接查看命令。</p>'+dmButton('shortcut','查看快捷指令命令'):''}`:`
       <p>请将脚本保存在备份范围之外，停用旧版定时任务。${win?'双击下载的 .cmd':'执行下方安装命令'}，核对授权后输入 YES。脚本包含独立凭据，请勿分享。</p>
       ${!win?`<p><code>python3 quantumark-${d.id}.qm-managed.py --install</code></p>`:''}
       <p class="hint">如需重装，请先用旧脚本执行 <code>${win?'-Uninstall':'--uninstall'}</code>。每 5 分钟检查一次，撤销授权后将无法领取任务。</p>`}
@@ -1218,7 +1221,9 @@ async function deviceAction(elm) {
       if (location.protocol!=='https:'&&!confirm('HTTP 会明文传输设备密钥。仅在可信网络中继续。')) return;
       const secret=Array.from(crypto.getRandomValues(new Uint8Array(32)), b=>b.toString(16).padStart(2,'0')).join('');
       const res=await api(url+'/install','POST',{secret,mount:val('mount'),roots:val('roots').split(/\r?\n/).map(x=>x.trim()).filter(Boolean)});
-      const pair=JSON.stringify([location.origin+'/api/device-sync/'+d.id,secret]);
+      const credentials=[location.origin+'/api/device-sync/'+d.id,secret];
+      if (d.platform==='macos') credentials.push(val('mode'));
+      const pair=JSON.stringify(credentials);
       const hex=Array.from(new TextEncoder().encode(pair), b=>b.toString(16).padStart(2,'0')).join('');
       const script=res.script.replace('__PAIR__',hex);
       const link=document.createElement('a');
@@ -1245,7 +1250,7 @@ async function deviceAction(elm) {
     S.deviceEdit=op==='create'?'folder':shortcut?'shortcut':null;
     await loadAll();
     render();
-    if (shortcut) document.getElementById('dm-shortcut')?.scrollIntoView({block:'center'});
+    if (shortcut) document.getElementById('dm-shortcut')?.closest('.panel')?.scrollIntoView({block:'center'});
     else if (op==='download') toast('已下载，请在电脑端确认授权并安装');
     if (op==='batch' && id!=='run') toast('所选目录已更新');
     if (op==='run' || (op==='batch' && id==='run')) toast('电脑将在下次轮询时领取推送请求');
@@ -1745,8 +1750,8 @@ function pushHistory() {
       ${(device?.folders||[]).map(f=>`<option value="${f.id}" ${f===folder?'selected':''}>${esc(f.label)}</option>`).join('')}</select>
     </div></div>
     <p class="hint">每个目录保留最近 20 次结果。已推送表示电脑已完成本轮检查和中转投递，上传云端请看下方 NAS 运行记录。</p>
-    ${rows.length?`<div class="table-wrap"><table><thead><tr><th>上报时间</th><th>设备</th><th>目录</th><th>状态</th><th>本地容量</th></tr></thead>
-    <tbody>${rows.map(r=>`<tr><td>${esc(r.at)}</td><td>${esc(r.device)}</td><td>${esc(r.folder)}</td><td>${r.ok?'已推送':'推送失败'}</td><td>${r.ok?fmtBytes(r.bytes):'—'}</td></tr>`).join('')}</tbody></table></div>`:'<p class="hint">暂无推送记录。</p>'}
+    ${rows.length?`<div class="table-wrap"><table><thead><tr><th>上报时间</th><th>设备</th><th>目录</th><th>状态</th><th>本地容量</th><th>本次推送</th></tr></thead>
+    <tbody>${rows.map(r=>`<tr><td>${esc(r.at)}</td><td>${esc(r.device)}</td><td>${esc(r.folder)}</td><td>${r.ok?'已推送':'推送失败'}</td><td>${r.ok?r.files+' 个 · '+fmtBytes(r.bytes):'—'}</td><td>${r.sent==null?'—':r.sent+' 个 · '+fmtBytes(r.sent_bytes)}</td></tr>`).join('')}</tbody></table></div>`:'<p class="hint">暂无推送记录。</p>'}
     </div>`;
 }
 
