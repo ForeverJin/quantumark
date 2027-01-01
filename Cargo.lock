@@ -1138,7 +1138,7 @@ dependencies = [
 
 [[package]]
 name = "quantumark"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "argon2",
  "async-trait",
