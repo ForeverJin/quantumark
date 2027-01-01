@@ -28,6 +28,8 @@ class OpenApi(unittest.TestCase):
         self.password = password = secrets.token_hex(16)
         env = dict(os.environ, QM_BIND=f"127.0.0.1:{self.port}", QM_ADMIN_PASSWORD=password,
                    QM_DATA_DIR=str(self.root / "data"), QM_INBOUND_DIR=str(self.root / "inbox"))
+        env["QM_SMB_SHARE"] = (r"\\192.168.8.114\docker (存储空间3)\quantumark-inbox"
+                               if self._testMethodName == "test_mcp_windows_pairing" else "")
         # 只在隔离实例内替换通知命令，校验标准输入，不向外部发送消息。
         if self._testMethodName == "test_operations" and os.name == "posix":
             fake = self.root / "curl"
@@ -86,6 +88,421 @@ sys.stdout.write('{}\\n200')
         encrypted, = self.db.execute("select secret from api_keys where id=?", (key,)).fetchone()
         self.assertTrue(encrypted.startswith("v1:") and secret not in encrypted)
         return key, {"Authorization": f"Bearer qm_{key}_{secret}"}
+
+    def test_mcp_cloud(self):
+        roots = ["/backup/电影", "/backup/照片"]
+        grant = dict(mode="managed", device_ids=[], cloud=dict(destination_id=1, roots=roots))
+        for bad in [[], ["/backup2"], ["/backup/a/../b"], ["/backup/quantumark"]]:
+            self.call("POST", "/api/access-keys", self.admin, dict(name="bad", secret=secrets.token_hex(32),
+                      grant=dict(grant, cloud=dict(destination_id=1, roots=bad))), 400)
+        for extra in [dict(can_run=True), dict(grant=dict(grant, permissions=["backup"]))]:
+            data = dict(name="bad", secret=secrets.token_hex(32), grant=grant)
+            self.call("POST", "/api/access-keys", self.admin, {**data, **extra}, 400)
+        kid, auth = self.key(grant, False)
+        self.call("GET", "/api/v1/status", auth, status=403)
+        msg = dict(jsonrpc="2.0", id=1, method="tools/list")
+        tools = self.call("POST", "/mcp", auth, msg)["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["list_remote_files"])
+        self.assertTrue(tools[0]["annotations"]["readOnlyHint"])
+
+        def browse(name="list_remote_files", **args):
+            query = dict(msg, method="tools/call", params=dict(name=name, arguments=args))
+            return self.call("POST", "/mcp", auth, query)["result"]
+
+        self.assertEqual(sorted(roots), browse()["structuredContent"]["roots"])
+        for path in ["/backup", "/backup/电影2", "/backup/电影/../其他", "/backup/电影//a",
+                     "/backup/电影/.", "/backup/电影/a\\b", "/backup/电影/ x", "电影"]:
+            self.assertIn("403", browse(path=path)["content"][0]["text"])
+        for args in [dict(page=1), dict(page=0, path=roots[0]), dict(path=roots[0], recursive=True)]:
+            self.assertIn("400", browse(**args)["content"][0]["text"])
+        for name in ["run_backup", "list_devices", "add_backup_folder"]:
+            self.assertTrue(browse(name)["isError"])
+        # 未配置凭据，许可范围内的目录通过鉴权后应安全报错。
+        self.assertIn("502", browse(path=roots[0]+"/新片")["content"][0]["text"])
+        self.call("PUT", "/api/destinations/1", self.admin,
+                  dict(name="test", root="/other", address="http://127.0.0.1:1"))
+        self.assertIn("403", browse()["content"][0]["text"])
+        self.call("DELETE", f"/api/access-keys/{kid}", self.admin)
+        self.call("POST", "/mcp", auth, msg, 401)
+
+    def test_mcp_cloud_download(self):
+        scope = dict(destination_id=1, roots=["/backup/电影"])
+        grant = dict(mode="managed", device_ids=[], cloud=scope)
+        _, browse = self.key(grant, False)
+        _, auth = self.key(dict(grant, cloud=dict(scope, download=True)), False)
+        msg = dict(jsonrpc="2.0", id=1, method="tools/list")
+        tools = self.call("POST", "/mcp", auth, msg)["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["list_remote_files", "download_remote_file"])
+        self.assertEqual(set(tools[1]["inputSchema"]["required"]), {"path", "fingerprint"})
+
+        def download(headers, path, fingerprint="a"*64, **extra):
+            args = dict(path=path, fingerprint=fingerprint, **extra)
+            query = dict(msg, method="tools/call", params=dict(name="download_remote_file", arguments=args))
+            result = self.call("POST", "/mcp", headers, query)["result"]
+            self.assertTrue(result["isError"])
+            return result["content"][0]["text"]
+
+        path = "/backup/电影/示例.mp4"
+        self.assertIn("403", download(browse, path))
+        for bad in ["/backup/电影", "/backup/电影2/a", "/backup/电影/../a", "/backup/电影//a",
+                    "/backup/电影/a.bmpart", "/backup/电影/a\\b", "/backup/quantumark/config/a"]:
+            self.assertIn("403", download(auth, bad))
+        self.assertIn("400", download(auth, path, "x"*64))
+        self.assertIn("400", download(auth, path, directory="D:/"))
+        self.assertIn("502", download(auth, path))
+        body = dict(secret="b"*64, path=path, size=1, sha1="a"*40)
+        for headers in [{}, auth, self.admin, {"Origin": "https://example.org"}]:
+            self.call("POST", "/api/cloud-download", headers, body, 403)
+
+    def test_mcp_cloud_upload(self):
+        import hashlib
+        scope = dict(destination_id=1, roots=[], upload_roots=["/backup/视频"])
+        grant = dict(mode="managed", device_ids=[], cloud=scope)
+        for bad in [dict(upload_roots=["/backup/quantumark"]), dict(upload_roots=["/other"]),
+                    dict(roots=["/backup"], upload_roots=[], overwrite=True), dict(download=True)]:
+            self.call("POST", "/api/access-keys", self.admin,
+                      dict(name="bad", secret=secrets.token_hex(32), grant=dict(grant, cloud=dict(scope, **bad))), 400)
+        kid, auth = self.key(grant, False)
+        _, other = self.key(grant, False)
+        _, read = self.key(dict(grant, cloud=dict(destination_id=1, roots=["/backup"], download=True)), False)
+        msg = dict(jsonrpc="2.0", id=1, method="tools/list")
+        tools = self.call("POST", "/mcp", auth, msg)["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["upload_remote_file", "get_upload_status"])
+        self.assertNotIn("overwrite", tools[0]["inputSchema"]["properties"])
+        secret = secrets.token_hex(32)
+        fingerprint = hashlib.sha256(("upload:" + secret).encode()).hexdigest()
+
+        def tool(headers=auth, name="upload_remote_file", error=False, **args):
+            query = dict(msg, method="tools/call", params=dict(name=name, arguments=dict(fingerprint=fingerprint, **args)))
+            result = self.call("POST", "/mcp", headers, query)["result"]
+            self.assertEqual(result["isError"], error)
+            self.assertNotIn(secret, json.dumps(result))
+            return result.get("structuredContent")
+
+        path = "/backup/视频/测试"
+        tool(read, path=path, error=True)
+        tool(path=path, overwrite=True, error=True)
+        for bad in ("/backup/视频2/x", "/backup/视频/../x", "/backup/视频", "/backup/视频/.a.bmpart"):
+            tool(path=bad, error=True)
+        headers = {"Authorization": "Bearer " + secret}
+        url = "/api/cloud-upload/plan"
+        item = dict(relative="a", size=3, sha1="a"*40)
+        body = dict(path=path, folder=True, overwrite=False, last=True, files=[item])
+        self.assertEqual(self.call("POST", url, headers, body)["state"], "pending")
+        self.assertEqual(tool(path=path, folder=True)["state"], "awaiting_upload")
+        tool(path=path, folder=True, error=True)
+        tool(other, name="get_upload_status", error=True)
+        self.assertEqual(tool(name="get_upload_status")["state"], "waiting")
+        self.call("POST", url, dict(headers, Origin="https://example.org"), body, 403)
+        for bad in [dict(path=path+"2"), dict(overwrite=True), dict(folder=False),
+                    dict(files=[dict(item, relative="../x")]), dict(files=[dict(item, relative="/x")])]:
+            self.call("POST", url, headers, dict(body, **bad), 403)
+        self.call("POST", "/api/cloud-upload/data", headers, {}, 409)
+        self.call("DELETE", f"/api/access-keys/{kid}", self.admin)
+        self.call("POST", url, headers, body, 403)
+        self.call("POST", url, headers, body, 409)
+
+    def test_mcp_windows_pairing(self):
+        import hashlib
+        import re
+        job = self.call("POST", "/api/inbound", self.admin,
+                        dict(name="授权测试", destination_id=1, remote_dir="/backup"))["id"]
+        did, mac, other = [self.call("POST", "/api/devices", self.admin,
+                           dict(job=job, name=name, platform=os_name, schedule="manual"))["id"]
+                           for name, os_name in [("pc", "windows"), ("mac", "macos"), ("pc2", "windows")]]
+        grant = dict(mode="managed", device_ids=[did, mac])
+        kid, pair = self.key(dict(grant, permissions=["pair"]), run=False)
+        _, basic = self.key(dict(grant, permissions=["backup", "transfer"]))
+        folders = f"/api/v1/managed-devices/{did}/folders"
+        fid = self.call("POST", folders, basic, dict(label="项目", source=r"D:\Work\项目"))["id"]
+        url = f"/api/windows-pair/{did}"
+        sync = f"/api/device-sync/{did}"
+        secret = secrets.token_hex(32)
+        def digest(value):
+            return hashlib.sha256(value.encode()).hexdigest()
+        args = dict(device_id=did, mount=r"\\nas\docker (存储空间3)\quantumark-inbox",
+                    roots=[r"D:\Work"], fingerprint=digest(secret))
+
+        def heartbeat():
+            query = dict(jsonrpc="2.0", id=3, method="tools/call",
+                         params=dict(name="get_device", arguments=dict(device_id=did)))
+            item = self.call("POST", "/mcp", pair, query)["result"]["structuredContent"]
+            return item["last_seen"], item["online"], item["awaiting_first_poll"]
+
+        def approve(headers=pair, error=False, **override):
+            msg = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(
+                name="authorize_smb_backup", arguments={**args, **override}))
+            result = self.call("POST", "/mcp", headers, msg)["result"]
+            self.assertEqual(result["isError"], error)
+            self.assertNotIn(secret, json.dumps(result))
+            if not error:
+                self.assertEqual(result["structuredContent"]["state"], "awaiting_download")
+                self.assertEqual(result["structuredContent"]["queue"], "授权测试")
+
+        for headers, allowed in [(basic, False), (pair, True)]:
+            msg = dict(jsonrpc="2.0", id=1, method="tools/list")
+            tools = self.call("POST", "/mcp", headers, msg)["result"]["tools"]
+            by_name = {t["name"]: t for t in tools}
+            self.assertEqual("authorize_smb_backup" in by_name, allowed)
+            self.assertIn("授权 SMB 与备份范围", by_name["get_device"]["description"])
+            self.assertNotIn("authorize_smb_backup", by_name["list_devices"]["description"])
+            query = dict(jsonrpc="2.0", id=2, method="tools/call",
+                         params=dict(name="list_devices", arguments={}))
+            result = self.call("POST", "/mcp", headers, query)["result"]["structuredContent"]
+            self.assertEqual(result["mcp"]["called_tool"], "list_devices")
+            self.assertEqual(result["mcp"]["server_tools"], list(by_name))
+            pc = next(d for d in result["items"] if d["id"] == did)
+            self.assertEqual("smb_share" in pc, allowed)
+            if allowed:
+                self.assertEqual(pc["smb_share"], r"\\192.168.8.114\docker (存储空间3)\quantumark-inbox")
+            self.assertNotIn("smb_share", next(d for d in result["items"] if d["id"] == mac))
+            self.assertNotIn("state", result)
+            query["params"]["arguments"] = args
+            wrong = self.call("POST", "/mcp", headers, query)["result"]
+            self.assertTrue(wrong["isError"])
+            self.assertIn("未执行授权", wrong["content"][0]["text"])
+            self.assertNotIn(args["fingerprint"], json.dumps(wrong))
+            if allowed:
+                schema = by_name["authorize_smb_backup"]["inputSchema"]
+                self.assertEqual(set(schema["required"]), {"device_id", "fingerprint", "mount", "roots"})
+            else:
+                self.assertIn("缺少 pair 权限", by_name["list_devices"]["description"])
+        approve(basic, error=True)
+        for invalid in (dict(device_id=mac), dict(device_id=other), dict(mount="local"),
+                        dict(mount=r"\\nas\docker (存储空间3)"), dict(mount=args["mount"] + "\\授权测试"),
+                        dict(mount=r"\\u@nas\share"), dict(roots=[r"D:\Else"]),
+                        dict(roots=[]), dict(roots=["D:\\"]), dict(fingerprint="bad"), dict(secret="invalid")):
+            approve(error=True, **invalid)
+        approve()
+        self.assertIsNone(self.db.execute("SELECT secret FROM managed_devices WHERE id=?", (did,)).fetchone()[0])
+        self.call("POST", url, {}, dict(secret=secrets.token_hex(32)), 403)
+        self.call("POST", url, {"Origin":"https://invalid.example"}, dict(secret=secret), 403)
+        self.call("POST", f"/api/windows-pair/{other}", {}, dict(secret=secret), 403)
+        script = self.call("POST", url, {}, dict(secret=secret))["script"]
+        self.assertNotIn(secret, script)
+        self.assertIn("__PAIR__", script)
+        cfg = json.loads(bytes.fromhex(re.search(r"\$hex = '([0-9a-f]+)'", script)[1]))
+        self.assertEqual(cfg["mount"], args["mount"])
+        self.assertEqual(cfg["roots"], ["D/Work"])
+        self.call("POST", url, {}, dict(secret=secret), 403)
+        old = {"Authorization":"Bearer "+secret}
+        self.assertEqual(heartbeat(), (None, False, True))
+        self.call("POST", sync, old, {})
+        self.assertEqual(heartbeat()[1:], (True, False))
+        new = secrets.token_hex(32)
+        args["fingerprint"] = digest(new)
+        approve(error=True)
+        approve(replace=True)
+        self.call("POST", sync, old, {})
+        previous = int(time.time()) - 40
+        self.db.execute("UPDATE managed_devices SET seen=? WHERE id=?", (previous, did))
+        self.db.commit()
+        self.assertEqual(heartbeat(), (previous, True, False))
+        self.call("POST", url, {}, dict(secret=new))
+        self.call("POST", sync, old, {}, 401)
+        self.assertEqual(heartbeat(), (previous, True, True))
+        self.db.execute("UPDATE managed_devices SET seen=1 WHERE id=?", (did,))
+        self.db.commit()
+        self.assertEqual(heartbeat(), (1, False, True))
+        self.call("POST", sync, {"Authorization":"Bearer "+new}, {})
+        seen, online, waiting = heartbeat()
+        self.assertGreater(seen, previous)
+        self.assertTrue(online and not waiting)
+        pending = secrets.token_hex(32)
+        approve(replace=True, fingerprint=digest(pending))
+        self.call("DELETE", f"/api/access-keys/{kid}", self.admin)
+        self.call("POST", url, {}, dict(secret=pending), 403)
+        _, pair = self.key(dict(grant, permissions=["pair"]), run=False)
+        approve(pair, replace=True, fingerprint=digest(pending))
+        self.call("PUT", folders + "/" + fid, basic, dict(transfer=True))
+        self.call("POST", url, {}, dict(secret=pending), 403)
+        approve(pair, replace=True, error=True)
+        self.call("POST", f"/api/devices/{did}", self.admin, dict(op="revoke"))
+        self.assertEqual(heartbeat(), (None, False, False))
+
+    def test_windows_mcp(self):
+        job = self.call("POST", "/api/inbound", self.admin,
+                        dict(name="测试计划", destination_id=1, remote_dir="/backup"))["id"]
+        did = self.call("POST", "/api/devices", self.admin,
+                        dict(job=job, name="work", platform="windows", schedule="manual"))["id"]
+        grant = dict(mode="managed", device_ids=[did])
+        kid, auth = self.key(dict(grant, permissions=["backup", "schedule", "history", "transfer"]))
+        _, read = self.key(grant, run=False)
+        _, legacy = self.key()
+
+        def rpc(method, headers=auth, status=200, **params):
+            return self.call("POST", "/mcp", headers,
+                             dict(jsonrpc="2.0", id=1, method=method, params=params), status)
+
+        def tool(name, headers=auth, error=False, **args):
+            r = rpc("tools/call", headers, name=name, arguments=args)["result"]
+            self.assertEqual(r["isError"], error, name)
+            return r.get("structuredContent")
+
+        rpc("initialize", self.admin, 401)
+        rpc("tools/list", legacy, 403)
+        rpc("tools/list", dict(auth, Origin="https://example.invalid"), 403)
+        rpc("ping", {**auth, "MCP-Protocol-Version": "bad"}, 400)
+        self.assertEqual(rpc("initialize", protocolVersion="2025-06-18")["result"]["protocolVersion"], "2025-06-18")
+        self.call("POST", "/mcp", auth, dict(jsonrpc="2.0", method="notifications/initialized"), 202)
+        self.assertEqual(rpc("unknown")["error"]["code"], -32601)
+        self.assertEqual(len(rpc("tools/list", read)["result"]["tools"]), 4)
+        tool("list_remote_files", read, error=True)
+        _, both = self.key(dict(grant, cloud=dict(destination_id=1, roots=["/backup/照片"])), False)
+        self.assertEqual(tool("list_remote_files", both)["roots"], ["/backup/照片"])
+        self.assertEqual(tool("list_devices", both)["items"][0]["id"], did)
+        self.assertEqual(tool("list_devices")["items"][0]["id"], did)
+        tool("get_device", device_id=did+1, error=True)
+        body = dict(device_id=did, label="项目", source=r"D:\Work\Projects", schedule="0 2 * * *")
+        tool("add_backup_folder", read, error=True, **body)
+        tool("add_backup_folder", error=True, transfer=True, **body)
+        self.call("POST", "/mcp", auth, dict(jsonrpc="2.0", method="tools/call",
+                  params=dict(name="add_backup_folder", arguments=body)), 202)
+        self.assertEqual(tool("list_folders", device_id=did)["items"], [])
+        fid = tool("add_backup_folder", **body)["id"]
+        tool("add_backup_folder", error=True, **body)
+        ids = dict(device_id=did, folder_id=fid)
+        state = tool("get_backup_status", **ids)
+        self.assertFalse(state["transfer"])
+        self.assertEqual(state["effective_schedule"], body["schedule"])
+        tool("update_schedule", schedule="manual", **ids)
+        tool("pause_backup", **ids)
+        tool("enable_backup", **ids)
+        tool("run_backup", error=True, **ids)
+        self.assertEqual(tool("get_backup_history", **ids)["items"], [])
+        self.call("POST", f"/api/devices/{did}/install", self.admin,
+                  dict(secret=secrets.token_hex(32), roots=[r"D:\Work"], mount=r"\\nas\share"))
+        self.assertEqual(tool("run_backup", **ids)["push_state"], "requested")
+        self.call("PUT", f"/api/v1/managed-devices/{did}/folders/{fid}", auth, dict(transfer=True))
+        tool("run_backup", error=True, **ids)
+        tool("update_schedule", error=True, schedule="*/5 * * * *", **ids)
+        self.call("DELETE", f"/api/access-keys/{kid}", self.admin)
+        rpc("tools/list", auth, 401)
+
+    def test_managed_agent(self):
+        job = self.call("POST", "/api/inbound", self.admin,
+                        dict(name="共享计划", destination_id=1, remote_dir="/backup"))["id"]
+        ids = [self.call("POST", "/api/devices", self.admin,
+                         dict(job=job, name=n, platform="macos", schedule="*/15 * * * *"))["id"]
+               for n in ("mac", "other")]
+        grant = dict(mode="managed", device_ids=ids[:1])
+        _, read = self.key(grant, run=False)
+        _, legacy = self.key()
+        _, basic = self.key(dict(grant, permissions=["backup", "schedule", "remove"]))
+        kid, full = self.key(dict(grant, permissions=["backup", "transfer", "history", "schedule", "remove", "upload"]))
+        base = "/api/v1/managed-devices"
+        folders = base + f"/{ids[0]}/folders"
+        plan = f"/api/v1/tasks/{job}"
+        self.call("GET", base, legacy, status=403)
+        self.call("GET", base + f"/{ids[1]}", full, status=404)
+        self.call("POST", plan + "/run", basic, status=403)
+        self.call("POST", plan + "/disable", full, status=403)
+        self.call("POST", "/api/v1/tasks", full, dict(name="非法注册"), 403)
+        self.assertEqual(self.call("GET", plan, full)["id"], job)
+        self.assertEqual([d["name"] for d in self.call("GET", base, read)["items"]], ["mac"])
+        self.call("POST", "/api/access-keys", self.admin, dict(
+            name="bad", secret=secrets.token_hex(32), grant=dict(grant, device_ids=[999])), 400)
+        self.call("GET", "/api/v1/openapi.json", self.admin, status=401)
+        for key in (read, basic, full, legacy):
+            caps = self.call("GET", "/api/v1/capabilities", key)
+            spec = self.call("GET", "/api/v1/openapi.json", key)["paths"]
+            self.assertEqual(spec, self.call("GET", "/api/v1/docs", key)["paths"])
+            self.assertEqual({(r["method"], r["path"]) for r in caps["operations"]},
+                             {(method.upper(), p) for p, route in spec.items() for method in route})
+            self.assertEqual("/managed-devices" in spec, key != legacy)
+            if key == read:
+                self.assertTrue(all(r["method"] == "GET" for r in caps["operations"]))
+                self.assertNotIn("/managed-devices/{id}/folders/{fid}/history", spec)
+                self.assertEqual(caps["task_ids"], [])
+            if key == basic:
+                schema = spec["/managed-devices/{id}/folders"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+                self.assertEqual(schema["properties"]["transfer"]["enum"], [False])
+
+        body = dict(label="下载", source="/Users/test/Downloads", transfer=True)
+        self.call("POST", folders, read, body, 403)
+        self.call("POST", folders, basic, body, 403)
+        fid = self.call("POST", folders, basic, dict(body, transfer=False))["id"]
+        url = folders + "/" + fid
+        self.assertEqual(self.call("GET", url + "/status", read)["effective_schedule"], "manual")
+        self.call("PUT", url, basic, dict(transfer=True), 403)
+        self.call("PUT", url, full, dict(source="/Users/other"), 400)
+        self.call("PUT", url, full, dict(schedule="invalid"), 400)
+        self.assertTrue(self.call("PUT", url, full, dict(transfer=True, schedule=""))["requires_install"])
+        self.call("GET", url + "/history", basic, status=403)
+        self.assertEqual(self.call("GET", url + "/history", full)["items"], [])
+        self.call("POST", url + "/disable", full)
+        self.assertEqual(self.call("GET", url + "/status", read)["push_state"], "paused")
+        self.call("POST", url + "/enable", basic, status=403)
+        self.call("POST", url + "/enable", full)
+        self.call("PUT", url, basic, dict(schedule="manual"), 403)
+        self.call("POST", url + "/run", basic, status=403)
+        self.call("POST", url + "/run", full, status=409)
+        self.call("POST", f"/api/devices/{ids[0]}/install", self.admin,
+                  dict(secret=secrets.token_hex(32), roots=[body["source"]], mount="/Volumes/share"))
+        self.assertEqual(self.call("POST", url + "/run", full)["push_state"], "requested")
+        row = self.call("GET", folders, read)["items"][0]
+        self.assertEqual(row["effective_schedule"], "*/15 * * * *")
+        self.assertTrue(row["transfer"])
+        self.assertNotIn("history", row)
+        self.assertNotIn("secret", row)
+        self.assertNotIn("/Users/test", self.db.execute("SELECT options FROM jobs").fetchone()[0])
+        self.call("DELETE", url, basic, status=403)
+        self.call("DELETE", url, full)
+        self.call("GET", url + "/status", full, status=404)
+        self.call("DELETE", f"/api/access-keys/{kid}", self.admin)
+        self.call("GET", "/api/v1/capabilities", full, status=401)
+
+    def test_downloaded_skill(self):
+        import io
+        import sys
+        import zipfile
+        self.call("GET", "/api/windows-skill", {}, status=401)
+        from contextlib import closing
+        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)) as client:
+            client.request("GET", "/api/windows-skill", headers=self.admin)
+            res = client.getresponse()
+            self.assertEqual(res.status, 200)
+            with zipfile.ZipFile(io.BytesIO(res.read())) as archive:
+                paths = ["quantumark-windows/" + name for name in (
+                    "SKILL.md", "pair.ps1", "desktop.ps1", "download.ps1", "download.py", "upload.ps1", "upload.py")]
+                self.assertEqual(archive.namelist(), paths)
+                for path in paths:
+                    self.assertEqual(archive.read(path), (BIN.parents[2] / "skills" / path).read_bytes())
+        self.call("GET", "/api/agent-skill", {}, status=401)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/api/agent-skill", headers=self.admin)
+        res = conn.getresponse()
+        self.assertEqual(res.status, 200)
+        self.assertEqual(res.getheader("Content-Type"), "application/zip")
+        with zipfile.ZipFile(io.BytesIO(res.read())) as archive:
+            paths = {"quantumark/" + name for name in (
+                "SKILL.md", "references/api.md", "scripts/quantumark.py", "agents/openai.yaml")}
+            self.assertEqual(set(archive.namelist()), paths)
+            for path in paths:
+                self.assertEqual(archive.read(path), (BIN.parents[2] / "skills" / path).read_bytes())
+            archive.extractall(self.root)
+        conn.close()
+        _, auth = self.key(run=False)
+        config = self.root / "access.json"
+        token = auth["Authorization"].split()[1]
+        config.write_text(json.dumps(dict(base_url=f"http://127.0.0.1:{self.port}/api/v1", token=token)))
+        cmd = [sys.executable, self.root / "quantumark/scripts/quantumark.py", "--config", config]
+
+        def run(args, code=0, body=None):
+            result = subprocess.run(cmd + args, capture_output=True, timeout=10, input=body)
+            self.assertNotIn(token.encode(), result.stdout + result.stderr)
+            self.assertEqual(result.returncode, code, result.stderr)
+            if code == 0:
+                return json.loads(result.stdout)
+
+        discovery = run([])
+        self.assertEqual(discovery["grant"]["mode"], "local")
+        self.assertEqual(discovery["spec"]["openapi"], "3.0.3")
+        self.assertIn("paths", run(["GET", "/openapi.json"]))
+        run(["GET", "//example.com"], 1)
+        run(["POST", "/tasks"], 2)
+        task = run(["--write", "POST", "/tasks"], body=b'{"name":"test","source":"photos"}')
+        self.assertEqual(run(["GET", "/tasks"])["items"][0]["id"], task["id"])
 
     def test_operations(self):
         previous = self.admin

@@ -110,11 +110,10 @@ async function pollLog() {
     log.offset = res.offset;
     if (res.text) {
       log.text += res.text;
-      const box = document.getElementById('log-box');
-      if (box) {
-        const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 32;
-        box.append(document.createTextNode(res.text));
-        if (atBottom) box.scrollTop = box.scrollHeight;
+      if (typeof syncLogDom === 'function') syncLogDom();
+      else {
+        const box = document.getElementById('log-box');
+        if (box) box.append(document.createTextNode(res.text));
       }
     }
     const run = S.runsCache.find(r => String(r.id) === String(log.runId));
@@ -175,11 +174,24 @@ async function refreshDashboardIfActive() {
   finally { S.busy.overview = false; }
 }
 
+async function refreshFileProgress() {
+  if (!document.querySelector('[data-file-progress]')) return;
+  const session = S.csrf;
+  try {
+    const rows = await api('/devices/progress');
+    if (session !== S.csrf) return;
+    for (const node of document.querySelectorAll('[data-file-progress]')) {
+      node.innerHTML = fileProgressHtml(rows[node.dataset.fileProgress]);
+    }
+  } catch { /* 下轮重试，保留正在编辑的目录。 */ }
+}
+
 async function pollActiveView() {
   if (!S.csrf || document.hidden) return;
   const view = S.view;
   if (view === 'runs') await refreshRunsIfActive();
   else if (view === 'dashboard') await refreshDashboardIfActive();
+  else if (view === 'devices' || view === 'jobs') await refreshFileProgress();
   if (!S.csrf || S.view !== view) return;
   replaceSection('.header-meta', serviceBadge());
   const until = S.overview?.cooldown_until;
@@ -190,7 +202,11 @@ async function pollActiveView() {
 function startRunsPolling() {
   clearTimeout(S.runsTimer);
   S.runsTimer = null;
-  if (!S.csrf || document.hidden || !['runs','dashboard'].includes(S.view)) return;
+  if (!S.csrf || document.hidden || !['runs','dashboard','devices','jobs'].includes(S.view)) return;
+  if (['devices','jobs'].includes(S.view)) {
+    if (document.querySelector('[data-file-progress]')) S.runsTimer = setTimeout(pollActiveView, 5000);
+    return;
+  }
   const active = S.overview?.jobs.some(j => j.running) || (S.view === 'runs' && S.runsCache.some(r => r.status === 'running'));
   S.runsTimer = setTimeout(pollActiveView, active ? 3000 : 20000);
 }
@@ -199,7 +215,7 @@ document.addEventListener('visibilitychange', () => {
   clearTimeout(S.runsTimer);
   clearTimeout(S.transferRefresh);
   if (!S.csrf || document.hidden) return;
-  if (['dashboard','runs'].includes(S.view)) pollActiveView();
+  if (['dashboard','runs','devices','jobs'].includes(S.view)) pollActiveView();
   if (S.view === 'runs' && !S.log.done) pollLog();
   if (S.view === 'restore' && S.restore.log.timer) pollRestoreLog();
 });

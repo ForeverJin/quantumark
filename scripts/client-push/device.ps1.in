@@ -1,5 +1,6 @@
 # 默认推送一次。-Install 安装定时任务，-Uninstall 仅取消定时。
-param([switch]$Install, [switch]$Uninstall, [string]$ReceiptConfig)
+param([switch]$Install, [switch]$Uninstall, [string]$ReceiptConfig,
+    [string]$Submit, [switch]$Move, [string]$Category = '视频', [string]$FolderId, [string]$Status)
 $ErrorActionPreference = 'Stop'
 # 配置是 UTF-8 JSON 的十六进制编码，兼容 Windows PowerShell 5.1。
 $hex = '__CONFIG__'
@@ -15,6 +16,126 @@ if ($config.roots) {
     $runner = Join-Path $dir 'device.qm-managed.ps1'
     if ($env:QM_SCRIPT -and -not $Uninstall) { $Install = $true }
 }
+# 产物票据只在本机保存。提交时同盘移动，后台任务负责大文件复制和取回执。
+$artifacts = Join-Path $dir 'artifacts'
+function Get-DeviceRequest {
+    $hexPair = '__PAIR__'
+    $buf = [byte[]]::new($hexPair.Length / 2)
+    for ($i = 0; $i -lt $buf.Length; $i++) {
+        $buf[$i] = [Convert]::ToByte($hexPair.Substring(2 * $i, 2), 16)
+    }
+    $pair = [Text.Encoding]::UTF8.GetString($buf) | ConvertFrom-Json
+    $request = @{ Uri = $pair[0]; Method = 'POST'; ContentType = 'application/json'
+        Headers = @{ Authorization = 'Bearer ' + $pair[1] }; MaximumRedirection = 0; TimeoutSec = 20 }
+    return $request
+}
+function Get-DevicePlan($Request, [string[]]$Urgent) {
+    $poll = @{ transfers = $config.transfers; urgent = @($Urgent) } | ConvertTo-Json -Compress
+    # Windows PowerShell 5.1 对未标明字符集的 JSON 可能按系统代码页解码。
+    $reply = Invoke-WebRequest @Request -UseBasicParsing -Body ([Text.Encoding]::UTF8.GetBytes($poll))
+    return [Text.Encoding]::UTF8.GetString($reply.RawContentStream.ToArray()) | ConvertFrom-Json
+}
+if ($Status) {
+    if ($Status -cnotmatch '^[a-f0-9]{32}$') { throw '无效的产物编号' }
+    $statusPath = Join-Path $artifacts "$Status.json"
+    $record = [IO.File]::ReadAllText($statusPath) | ConvertFrom-Json
+    if ($record.phase -eq 'queued') {
+        # 只读单文件回执，不执行清理。设备仍要在后续推送时核对原件。
+        try {
+            $request = Get-DeviceRequest
+            $plan = Get-DevicePlan $request @($record.folder)
+            $query = @{ transfers = $config.transfers; revision = $plan.revision; urgent = @($record.folder)
+                check = @{ status = $true; id = $record.folder; files = @(@{ batch = $record.batch; rel = $record.rel; size = $record.size }) }
+            } | ConvertTo-Json -Depth 6 -Compress
+            $result = Invoke-RestMethod @request -Body ([Text.Encoding]::UTF8.GetBytes($query))
+            if ($result.hashes[0] -match '^[0-9a-f]{40}$') { $record.phase = 'cloud_received' }
+            elseif ($result.stream.phase -eq 'writing_cd2') {
+                $record.phase = 'writing_cd2'
+                $record.done = $result.stream.done
+                $record.speed = $result.stream.speed
+            }
+            elseif ($result.failure -in @('retrying','quarantined')) { $record.phase = $result.failure }
+        } catch { $record | Add-Member -NotePropertyName receipt_unavailable -NotePropertyValue $true }
+    }
+    $record | ConvertTo-Json -Compress
+    return
+}
+function Assert-LocalFolder([IO.DirectoryInfo]$Folder) {
+    while ($null -ne $Folder) {
+        if (-not $Folder.Exists -or ($Folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw '目录不可用或含重解析点'
+        }
+        $Folder = $Folder.Parent
+    }
+}
+function Submit-Artifact {
+    if (-not $Move) { throw '请明确指定 -Move，转存核对后将永久删除本机文件' }
+    $ids = @($config.transfers.PSObject.Properties.Name)
+    if (-not $FolderId -and $ids.Count -eq 1) { $FolderId = $ids[0] }
+    if ($FolderId -cnotmatch '^[a-f0-9]{20}$' -or $ids -cnotcontains $FolderId) {
+        throw '请用 -FolderId 选择已授权的转存目录'
+    }
+    if ($Category -notmatch '^[\p{L}\p{N}_-]{1,48}$' -or $Category -match '^(CON|AUX|NUL|PRN|COM[1-9]|LPT[1-9])$') {
+        throw '分类限 1 至 48 个文字、数字、下划线或短横线'
+    }
+    $root = $config.transfers.$FolderId.Insert(1, ':').Replace('/', '\')
+    $sourceFile = [IO.FileInfo]::new($Submit)
+    if (-not $sourceFile.Exists -or $sourceFile.Length -eq 0 -or
+        ($sourceFile.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $sourceFile.FullName.Substring(2).Contains(':') -or
+        $sourceFile.Name -match '(\.tmp$|\.part$|\.bmpart$|^\._|^\.Trash|\.qm-managed|\.qm-receipt|\.qm-access|^\.qm-delete$|^Thumbs\.db$|^qm_push\.|^\.DS_Store$)' -or
+        [IO.Path]::GetPathRoot($root) -ne [IO.Path]::GetPathRoot($sourceFile.FullName)) {
+        throw '请提交同盘、非空、已完成的普通文件'
+    }
+    foreach ($sub in $config.roots) {
+        if ($sourceFile.FullName.StartsWith(($sub.Insert(1, ':').Replace('/', '\') + '\'), [StringComparison]::OrdinalIgnoreCase)) {
+            throw '请从受管授权范围外的工作区提交，避免与已有备份冲突'
+        }
+    }
+    Assert-LocalFolder $sourceFile.Directory
+    Assert-LocalFolder ([IO.DirectoryInfo]::new($root))
+    $id = [guid]::NewGuid().ToString('N')
+    $date = Get-Date -Format 'yyyy-MM-dd'
+    $relative = "$Category\$date\$id\$($sourceFile.Name)"
+    $plan = Get-DevicePlan (Get-DeviceRequest) @($FolderId)
+    $item = $plan.folders | Where-Object { $_.id -ceq $FolderId -and $_.transfer -and $_.subdir -ceq $config.transfers.$FolderId }
+    if (-not $item -or ($relative.Split('\') | Where-Object { $item.exclude -contains $_ })) {
+        throw '转存目录已暂停、未授权或文件命中排除规则'
+    }
+    $destination = Join-Path $root $relative
+    $remote = "$($config.mount)\$($config.queue)\$($config.device)\转存-$FolderId\$id\$($item.subdir)\$relative.part"
+    if ($destination.Length -ge 260 -or $remote.Length -ge 260) { throw '转存路径过长，请缩短文件名或目录' }
+    # 独占打开失败表示应用可能仍在导出。
+    $sourceFile.Open([IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None).Dispose()
+    $parent = [IO.DirectoryInfo]::new($root)
+    foreach ($part in @($Category, $date, $id)) {
+        $parent = $parent.CreateSubdirectory($part)
+        Assert-LocalFolder $parent
+    }
+    [IO.Directory]::CreateDirectory($artifacts) | Out-Null
+    $ticket = Join-Path $artifacts "$id.pending"
+    $statusPath = Join-Path $artifacts "$id.json"
+    $initial = @{ id = $id; name = $sourceFile.Name; phase = 'submitted'; size = $sourceFile.Length
+        done = 0; speed = 0; verified = $false; updated = [DateTime]::UtcNow.ToString('o') }
+    [IO.File]::WriteAllText($statusPath, ($initial | ConvertTo-Json -Compress))
+    [IO.File]::WriteAllText($ticket, $FolderId)
+    try { [IO.File]::Move($sourceFile.FullName, $destination) }
+    catch {
+        [IO.File]::Delete($ticket)
+        [IO.File]::Delete($statusPath)
+        throw
+    }
+    try {
+        Start-ScheduledTask -TaskName $name
+        $initial.triggered = $true
+    } catch { $initial.triggered = $false }
+    $initial | ConvertTo-Json -Compress
+}
+if ($Submit) {
+    if (-not $config.roots -or $PSCommandPath -ne $runner) { throw '请使用安装后的受管设备脚本提交' }
+    Submit-Artifact
+    return
+}
 if ($Uninstall) {
     Unregister-ScheduledTask -TaskName $name -Confirm:$false
     if ($config.roots -and (Test-Path -LiteralPath $runner)) {
@@ -27,17 +148,43 @@ if ($Install) {
         Write-Host "推送目标 $($config.mount) / $($config.queue) / $($config.device)"
         Write-Host '授权以下目录及其子目录'
         foreach ($root in $config.roots) { Write-Host $root.Insert(1, ':').Replace('/', '\') }
+        foreach ($entry in $config.transfers.PSObject.Properties) {
+            Write-Host ("转存后永久删除已确认的设备原文件，保留目录：" + $entry.Value)
+        }
         if ((Read-Host '确认授权并安装定时任务？输入 YES 继续') -cne 'YES') { throw '已取消' }
     }
     if ($ReceiptConfig) { throw '定时回执请放到安装目录下，命名为 receipt.json' }
-    if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) {
+    $existing = Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
+    $replace = $env:QM_SCRIPT -and $env:QM_MODE -eq 'reinstall' -and $config.roots
+    if ($existing -and -not $replace) {
         throw '该设备已有定时任务，请先用 -Uninstall 取消旧任务'
     }
-    if (-not [IO.Directory]::Exists($config.mount)) { throw '共享不可访问，请检查 SMB 凭据' }
+    if (-not [IO.Directory]::Exists($config.mount)) { throw '当前会话无法访问共享根，请检查路径、网络和 SMB 权限。SSH 会话可能无法使用桌面保存的凭据' }
     foreach ($item in $config.sources) {
         if (-not [IO.Directory]::Exists($item.src)) { throw "源目录不可访问：$($item.src)" }
     }
     [IO.Directory]::CreateDirectory($dir) | Out-Null
+    if ($config.roots) { Write-Host "Agent 提交入口 $runner" }
+    if ($replace) {
+        # 核对旧任务，只换入口文件，保留原账户、触发器及上次运行信息。
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent()
+        if (!$existing -or $existing.State -ne 'Ready' -or $existing.Principal.LogonType -ne 'Interactive' -or
+            $existing.Principal.UserId -notin @($me.Name,$me.User.Value,$env:USERNAME) -or
+            @($existing.Actions).Count -ne 1 -or $existing.Actions[0].Execute -ne 'powershell.exe' -or
+            $existing.Actions[0].Arguments -ne ('-NoProfile -NonInteractive -File "' + $runner + '"') -or
+            ![IO.File]::Exists($runner) -or ([IO.File]::GetAttributes($runner) -band [IO.FileAttributes]::ReparsePoint)) {
+            throw '原任务正在运行或与当前账户的受管脚本不匹配，未替换'
+        }
+        $next = "$runner.$([guid]::NewGuid()).tmp"
+        try {
+            [IO.File]::Copy($PSCommandPath, $next)
+            [IO.File]::Replace($next, $runner, [NullString]::Value)
+        } finally {
+            [IO.File]::Delete($next)
+        }
+        Write-Host "已更新 $name，保留原任务和触发器"
+        return
+    }
     Copy-Item -LiteralPath $PSCommandPath -Destination $runner -Force
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -File "' + $runner + '"')
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes $config.minutes)
@@ -52,18 +199,15 @@ $client = @'
 __CLIENT__
 '@
 function Invoke-ManagedPush {
-    $hexPair = '__PAIR__'
-    $buf = [byte[]]::new($hexPair.Length / 2)
-    for ($i = 0; $i -lt $buf.Length; $i++) {
-        $buf[$i] = [Convert]::ToByte($hexPair.Substring(2 * $i, 2), 16)
+    $request = Get-DeviceRequest
+    $urgent = @()
+    if ([IO.Directory]::Exists($artifacts)) {
+        $urgent = @([IO.Directory]::EnumerateFiles($artifacts, '*.pending') |
+            ForEach-Object { [IO.File]::ReadAllText($_) } | Sort-Object -Unique)
     }
-    $pair = [Text.Encoding]::UTF8.GetString($buf) | ConvertFrom-Json
-    $request = @{ Uri = $pair[0]; Method = 'POST'; ContentType = 'application/json'
-        Headers = @{ Authorization = 'Bearer ' + $pair[1] }; MaximumRedirection = 0; TimeoutSec = 20 }
-    # Windows PowerShell 5.1 对未标明字符集的 JSON 可能按系统代码页解码。
-    $reply = Invoke-WebRequest @request -UseBasicParsing -Body '{}'
-    $plan = [Text.Encoding]::UTF8.GetString($reply.RawContentStream.ToArray()) | ConvertFrom-Json
+    $plan = Get-DevicePlan $request $urgent
     $reports = @()
+    $readyAt = [DateTime]::UtcNow
     $code = 0
     foreach ($item in $plan.folders) {
         $report = @{ id = $item.id; ok = $false; bytes = 0L; files = 0L }
@@ -81,23 +225,30 @@ function Invoke-ManagedPush {
         }
         $path = $sub.Insert(1, ':').Replace('/', '\')
         try {
-            $info = [IO.DirectoryInfo]::new($path)
-            while ($null -ne $info) {
-                if (-not $info.Exists -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                    throw '目录不可用或含重解析点'
-                }
-                $info = $info.Parent
-            }
+            Assert-LocalFolder ([IO.DirectoryInfo]::new($path))
             if ($runner.StartsWith($path + '\', [StringComparison]::OrdinalIgnoreCase) -or
                 ($env:QM_SCRIPT -and $env:QM_SCRIPT.StartsWith($path + '\', [StringComparison]::OrdinalIgnoreCase))) {
                 throw '请将脚本移出备份范围'
             }
             $batch = @{ Remaining = 2; Bytes = 0L; Files = 0L }
-            & $temp -Source $path -Subdir $sub -Dest $config.mount -Queue $config.queue -Client $config.device -CapacityBatch $batch -ExcludeNames $item.exclude
+            $transfer = $null
+            if ($item.transfer) {
+                $id = [string]$item.id
+                if ($id -cnotmatch '^[0-9a-f]{20}$' -or $config.transfers.$id -cne $sub) {
+                    throw '转存目录未获本机授权，请重新安装脚本'
+                }
+                $transfer = @{ Id = $id; Request = $request; Revision = $plan.revision; Allowed = $config.transfers }
+            }
+            $monitor = @{ Id = $item.id; Request = $request; Revision = $plan.revision; Allowed = $config.transfers
+                Urgent = $urgent; Dir = $artifacts; Remote = ([string]$plan.remote_dir).TrimEnd('/') }
+            $reserve = if ($null -eq $plan.reserve_bytes) { 5GB } else { [long]$plan.reserve_bytes }
+            & $temp -Monitor $monitor -ReserveBytes $reserve -Transfer $transfer -Source $path -Subdir $sub -Dest $config.mount -Queue $config.queue -Client $config.device -CapacityBatch $batch -ExcludeNames $item.exclude
             if ($LASTEXITCODE -ne 0 -or $batch.Remaining -ne 1) { throw '推送失败' }
+            if ($transfer) { $report.removed = [long]$batch.Removed }
             $report.ok = $true
             $report.bytes = $batch.Bytes
             $report.files = $batch.Files
+            if ($urgent -contains $item.id -and $batch.ReadyAt -gt $readyAt) { $readyAt = $batch.ReadyAt }
             $report.sent = $batch.Sent
             $report.sent_bytes = $batch.SentBytes
         } catch {
@@ -106,8 +257,25 @@ function Invoke-ManagedPush {
         }
     }
     if ($reports.Count) {
-        $payload = @{ revision = $plan.revision; results = $reports } | ConvertTo-Json -Depth 4 -Compress
-        $null = Invoke-RestMethod @request -Body $payload
+        $payload = @{ urgent = $urgent; revision = $plan.revision; results = $reports; transfers = $config.transfers } | ConvertTo-Json -Depth 4 -Compress
+        $null = Invoke-RestMethod @request -Body ([Text.Encoding]::UTF8.GetBytes($payload))
+        # 只有单独放置了计划执行授权才触发整批上传，使用配置文件自己的地址。
+        $accessPath = Join-Path $dir 'upload.qm-access.json'
+        if (($reports | Where-Object { $_.sent -gt 0 -and $urgent -contains $_.id }) -and [IO.File]::Exists($accessPath)) {
+            try {
+                $access = [IO.File]::ReadAllText($accessPath) | ConvertFrom-Json
+                $baseUrl = $access.base_url.TrimEnd('/')
+                if ($baseUrl -cne ($request.Uri -replace '/device-sync/[0-9]+$', '/v1') -or
+                    $access.grant.mode -ne 'managed' -or $access.grant.device_ids -notcontains $config.id -or
+                    $access.grant.permissions -notcontains 'upload' -or [long]$plan.job -le 0) {
+                    throw '上传授权与当前设备不匹配'
+                }
+                # 让最后一份产物越过 NAS 的 120 秒静置门槛，避免空跑。
+                $delay = [Math]::Min(121, [Math]::Ceiling(($readyAt - [DateTime]::UtcNow).TotalSeconds))
+                if ($delay -gt 0) { Start-Sleep -Seconds $delay }
+                $null = Invoke-RestMethod -Method Post -Uri "$baseUrl/tasks/$([long]$plan.job)/run" -MaximumRedirection 0 -TimeoutSec 20 -Headers @{ Authorization = 'Bearer ' + $access.token }
+            } catch { Write-Warning '未能立即触发 NAS 上传，将由原计划处理' }
+        }
     }
     $script:code = $code
 }

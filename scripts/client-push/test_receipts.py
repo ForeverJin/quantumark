@@ -133,6 +133,56 @@ class ReceiptTest(unittest.TestCase):
         push(1)
         self.assertFalse(target.exists())
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "需要 Linux")
+    def test_managed_transfer(self):
+        from unittest.mock import patch
+        self.db.execute("INSERT OR REPLACE INTO settings VALUES('inbound_source', ?)",
+                        (json.dumps(dict(path="/upload", defaults={})),))
+        self.db.commit()
+        src = self.root / "src"
+        dest = self.root / "share"
+        src.mkdir()
+        dest.mkdir()
+        local = src / "资料.txt"
+        local.write_bytes(b"abc")
+        _, device = self.call("POST", "/api/devices", dict(
+            name="pc", platform="linux", job=1, schedule="manual"), self.admin)
+        url = "/api/devices/" + str(device["id"])
+        self.call("POST", url, dict(op="save_folder", source=str(src), label="资料",
+                                    schedule="", transfer=True), self.admin)
+        token = secrets.token_hex(32)
+        _, script = self.call("POST", url + "/install", dict(
+            secret=token, mount=str(dest), roots=[str(src)]), self.admin)
+        endpoint = f"http://127.0.0.1:{self.port}/api/device-sync/{device['id']}"
+        pair = json.dumps([endpoint, token]).encode().hex()
+        scope = dict(__name__="test", __file__=str(self.root / "device.py"))
+        exec(compile(script["script"].replace("__PAIR__", pair), "device.py", "exec"), scope)
+        scope["folder"] = self.root / "state"
+        scope["folder"].mkdir()
+        scope["runner"] = scope["folder"] / "runner"
+        _, profile = self.call("GET", "/api/devices", {}, self.admin)
+        fid = profile["items"][0]["folders"][0]["id"]
+
+        def run():
+            self.call("POST", url, dict(op="run", id=fid), self.admin)
+            with patch("os.path.ismount", return_value=True):
+                self.assertEqual(scope["locked_push"](), 0)
+
+        run()
+        queued, = dest.rglob("资料.txt")
+        self.assertEqual(queued.read_bytes(), local.read_bytes())
+        self.assertTrue(local.exists())
+        rel = queued.relative_to(dest / "family").as_posix()
+        self.db.execute("INSERT INTO files VALUES(1,?,3,1,?,?,1)",
+                        (rel, "a9993e364706816aba3e25717850c26c9cd0d89d", "/backup/" + rel))
+        self.db.commit()
+        queued.unlink()
+        run()
+        self.assertFalse(local.exists())
+        self.assertTrue(src.exists())
+        _, profile = self.call("GET", "/api/devices", {}, self.admin)
+        self.assertEqual(profile["items"][0]["folders"][0]["history"][0]["removed"], 1)
+
     def test_python(self):
         self.run_client(False)
 

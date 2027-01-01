@@ -49,6 +49,7 @@ struct Inner {
     sealer: Arc<Sealer>,
     config: Config,
     tx: mpsc::Sender<WorkItem>,
+    serial: Mutex<()>,
     current: Mutex<Option<(i64, RunCtx)>>,
     /// 正在跑或排队中的备份任务
     active: Mutex<HashMap<i64, String>>,
@@ -61,6 +62,11 @@ struct Inner {
 }
 
 impl Runner {
+    /// 手动上传不插入备份队列，但和备份、恢复共用云端写入名额。
+    pub fn try_upload(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.inner.serial.try_lock().ok()
+    }
+
     pub fn start(store: Arc<Store>, sealer: Arc<Sealer>, config: Config) -> Runner {
         let (tx, mut rx) = mpsc::channel::<WorkItem>(64);
         let inner = Arc::new(Inner {
@@ -68,6 +74,7 @@ impl Runner {
             sealer,
             config,
             tx,
+            serial: Mutex::new(()),
             current: Mutex::new(None),
             active: Mutex::new(HashMap::new()),
             cancels: Mutex::new(HashMap::new()),
@@ -79,6 +86,7 @@ impl Runner {
         };
         tokio::spawn(async move {
             while let Some(item) = rx.recv().await {
+                let _guard = inner.serial.lock().await;
                 let worker = Runner {
                     inner: inner.clone(),
                 };
@@ -144,6 +152,16 @@ impl Runner {
 
     fn alert(&self, event: String) {
         crate::alerts::notify(&self.inner.store, &self.inner.sealer, event);
+    }
+
+    pub async fn file_progress(&self, id: i64, rel: &str, size: u64) -> Option<serde_json::Value> {
+        self.inner
+            .current
+            .lock()
+            .await
+            .as_ref()
+            .filter(|(job, _)| *job == id)
+            .and_then(|(_, ctx)| ctx.file_progress(rel, size))
     }
 
     pub async fn progress(&self, id: i64) -> Option<serde_json::Value> {

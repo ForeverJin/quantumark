@@ -12,6 +12,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use sha1::{Digest, Sha1};
+use tokio::io::{AsyncRead, ReadBuf};
 
 use super::{
     LocalFile, RemoteDirCache, RunAbort, RunCtx, cleanup_pending, ensure_dir_cached, inbound,
@@ -855,6 +857,12 @@ async fn apply_inbound_tombstones(
                 .map_err(RunAbort::Error)?;
             continue;
         };
+        if transfer_path(&row.rel) {
+            store
+                .mark_tombstone(row.id, ts::SKIPPED, Some("转存批次不接受同步删除"))
+                .map_err(RunAbort::Error)?;
+            continue;
+        }
         if local_rels.contains(row.rel.as_str()) {
             store
                 .mark_tombstone(
@@ -1139,6 +1147,64 @@ struct PendingUpload {
     expect_existing: bool,
 }
 
+// 转存批次用独立路径，普通增量文件不增加计算和查询开销。
+fn transfer_path(rel: &str) -> bool {
+    let mut parts = rel.split('/');
+    parts.next();
+    parts
+        .next()
+        .and_then(|v| v.strip_prefix("转存-"))
+        .is_some_and(|id| id.len() == 20 && id.bytes().all(|v| v.is_ascii_hexdigit()))
+        && parts
+            .next()
+            .is_some_and(|batch| batch.len() == 32 && batch.bytes().all(|v| v.is_ascii_hexdigit()))
+        && parts.next().is_some()
+}
+
+// 计算实际送给 CD2 的字节摘要，不重读可能已被替换的中转文件。
+struct TransferReader {
+    file: tokio::fs::File,
+    digest: Arc<std::sync::Mutex<Sha1>>,
+}
+
+impl AsyncRead for TransferReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let start = buf.filled().len();
+        let result = std::pin::Pin::new(&mut self.file).poll_read(cx, buf);
+        if buf.filled().len() > start {
+            self.digest.lock().unwrap().update(&buf.filled()[start..]);
+        }
+        result
+    }
+}
+
+async fn verify_transfer(
+    dest: &dyn Destination,
+    dst: &str,
+    size: u64,
+    digest: &str,
+) -> Result<(), DestError> {
+    if let Some(entry) = dest.stat(dst).await?
+        && !entry.is_dir
+        && entry.name == split_path(dst).1
+        && entry.size == size as i64
+        && entry
+            .sha1
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .is_none_or(|s| s.eq_ignore_ascii_case(digest))
+    {
+        return Ok(());
+    }
+    Err(DestError::Transient(
+        "转存正式文件尚未通过核对，保留源文件".into(),
+    ))
+}
+
 /// 阶段一：打开本地文件写进临时名，不等 CD2 传到 115。
 async fn stage_one(
     ctx: &RunCtx,
@@ -1146,6 +1212,7 @@ async fn stage_one(
     f: &LocalFile,
     dst: &str,
     expect_existing: bool,
+    digest: Option<Arc<std::sync::Mutex<Sha1>>>,
 ) -> Result<StagedUpload, DestError> {
     let total = f.size.max(0) as u64;
     ctx.info(format!(
@@ -1161,7 +1228,7 @@ async fn stage_one(
     let file = tokio::fs::File::open(&f.abs)
         .await
         .map_err(|e| DestError::Other(format!("打开 {} 失败: {e}", f.abs)))?;
-    let progress = ctx.upload_counter();
+    let progress = ctx.file_counter(&f.rel, total);
     let cancel = ctx.cancel_flag();
 
     let ticker = {
@@ -1183,7 +1250,10 @@ async fn stage_one(
     let result = dest
         .stage_upload(UploadRequest {
             dst_path: dst,
-            reader: Box::new(file),
+            reader: match digest {
+                Some(digest) => Box::new(TransferReader { file, digest }),
+                None => Box::new(file),
+            },
             expected_len: Some(total),
             expect_existing,
             progress,
@@ -1219,14 +1289,22 @@ async fn commit_chunk(
     // 之间换上新版本：此时发上去的是旧内容，而本地那份唯一副本会被「上传后删本地」
     // 删掉。发现不一致就回滚临时名，留到下一轮，不算失败、不进隔离。
     let mut set = tokio::task::JoinSet::new();
+    let digests: Vec<_> = items
+        .iter()
+        .map(|item| {
+            (opts.inbound.is_some() && transfer_path(&item.file.rel))
+                .then(|| Arc::new(std::sync::Mutex::new(Sha1::new())))
+        })
+        .collect();
     for (idx, item) in items.iter().enumerate() {
+        let digest = digests[idx].clone();
         let dest = dest.clone();
         let ctx = ctx.clone();
         let file = item.file.clone();
         let dst = item.dst.clone();
         let expect_existing = item.expect_existing;
         set.spawn(async move {
-            let res = stage_one(&ctx, dest.as_ref(), &file, &dst, expect_existing).await;
+            let res = stage_one(&ctx, dest.as_ref(), &file, &dst, expect_existing, digest).await;
             let deferred = match &res {
                 Ok(staged) if !staged.temp_path.is_empty() && !local_still_matches(&file) => {
                     let _ = dest.delete(&staged.temp_path).await;
@@ -1292,18 +1370,30 @@ async fn commit_chunk(
 
     for ((idx, _), outcome) in ready.into_iter().zip(outcomes) {
         let item = &items[idx];
+        let digest = digests[idx]
+            .as_ref()
+            .map(|h| hex::encode(h.lock().unwrap().clone().finalize()));
+        let outcome = match (outcome, &digest) {
+            (Ok(out), Some(hash)) => {
+                ctx.checkpoint()?;
+                verify_transfer(dest.as_ref(), &item.dst, out.size as u64, hash)
+                    .await
+                    .map(|()| out)
+            }
+            (other, _) => other,
+        };
         match outcome {
             Ok(out) => {
                 store.remove_pending(item.pending_id).ok();
-                store
-                    .upsert_file(&index_row(
-                        job_id,
-                        &item.file.rel,
-                        out.size,
-                        item.file.mtime_ns,
-                        &item.dst,
-                    ))
-                    .map_err(RunAbort::Error)?;
+                let mut row = index_row(
+                    job_id,
+                    &item.file.rel,
+                    out.size,
+                    item.file.mtime_ns,
+                    &item.dst,
+                );
+                row.sha1 = digest;
+                store.upsert_file(&row).map_err(RunAbort::Error)?;
                 ctx.with_stats(|s| {
                     if opts.inbound.is_some() {
                         s.backlog_files = s.backlog_files.saturating_sub(1);
@@ -2174,6 +2264,48 @@ mod tests {
         assert!(store.load_files(id).unwrap().is_empty());
         store.save_device_capacity(id, "pc", 10, 1, 1).unwrap();
         assert_eq!(store.list_inbound_devices(id).unwrap()[0].source_bytes, Some(0));
+    }
+
+    #[tokio::test]
+    async fn 转存仅在正式文件通过核对后生成内容回执() {
+        let rel = "mac/转存-0123456789abcdef0123/0123456789abcdef0123456789abcdef/Users/a.txt";
+        let src = inbox_with(&[(rel, b"abc")]);
+        let (_sd, store, job_id) = store_with_job().await;
+        let dest = Arc::new(FakeDest::new());
+        let opts = inbound_opts(src.path().to_str().unwrap());
+        let remote = "/115open/inbox";
+        let query = [(rel.to_string(), 3)];
+        let (ctx, _log) = test_ctx(fast_policy());
+        *dest.risk_stat_on.lock().unwrap() = Some("a.txt".into());
+        let result = run(&ctx, &as_dyn(&dest), &store, job_id, remote, &opts).await;
+        assert!(matches!(result, Err(RunAbort::RiskControl(_))));
+        assert!(src.path().join(rel).exists());
+        assert_eq!(
+            store.transfer_hashes(job_id, remote, &query).unwrap(),
+            [None]
+        );
+
+        *dest.risk_stat_on.lock().unwrap() = None;
+        let (ctx, _log) = test_ctx(fast_policy());
+        run(&ctx, &as_dyn(&dest), &store, job_id, remote, &opts)
+            .await
+            .unwrap();
+        assert!(!src.path().join(rel).exists());
+        assert_eq!(dest.list_count(), 0);
+        assert_eq!(
+            store.transfer_hashes(job_id, remote, &query).unwrap(),
+            [Some("a9993e364706816aba3e25717850c26c9cd0d89d".into())]
+        );
+        assert_eq!(
+            store.transfer_hashes(job_id, "/other", &query).unwrap(),
+            [None]
+        );
+        assert_eq!(
+            store
+                .transfer_hashes(job_id, remote, &[(rel.into(), 4)])
+                .unwrap(),
+            [None]
+        );
     }
 
     #[tokio::test]

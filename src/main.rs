@@ -107,6 +107,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         runner,
         config: cfg.clone(),
         transfers: Default::default(),
+        windows_pairings: Default::default(),
+        cloud_downloads: Default::default(),
+        cloud_uploads: Default::default(),
+        device_progress: Default::default(),
         setup_code,
     });
 

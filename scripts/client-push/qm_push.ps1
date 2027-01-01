@@ -70,6 +70,9 @@ param(
     [switch]$Adopt,
     [string]$StateDir = (Join-Path $env:LOCALAPPDATA "quantumark-push"),
     [string]$ReceiptConfig,
+    [hashtable]$Transfer,
+    [hashtable]$Monitor,
+    [ValidateRange(0L,9223372036854775807L)][long]$ReserveBytes = 5GB,
     [string]$Queue,
     [string[]]$ExcludeNames = @(),
     [int]$IntervalSeconds = 0,
@@ -190,6 +193,125 @@ function Save-Manifest {
     Move-Item -LiteralPath $tmp -Destination $ManifestPath -Force
 }
 
+# UNC 共享按当前用户的配额计算可用空间。检测失败时保留断点。
+function Get-ShareFreeBytes([string]$Path) {
+    if (-not ('Quantumark.Space' -as [type])) {
+        Add-Type -Namespace Quantumark -Name Space -MemberDefinition '
+            [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
+            public static extern bool GetDiskFreeSpaceEx(string path, out ulong free, out ulong total, out ulong available);'
+    }
+    [uint64]$free = 0
+    [uint64]$disk = 0
+    [uint64]$available = 0
+    if (-not [Quantumark.Space]::GetDiskFreeSpaceEx(($Path.TrimEnd('\') + '\'), [ref]$free, [ref]$disk, [ref]$available)) {
+        throw '无法读取 SMB 共享剩余空间'
+    }
+    return $free
+}
+
+function Send-FileProgress([string]$Phase, [long]$Done, [long]$Speed = 0) {
+    $progress = @{ name = $file.Name; size = $size; done = $Done; speed = $Speed; phase = $Phase }
+    if ($Monitor) {
+        $progress.id = $Monitor.Id
+        if ($Transfer -and $rel -cmatch '^[^/]+/[0-9]{4}-[0-9]{2}-[0-9]{2}/([a-f0-9]{32})/[^/]+$') {
+            $artifact = $Matches[1]
+            $ticket = Join-Path $Monitor.Dir "$artifact.pending"
+            if ([IO.File]::Exists($ticket) -and [IO.File]::ReadAllText($ticket) -ceq $Monitor.Id) {
+                $record = $progress.Clone()
+                $record.id = $artifact
+                $record.folder = $Monitor.Id
+                $record.batch = $fileBatch
+                $record.rel = $rel
+                $record.updated = [DateTime]::UtcNow.ToString('o')
+                $record.cloud_path = "$($Monitor.Remote)/$Client/转存-$($Monitor.Id)/$fileBatch/$Subdir/$rel"
+                $record.verified = $Phase -eq 'confirmed'
+                $statusFile = Join-Path $Monitor.Dir "$artifact.json"
+                try {
+                    [IO.File]::WriteAllText("$statusFile.tmp", ($record | ConvertTo-Json -Compress))
+                    Move-Item -LiteralPath "$statusFile.tmp" -Destination $statusFile -Force
+                    if ($record.verified) { [IO.File]::Delete($ticket) }
+                } catch { Write-Warning '无法更新本机单文件进度' }
+            }
+        }
+        # 小文件只记本机状态，避免逐文件请求拖慢批量投递。
+        if ($size -ge 64MB) {
+            try {
+                $httpProgress = $Monitor.Request.Clone()
+                $httpProgress.TimeoutSec = 3
+                $msg = @{ progress = $progress; revision = $Monitor.Revision
+                    transfers = $Monitor.Allowed; urgent = $Monitor.Urgent } | ConvertTo-Json -Depth 5 -Compress
+                $null = Invoke-RestMethod @httpProgress -Body ([Text.Encoding]::UTF8.GetBytes($msg))
+            } catch { Write-Verbose '进度上报失败，继续复制' }
+        }
+    }
+    if ($Phase -eq 'copying' -and $size -ge 64MB) {
+        Write-Progress -Activity '投递到 NAS' -Status ("{0}  {1:N1} MB/s" -f $file.Name, ($Speed / 1MB)) -PercentComplete (100.0 * $Done / [Math]::Max(1L,$size))
+    }
+}
+
+function Assert-ShareSpace([long]$Remaining) {
+    if ((Get-ShareFreeBytes $shareRoot) -lt ($Remaining + $ReserveBytes)) {
+        $copyState.Paused = $true
+        Send-FileProgress 'waiting_space' $copyState.Done
+        throw '共享空间不足，保留断点，等待下次推送'
+    }
+}
+
+function Copy-Resumable([IO.Stream]$SourceStream, [IO.Stream]$OutputStream, [long]$Length) {
+    $buffer = [byte[]]::new($ChunkSize)
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    if ($OutputStream.Length -gt $Length) { $OutputStream.SetLength(0) }
+    # 共享上的旧断点不可信。核对全部已有字节，从第一个不匹配的块重新写入。
+    if ($OutputStream.Length) {
+        Send-FileProgress 'checking' 0
+        $prior = [byte[]]::new($ChunkSize)
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try {
+            while ($copyState.Done -lt $OutputStream.Length) {
+                $n = [int][Math]::Min([long]$ChunkSize, ($OutputStream.Length - $copyState.Done))
+                foreach ($pair in @(@($SourceStream,$buffer), @($OutputStream,$prior))) {
+                    $offset = 0
+                    while ($offset -lt $n) {
+                        $read = $pair[0].Read($pair[1], $offset, ($n - $offset))
+                        if (-not $read) { throw '核对断点时文件长度变化' }
+                        $offset += $read
+                    }
+                }
+                if ([Convert]::ToBase64String($hash.ComputeHash($buffer,0,$n)) -cne
+                    [Convert]::ToBase64String($hash.ComputeHash($prior,0,$n))) {
+                    $SourceStream.Position = $copyState.Done
+                    $OutputStream.Position = $copyState.Done
+                    $OutputStream.SetLength($copyState.Done)
+                    break
+                }
+                $copyState.Done += $n
+                if ($timer.Elapsed.TotalSeconds -ge 5) {
+                    Send-FileProgress 'checking' $copyState.Done
+                    $timer.Restart()
+                }
+            }
+        } finally { $hash.Dispose() }
+    }
+    Assert-ShareSpace ($Length - $copyState.Done)
+    $checked = $last = $copyState.Done
+    Send-FileProgress 'copying' $last
+    $timer.Restart()
+    while (($n = $SourceStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+        $OutputStream.Write($buffer, 0, $n)
+        $copyState.Done += $n
+        if ($copyState.Done - $checked -ge 256MB) {
+            Assert-ShareSpace ($Length - $copyState.Done)
+            $checked = $copyState.Done
+        }
+        if ($timer.Elapsed.TotalSeconds -ge 5) {
+            Send-FileProgress 'copying' $copyState.Done (($copyState.Done - $last) / $timer.Elapsed.TotalSeconds)
+            $last = $copyState.Done
+            $timer.Restart()
+        }
+    }
+    if ($copyState.Done -ne $Length) { throw '复制长度不符' }
+}
+
 function Normalize-Subdir([string]$Value) {
     $text = $Value.Trim().Replace('\', '/').Trim('/')
     if ([string]::IsNullOrEmpty($text)) { return "" }
@@ -277,7 +399,14 @@ if ($destFull.Equals($srcFull, [System.StringComparison]::OrdinalIgnoreCase) -or
 
 $Layout = if ($Subdir) { "{0}::{1}/{2}" -f $destFull, $Client, $Subdir } else { "{0}::{1}" -f $destFull, $Client }
 $Base = Join-Path $Dest $Client
-if ($Subdir) {
+if ($Transfer) {
+    if ($DryRun -or $Adopt -or $Full -or $ReceiptConfig -or $Transfer.Id -cnotmatch '^[0-9a-f]{20}$') {
+        Stop-Fatal '转存仅适用于受管目录'
+    }
+    $Base = Join-Path $Base ("转存-" + $Transfer.Id)
+    $batchId = [guid]::NewGuid().ToString('N')
+}
+elseif ($Subdir) {
     $Base = Join-Path $Base ($Subdir.Replace('/', '\'))
 }
 try {
@@ -293,6 +422,12 @@ if (-not [System.IO.Directory]::Exists($StateDir)) {
     catch { Stop-Fatal "清单目录不可写（可用 -StateDir 指定）: $StateDir : $($_.Exception.Message)" }
 }
 $ManifestPath = Join-Path $StateDir "$Client.json"
+if ($Transfer) {
+    if ($StateDir.StartsWith($srcFull + '\', [StringComparison]::OrdinalIgnoreCase) -or $StateDir -eq $srcFull) {
+        Stop-Fatal '转存源目录不能包含本机清单'
+    }
+    $ManifestPath = Join-Path $StateDir ("transfer-" + $Transfer.Id + ".json")
+}
 
 # ---------- 读取已发送清单 ----------
 # 清单按「布局」分开存：同一客户端推多个目录、或改了 -Subdir，互不影响。
@@ -310,6 +445,7 @@ if ([System.IO.File]::Exists($ManifestPath)) {
                         mtime = [int64]$prop.Value.mtime
                         queueTicks = [int64]$prop.Value.queueTicks
                         receipt = [string]$prop.Value.receipt
+                        batch = [string]$prop.Value.batch
                     }
                 }
                 $layouts[$layoutProp.Name] = $entry
@@ -322,7 +458,7 @@ if ([System.IO.File]::Exists($ManifestPath)) {
     }
 }
 $FirstForLayout = -not $layouts.ContainsKey($Layout)
-$AdoptMode = $Adopt -or ($FirstForLayout -and -not $Full)
+$AdoptMode = -not $Transfer -and ($Adopt -or ($FirstForLayout -and -not $Full))
 if ($AdoptMode) {
     Write-Log "先检查目标里已有的文件（大小 + mtime 一致就认领，不重复复制）"
 }
@@ -335,7 +471,7 @@ $layouts[$Layout] = $files
 # 读取共享里的删除标记（可能还包含上一轮服务端没处理掉的路径）
 $TombstonePath = Join-Path $Base $Tombstone
 $pending = [System.Collections.Generic.HashSet[string]]::new()
-if ([System.IO.File]::Exists($TombstonePath)) {
+if (-not $Transfer -and [System.IO.File]::Exists($TombstonePath)) {
     try {
         $tj = [System.IO.File]::ReadAllText($TombstonePath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
         if ($tj -is [string]) {
@@ -365,6 +501,29 @@ if ($ReceiptConfig) {
 }
 $srcPrefix = $srcFull + '\'
 
+# 转存仅用本机清单发起查询，清理对象始终来自下方重新扫描的授权目录。
+$confirmed = @{}
+if ($Transfer) {
+    $http = $Transfer.Request
+    $keys = @($files.Keys | Where-Object {
+        $files[$_].batch -cmatch '^[0-9a-f]{32}$' -and -not ($_.Split('/') | Where-Object { $_ -in $ExcludeNames })
+    })
+    for ($start = 0; $start -lt $keys.Count; $start += 128) {
+        $end = [Math]::Min($start + 128, $keys.Count)
+        $rows = @(for ($i = $start; $i -lt $end; $i++) {
+            $key = $keys[$i]
+            @{ rel = $key; batch = $files[$key].batch; size = $files[$key].size }
+        })
+        $query = @{ transfers = $Transfer.Allowed; revision = $Transfer.Revision
+            urgent = $Monitor.Urgent; check = @{ id = $Transfer.Id; files = $rows } } | ConvertTo-Json -Depth 6 -Compress
+        $response = Invoke-RestMethod @http -Body ([Text.Encoding]::UTF8.GetBytes($query))
+        if ($response.hashes.Count -ne $rows.Count) { Stop-Fatal '转存回执数量不符' }
+        for ($i = $start; $i -lt $end; $i++) {
+            $confirmed[$keys[$i]] = $response.hashes[$i - $start]
+        }
+    }
+}
+
 foreach ($file in Get-FilesRecursive $srcFull) {
     $name = $file.Name
     if ($name -like '*.qm-managed*' -or $name -like '*.qm-receipt*' -or $name -like 'quantumark-*.qm-access*.json' -or $name -in @('qm_push.py', 'qm_push.ps1', 'qm_push.command', 'qm_push.cmd', '.DS_Store', 'Thumbs.db', $Tombstone) -or
@@ -390,7 +549,45 @@ foreach ($file in Get-FilesRecursive $srcFull) {
 
     $sourceBytes += $size
     $target = Join-Path $Base $rel.Replace('/', '\')
-    if ($AdoptMode) {
+    if ($Transfer) {
+        $prev = $files[$rel]
+        $fileBatch = $batchId
+        $suffix = ($Subdir + '/' + $rel).Replace('/', '\')
+        if ($confirmed.ContainsKey($rel) -and $prev.size -eq $size -and $prev.mtime -eq $mtime) {
+            $fileBatch = $prev.batch
+            if ($confirmed[$rel]) {
+                try {
+                    $parent = $file.Directory
+                    while ($null -ne $parent) {
+                        if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '路径已变化' }
+                        $parent = $parent.Parent
+                    }
+                    $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA1 -ErrorAction Stop).Hash
+                    $file.Refresh()
+                    if (-not $file.Exists -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                        $file.Length -ne $size -or $file.LastWriteTimeUtc.Ticks -ne $mtime -or
+                        $hash -notmatch '^[0-9a-f]{40}$' -or $hash -ne $confirmed[$rel]) {
+                        throw '源文件已变化'
+                    }
+                    [IO.File]::Delete($file.FullName)
+                    Send-FileProgress 'confirmed' $size
+                    $CapacityBatch.Removed = [long]$CapacityBatch.Removed + 1
+                    $total--
+                    $sourceBytes -= $size
+                } catch {
+                    $failed++
+                    Write-Log '转存核对或删除失败，保留原件并在下轮重试'
+                }
+                $files.Remove($rel)
+                continue
+            }
+            $oldTarget = Join-Path (Join-Path $Base $prev.batch) $suffix
+            if ([IO.File]::Exists($oldTarget)) { continue }
+            if ($prev.receipt -ne 'copying') { $fileBatch = $batchId }
+        }
+        $target = Join-Path (Join-Path $Base $fileBatch) $suffix
+    }
+    elseif ($AdoptMode) {
         $exact = $false
         $bySize = $false
         try {
@@ -450,18 +647,21 @@ foreach ($file in Get-FilesRecursive $srcFull) {
         continue
     }
 
+    $copyState = @{ Done = 0L; Paused = $false }
     $part = "$target.part"
     try {
         [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($target)) | Out-Null
 
+        if ($Transfer -and ($size -ge 64MB -or $Monitor.Urgent -contains $Transfer.Id)) {
+            # 在写入前持久化批次，进程被终止后仍能定位原断点。
+            $files[$rel] = @{ size = $size; mtime = $mtime; receipt = 'copying'; batch = $fileBatch }
+            Save-Manifest
+        }
         $in = [System.IO.File]::OpenRead($file.FullName)
         try {
-            $out = [System.IO.File]::Open($part, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            $out = [System.IO.File]::Open($part, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
             try {
-                $buffer = [byte[]]::new($ChunkSize)
-                while (($n = $in.Read($buffer, 0, $buffer.Length)) -gt 0) {
-                    $out.Write($buffer, 0, $n)
-                }
+                Copy-Resumable $in $out $size
                 if ($Fsync) { $out.Flush($true) }
             }
             finally { $out.Dispose() }
@@ -480,6 +680,11 @@ foreach ($file in Get-FilesRecursive $srcFull) {
         $queueTicks = if ($ReceiptConfig) { [System.IO.File]::GetLastWriteTimeUtc($part).Ticks } else { $mtime }
         Move-Item -LiteralPath $part -Destination $target -Force
         $files[$rel] = @{ size = $size; mtime = $mtime; queueTicks = $queueTicks; receipt = 'pending' }
+        if ($Transfer) { $files[$rel].batch = $fileBatch }
+        if ($Transfer -and $file.LastWriteTimeUtc.AddSeconds(121) -gt $CapacityBatch.ReadyAt) {
+            $CapacityBatch.ReadyAt = $file.LastWriteTimeUtc.AddSeconds(121)
+        }
+        Send-FileProgress 'queued' $size
         $sent++
         $sentBytes += $size
         Write-Log ("已发送 {0}（{1} 字节）" -f $rel, $size)
@@ -487,7 +692,12 @@ foreach ($file in Get-FilesRecursive $srcFull) {
     }
     catch {
         $failed++
-        Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+        if ($copyState.Paused) {
+            Write-Log '共享空间不足，本轮暂停，不处理后续文件或同步删除'
+            Save-Manifest
+            exit 1
+        }
+        Send-FileProgress 'failed' $copyState.Done
         Write-Log ("错误: 写入 {0} 失败: {1}" -f $rel, $_.Exception.Message)
         continue
     }
@@ -497,7 +707,7 @@ foreach ($file in Get-FilesRecursive $srcFull) {
 $deleted = @($files.Keys | Where-Object {
     -not $seen.Contains($_) -and -not ($_.Split('/') | Where-Object { $_ -in $ExcludeNames })
 })
-if ($deleted.Count -gt 0) {
+if (-not $Transfer -and $deleted.Count -gt 0) {
     foreach ($rel in $deleted) {
         $null = $pending.Add($rel)
         if ($DryRun) {
@@ -517,7 +727,7 @@ if ($deleted.Count -gt 0) {
 }
 
 $markerOk = $true
-if (-not $DryRun) {
+if (-not $Transfer -and -not $DryRun) {
     try {
         if ($pending.Count -eq 0) {
             if ([System.IO.File]::Exists($TombstonePath)) {

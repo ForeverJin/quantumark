@@ -12,9 +12,10 @@ function capacityBar(entries, local, cloud, title, fixedOrder = false) {
   if (!entries.length) {
     return `<div class="db-track db-empty" role="img" aria-label="${esc(title)}，暂无数据"></div>`;
   }
-  // 浅灰表示较小一侧，深灰表示差额。分隔线保留每台设备或每个库的悬停区域。
-  const max = Math.max(local || 0, cloud || 0);
-  const fill = !max ? 0 : local == null || cloud == null ? null : Math.min(local, cloud) / max * 100;
+  // 只有同时给出本地与云端容量时才做填充对比；否则按各分段占比着色（如中转与云端分布）。
+  const compare = local != null && cloud != null;
+  const max = compare ? Math.max(local, cloud) : 0;
+  const fill = !compare ? null : !max ? 0 : Math.min(local, cloud) / max * 100;
   const total = entries.reduce((sum, e) => sum + e.weight, 0);
   if (!fixedOrder) entries.sort((a, b) => b.weight - a.weight);
   const segments = entries.map(e => {
@@ -85,7 +86,6 @@ function deviceTransfers(jobs, history = false) {
   }
   return `<section class="transfers">
     <div class="dashboard-heading"><h2>${history ? '当前传输进度' : '设备传输'}</h2>${history ? '' : '<a href="#runs">推送与上传记录 →</a>'}</div>
-    <p class="hint">按设备汇总最近推送、中转目录和云端索引，各阶段独立统计，无法据此确认单个文件已经上传。</p>
     ${plans.map(job=>{
       const rows = [...job.devices];
       const known = new Set(rows.map(d=>d.name));
@@ -165,28 +165,6 @@ function mysqlCapacity(jobs) {
     cloudLabel: complete ? null : '待统计' });
 }
 
-function backupArt() {
-  // 等距投影的存储层和数据轨迹。
-  return `<svg class="backup-art" viewBox="0 0 520 260" fill="none" aria-hidden="true">
-    <defs>
-      <pattern id="dots" width="5" height="5" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".8" fill="#c09aff"/></pattern>
-      <g id="layer" stroke-linejoin="miter">
-        <path d="M-111 0v12l111 53 111-53V0L0 53Z" fill="#352052" stroke="#9362ef" stroke-width="2"/>
-        <path d="M-111 0 0-53 111 0 0 53Z" fill="#1b102e" stroke="#c09aff" stroke-width="1.6"/>
-        <path d="M-94 0 0-45 94 0 0 45Z" fill="url(#dots)" opacity=".56"/>
-        <path d="m-98 12 39 19" stroke="#dfcaff" stroke-width="3"/>
-        <path d="m82 20 6-3m6-3 6-3" stroke="white" stroke-width="3"/>
-      </g>
-    </defs>
-    <path d="M68 84H500M68 160H500M173 6V254M395 6V254M284 0V260" stroke="#694d8a" stroke-dasharray="3 6"/>
-    <g transform="translate(284 84)">
-      <use href="#layer" y="76"/><use href="#layer" y="38"/><use href="#layer"/>
-      <path d="M-34 3 0-14 34 3M0-11v29" stroke="#fff" stroke-linejoin="round" stroke-width="8"/>
-    </g>
-    <path d="M113 51h16m-8-8v16m291 121h16m-8-8v16m25-147h10m-5-5v10M98 210h10m-5-5v10" stroke="#fff"/>
-  </svg>`;
-}
-
 function taskCount(jobs) {
   return S.devices.items.reduce((total,d)=>total+d.folders.length, jobs.length);
 }
@@ -194,13 +172,12 @@ function taskCount(jobs) {
 function dashboardWelcome() {
   const ready = S.dests.length > 0;
   return `<section class="welcome">
-    ${backupArt()}
     <div class="welcome-copy">
-      <div class="prompt">备份设置 · 第 ${ready ? 2 : 1} 步，共 3 步</div>
+      <div class="prompt">SETUP · 第 ${ready ? 2 : 1} 步，共 3 步</div>
       <h2>${ready ? '创建第一个备份任务' : '连接云端目的地'}</h2>
       <p>${ready ? '选择要备份的目录或数据库，设置运行时间。' : '使用 CloudDrive2 地址和凭据，指定云端备份目录。'}</p>
       <div class="welcome-actions">
-        <button data-act="begin-backup" data-view="${ready ? 'jobs' : 'dests'}">${navIcon('plus')}${ready ? '新建任务' : '配置目的地'}</button>
+        <button class="primary" data-act="begin-backup" data-view="${ready ? 'jobs' : 'dests'}">${navIcon('plus')}${ready ? '新建任务' : '配置目的地'}</button>
         <button data-act="tab" data-view="restore">${navIcon('restore')}从云端恢复</button>
       </div>
     </div>
@@ -212,7 +189,7 @@ function dashboardWelcome() {
   </ol>`;
 }
 
-function backupHealth(jobs) {
+function healthSummary(jobs) {
   const days = S.overview.health_days || 7;
   const threshold = Date.now() / 1000 - days * 86400;
   const last = jobs.reduce((latest,j) => (j.last_success_at || 0) > (latest?.last_success_at || 0) ? j : latest,null);
@@ -224,47 +201,132 @@ function backupHealth(jobs) {
   const count = pending.reduce((n,p) => n + p.files, 0);
   const bytes = pending.reduce((n,p) => n + p.bytes, 0);
   const waiting = !plans.length ? '暂无上传计划' : partial ? '部分目录待统计' : fmtBytes(bytes);
-  const card = (label,value,detail,cls,href) =>
-    `<a href="#${href}" class="${cls}"><span>${label}</span><strong>${esc(value)}</strong><small>${esc(detail)}</small></a>`;
   const alerts = jobs.filter(j => failed(j) || stale(j));
   const enabled = jobs.filter(j => j.enabled);
   const unverified = enabled.filter(j => !j.last_success_at).length;
   const interrupted = enabled.filter(j => j.last_run?.status === 'cancelled').length;
   const problem = pending.some(p => p.failed || p.quarantined) || plans.some(j => j.inbox?.unavailable || j.inbox?.incomplete);
-  const status = alerts.length || problem ? ['warn','需要关注']
-    : !enabled.length ? ['','全部停用'] : unverified ? ['warn',`${unverified} 个任务尚未成功`]
-    : interrupted ? ['warn',`${interrupted} 个任务上次已停止`] : ['ok','已启用任务近期均有成功记录'];
-  const failures = jobs.filter(failed).length;
-  const outdated = jobs.filter(stale).length;
-  return `<div class="health-title"><h2>备份健康度</h2><span class="badge ${status[0]}">${status[1]}</span></div>
-  <div class="health-grid">
-    ${card('最近成功', last ? (last.last_success_text || fmtTime(last.last_success_at)).slice(5,16) : '暂无',last?.name || '尚无成功记录',last ? 'good' : '', 'runs')}
-    ${card('最近失败', failures,'含部分失败',failures ? 'bad' : '', 'runs')}
-    ${card(`${days} 天未成功`, outdated, '仅统计已启用的任务',outdated ? 'warn' : '', 'jobs')}
-    ${card('中转待上传', partial ? (count ? '≥ ' + count : '—') : count, waiting, count || partial ? 'warn' : '', 'runs')}
+  const runningCount = jobs.filter(j => j.running).length;
+  const status = runningCount ? ['run', `串行队列运行中 · ${runningCount} 个活动计划`]
+    : alerts.length || problem ? ['warn','需要关注']
+    : !enabled.length ? ['warn','全部任务已停用'] : unverified ? ['warn',`${unverified} 个任务尚未成功`]
+    : interrupted ? ['warn',`${interrupted} 个任务上次已停止`] : ['ok','近期启用任务均有成功记录'];
+  return {
+    days, last, alerts, enabled, enabledCount: enabled.length, unverified,
+    count, bytes, partial, waiting, failed, stale, runningCount, status,
+    failures: jobs.filter(failed).length, outdated: jobs.filter(stale).length,
+  };
+}
+
+// 只绘制传入的真实序列；序列全 0 时画水平基线，不编造上扬曲线。
+function kpiSpark(values, label, tone = '') {
+  const nums = (values || []).map(v => Number(v) || 0);
+  const max = Math.max(0, ...nums);
+  const W = 84, H = 26;
+  let points;
+  if (nums.length >= 2 && max > 0) {
+    points = nums.map((v, i) => `${(i / (nums.length - 1) * (W - 4) + 2).toFixed(1)},${(H - 3 - (v / max) * (H - 7)).toFixed(1)}`);
+  } else {
+    points = [`2,${H - 4}`, `${W - 2},${H - 4}`];
+  }
+  return `<svg class="kpi-spark ${tone}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)}"><path d="M${points.join(' L')}"/></svg>`;
+}
+
+function dashboardHeader(jobs) {
+  if (!jobs.length) {
+    return `<div class="dash-head"><div class="dash-title-row">
+      <div class="dash-eyebrow">OVERVIEW / INITIAL SETUP</div>
+      <h1>仪表盘</h1>
+      <p class="dash-summary">配置云端目的地与首个备份任务后，这里会汇总运行矩阵与容量概览。</p>
+    </div></div>`;
+  }
+  const m = healthSummary(jobs);
+  const trend = S.overview.trend || [];
+  const deviceNames = new Set(jobs.filter(j => Array.isArray(j.devices)).flatMap(j => j.devices.map(d => d.name)));
+  const summary = [
+    deviceNames.size ? `${deviceNames.size} 个接入设备` : '',
+    `${jobs.length} 个任务（启用 ${m.enabledCount} 个）`,
+    `${S.overview.destinations ?? 0} 个目的地`,
+  ].filter(Boolean).join(' · ');
+  const lastText = m.last ? `${(m.last.last_success_text || fmtTime(m.last.last_success_at)).replace('T', ' ').slice(0,16)} · ${m.last.name}` : '暂无成功记录';
+  const kpi = (label, tag, tagCls, value, unit, valCls, footHtml, href, sparkHtml = '') =>
+    `<a class="kpi" href="#${href}"><div class="kpi-top"><span>${esc(label)}</span><span class="kpi-tag ${tagCls}">${esc(tag)}</span></div>
+      <div class="kpi-val ${valCls}">${value}<small>${esc(unit)}</small></div>
+      <div class="kpi-bottom"><span class="kpi-foot">${footHtml}</span>${sparkHtml}</div></a>`;
+  return `<div class="dash-head">
+    <div class="dash-title-row">
+      <div class="dash-eyebrow">OVERVIEW / INBOUND PIPELINE / CD2 GATEWAY</div>
+      <h1>仪表盘</h1>
+      <p class="dash-summary">${esc(summary)}</p>
+    </div>
+    <div class="dash-head-side">
+      <span class="dash-state ${m.status[0] === 'ok' ? 'ok' : m.status[0] === 'run' ? 'run' : 'warn'}">${esc(m.status[1])}</span>
+      <span class="dash-last">最近成功 · ${esc(lastText)}</span>
+    </div>
   </div>
-  ${!last && enabled.length && !alerts.length && !jobs.some(j => j.running) ? '<p class="hint">第 3 步 · 在下方运行备份任务，或等待定时执行，再到<a href="#runs">运行记录</a>核对结果。</p>' : ''}
-  ${alerts.length ? `<div class="attention"><h2>异常任务</h2>
-    ${alerts.map(j => {
-      const why = [failed(j) ? (j.last_run.status === 'partial' ? '部分失败' : '失败') : '',
-        stale(j) ? `超过 ${days} 天未成功` : ''].filter(Boolean);
-      return `<div class="alert-line"><strong>${esc(j.name)}</strong><span>${why.join(' · ')}${j.last_run?.error ? ' · ' + esc(truncateText(j.last_run.error,90)) : ''}</span>
+  <div class="kpi-matrix" aria-label="备份关键指标矩阵">
+    ${kpi('启用调度项', 'CRON', '', m.enabledCount, '个', '', `${esc(jobs.length)} 个任务 · ${esc(S.overview.destinations ?? 0)} 个目的地`, 'jobs',
+      kpiSpark(trend.map(d => d.success), '近 7 天每日成功次数趋势'))}
+    ${kpi('中转待上传', 'PENDING', m.count || m.partial ? 'warn' : '', m.partial ? (m.count ? '≥ ' + m.count : '—') : m.count, '个文件', m.count || m.partial ? 'warn' : '', esc(m.waiting), 'runs')}
+    ${kpi(`${m.days} 天未成功`, 'STALE', m.outdated ? 'warn' : '', m.outdated, '个', m.outdated ? 'warn' : '', `仅统计已启用的任务 · ${m.unverified} 个未验证`, 'jobs')}
+    ${kpi('最近失败', 'ERROR', m.failures ? 'bad' : '', m.failures, '次', m.failures ? 'bad' : '', '含部分失败 · 点击查看记录', 'runs',
+      kpiSpark(trend.map(d => d.failed), '近 7 天每日失败次数趋势', m.failures ? 'bad' : ''))}
+  </div>`;
+}
+
+function backupHealthAlerts(jobs) {
+  const m = healthSummary(jobs);
+  return `${!m.last && m.enabledCount && !m.alerts.length && !m.runningCount ? '<p class="hint">第 3 步 · 在下方运行备份任务，或等待定时执行，再到<a href="#runs">运行记录</a>核对结果。</p>' : ''}
+  ${m.alerts.length ? `<div class="attention"><h2>异常任务</h2>
+    ${m.alerts.map(j => {
+      const why = [m.failed(j) ? (j.last_run.status === 'partial' ? '部分失败' : '失败') : '',
+        m.stale(j) ? `超过 ${m.days} 天未成功` : ''].filter(Boolean);
+      return `<div class="alert-line"><strong>${esc(j.name)}</strong><span>${esc(why.join(' · '))}${j.last_run?.error ? ' · ' + esc(truncateText(j.last_run.error,90)) : ''}</span>
         ${j.last_run ? `<button class="small" data-act="open-log" data-run="${j.last_run.id}">查看日志</button>` : '<a href="#jobs">查看任务</a>'}</div>`;
     }).join('')}</div>` : ''}`;
 }
 
 function backupTrend(days) {
   if (!days?.length) return '';
-  const max = Math.max(1, ...days.map(d => d.success + d.failed));
+  const COLS = 4, ROWS = 8, CAP = COLS * ROWS;
   const total = key => days.reduce((n,d) => n + d[key], 0);
   return `<section class="backup-week">
     <div class="dashboard-heading"><h2>近 7 天备份趋势</h2><span>共上传 ${fmtBytes(total('uploaded_bytes'))}</span></div>
     <div class="trend-legend"><span>成功 ${total('success')} 次</span><span>失败或部分失败 ${total('failed')} 次</span></div>
     <ol class="trend-days">${days.map(d => {
-      const desc = `${d.date} · 成功 ${d.success} 次 · 失败或部分失败 ${d.failed} 次 · 上传 ${fmtBytes(d.uploaded_bytes)}`;
+      const count = d.success + d.failed;
+      // 每天固定 4×8 点阵：默认一点一次，绿块在下、红块在上，超出容量时按比例缩放
+      const badDots = count > CAP ? Math.round(d.failed * CAP / count) : d.failed;
+      const okDots = count > CAP ? Math.min(CAP - badDots, Math.round(d.success * CAP / count)) : d.success;
+      const grid = Array.from({length: ROWS}, () => Array(COLS).fill('off'));
+      const okRows = Math.ceil(okDots / COLS), badRows = Math.ceil(badDots / COLS);
+      const fillBlock = (cls, start, n) => {
+        const full = Math.floor(n / COLS), rem = n % COLS;
+        for (let r = 0; r < full; r++) grid[ROWS - 1 - (start + r)].fill(cls);
+        if (rem) {
+          const pad = Math.floor((COLS - rem) / 2);
+          for (let col = pad; col < pad + rem; col++) grid[ROWS - 1 - (start + full)][col] = cls;
+        }
+      };
+      if (okRows + badRows <= ROWS) {
+        fillBlock('ok', 0, okDots);
+        fillBlock('bad', okRows, badDots);
+      } else {
+        // 接近满格且两种颜色都有零头时共用交界行，避免超出点阵行数
+        const lit = okDots + badDots;
+        for (let row = 0; row < ROWS; row++) {
+          const start = (ROWS - 1 - row) * COLS;
+          const n = Math.max(0, Math.min(start + COLS - 1, lit - 1) - Math.max(0, start) + 1);
+          const pad = Math.floor((COLS - n) / 2);
+          for (let col = 0; col < n; col++) grid[row][pad + col] = start + col < okDots ? 'ok' : 'bad';
+        }
+      }
+      const unit = count > CAP ? ` · 每点约 ${(count / CAP).toFixed(1)} 次` : '';
+      const desc = `${d.date} · 成功 ${d.success} 次 · 失败或部分失败 ${d.failed} 次 · 上传 ${fmtBytes(d.uploaded_bytes)}${unit}`;
+      const dots = grid.flat().map(cls => `<i class="${cls}"></i>`);
       return `<li aria-label="${esc(desc)}" title="${esc(desc)}">
         <small>${d.success} / ${d.failed}</small>
-        <div class="day-track"><i style="height:${d.failed * 100 / max}%"></i><i style="height:${d.success * 100 / max}%"></i></div>
+        <div class="day-dots" aria-hidden="true">${dots.join('')}</div>
         <time datetime="${esc(d.date)}">${esc(d.date.slice(5).replace('-','/'))}</time>
       </li>`;
     }).join('')}</ol>
@@ -294,7 +356,7 @@ function liveProgress(jobs) {
         <span>写入 CD2 <b>${p.speed_bps > 0 ? fmtBytes(p.speed_bps) + '/s' : '—'}</b></span>
         <span>预计剩余 <b>${formatRemaining(p.eta_seconds)}</b></span>
         <span>待处理 <b>${pending || '统计中'}</b></span>
-      </div>${counted ? `<progress aria-label="文件处理进度" max="${p.total_files}" value="${p.processed_files}"></progress><small>${p.processed_files} / ${p.total_files} 个文件</small>` : ''}` : ''}
+      </div>${(p.streams || []).map(f => `<small class="mono">写入 CD2 · ${esc(f.name)} · ${fmtBytes(f.done)} / ${fmtBytes(f.size)}${f.speed ? ' · '+fmtBytes(f.speed)+'/s' : ''}</small>`).join('')}${counted ? `<progress aria-label="文件处理进度" max="${p.total_files}" value="${p.processed_files}"></progress><small>${p.processed_files} / ${p.total_files} 个文件</small>` : ''}` : ''}
     </div>`;
   }).join('')}</section>`;
 }
@@ -303,10 +365,10 @@ function dashboardTasks(jobs) {
   const rows = jobs.map((j) => {
     const last = j.last_run;
     return `<tr>
-      <td>${esc(j.name)}<div class="sortcell">${esc(Array.isArray(j.devices) ? 'NAS 上传' : ({mysql:'MySQL',archive:'目录归档',mirror:'目录镜像'})[j.kind])} · ${esc(j.remote_dir)}</div></td>
+      <td>${esc(j.name)}<div class="sortcell mono" title="${esc(j.remote_dir)}">${esc(Array.isArray(j.devices) ? 'NAS 上传' : ({mysql:'MySQL',archive:'目录归档',mirror:'目录镜像'})[j.kind])} · ${esc(j.remote_dir)}</div></td>
       <td>${jobBadge(j)}</td>
-      <td data-label="最近成功">${esc(j.last_success_text || fmtTime(j.last_success_at))}</td>
-      <td data-label="上次上传">${last && last.stats ? `${esc(last.stats.uploaded || 0)} 个 / ${fmtBytes(last.stats.uploaded_bytes)}` : '—'}</td>
+      <td data-label="最近成功" class="mono nowrap">${esc(j.last_success_text || fmtTime(j.last_success_at))}</td>
+      <td data-label="上次上传" class="num">${last && last.stats ? `${esc(last.stats.uploaded || 0)} 个 / ${fmtBytes(last.stats.uploaded_bytes)}` : '—'}</td>
       <td data-label="下次运行">${esc(!j.enabled ? '已停用' : (j.next_run || (j.cron ? j.cron : '仅手动')))}</td>
       <td><div class="row-actions">
         ${j.drilling ? '' : j.running
@@ -318,26 +380,25 @@ function dashboardTasks(jobs) {
   }).join('');
   return `<section class="dashboard-jobs">
     <div class="dashboard-heading"><h2>备份任务</h2><a href="#jobs">管理任务 →</a></div>
-    <div class="table-wrap"><table><thead><tr><th>任务</th><th>状态</th><th>最近成功</th><th>上次上传</th><th>下次</th><th></th></tr></thead>
+    <div class="table-wrap"><table><thead><tr><th>任务</th><th>状态</th><th>最近成功</th><th>上次上传</th><th>下次</th><th>操作</th></tr></thead>
     <tbody>${rows}</tbody></table></div></section>`;
 }
 
 function dashboardParts() {
   const jobs = S.overview?.jobs || [];
-  const heading = `<div class="dashboard-heading"><h1>仪表盘</h1>${jobs.length
-    ? `<span><a href="#jobs">${taskCount(jobs)} 个任务</a> · <a href="#dests">${S.overview.destinations} 个目的地</a></span>` : ''}</div>`;
+  const heading = dashboardHeader(jobs);
   if (!jobs.length) return {heading, welcome: dashboardWelcome()};
   const local = jobs.some(j => j.local_backup);
   const mysql = jobs.some(j => j.kind === 'mysql' && (j.mode || 'dump') === 'dump');
   return {
     heading,
-    health: backupHealth(jobs),
+    health: backupHealthAlerts(jobs),
     progress: liveProgress(jobs),
     transfers: deviceTransfers(jobs),
+    capacity: local || mysql ? `<section class="capacity-rows"><h2>容量分布</h2>
+      ${local ? localCapacity(jobs) : ''}${mysql ? mysqlCapacity(jobs) : ''}</section>` : '',
     trend: backupTrend(S.overview.trend),
     tasks: dashboardTasks(jobs),
-    capacity: local || mysql ? `<section class="capacity-rows"><h2>容量分布</h2>
-      ${local ? localCapacity(jobs) : ''}${mysql ? mysqlCapacity(jobs) : ''}</section>` : ''
   };
 }
 

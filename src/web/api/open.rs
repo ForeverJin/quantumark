@@ -1,7 +1,9 @@
 // 面向局域网应用的独立 Bearer 接口，不接受管理会话。
+mod discovery;
+pub mod mcp;
 use super::*;
 use crate::model::JobRow;
-use crate::store::access::{AccessKey, Grant, local_path, scoped_source};
+use crate::store::access::{AccessKey, Grant, Permission, local_path, scoped_source};
 use axum::{
     Extension, Router,
     extract::{ConnectInfo, DefaultBodyLimit, Request},
@@ -12,6 +14,10 @@ use std::net::{IpAddr, SocketAddr};
 
 pub fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
+        .merge(devices::agent::routes())
+        .route("/capabilities", get(discovery::capabilities))
+        .route("/openapi.json", get(discovery::spec))
+        .route("/docs", get(discovery::docs))
         .route("/status", get(status))
         .route("/tasks", get(tasks).post(create))
         .route("/tasks/{id}", get(detail).put(upsert))
@@ -82,6 +88,11 @@ async fn authorize(
         )
             .into_response();
     };
+    if matches!(&key.grant, Grant::Managed {device_ids, ..} if device_ids.is_empty())
+        && req.uri().path() != "/mcp"
+    {
+        return denied().into_response();
+    }
     state.store.touch_access_key(key.id);
     req.extensions_mut().insert(key);
     next.run(req).await
@@ -125,6 +136,25 @@ pub async fn create_key(
         *root = local_path(root.trim(), &state.config.data_dir)?;
     }
     match &input.grant {
+        Grant::Managed {
+            device_ids,
+            permissions,
+            cloud,
+        } => {
+            if let Some(scope) = cloud {
+                mcp::validate_cloud(&state, scope)?;
+            }
+            if device_ids.is_empty() && (!permissions.is_empty() || input.can_run) {
+                return Err("设备权限和运行权限需要选择受管设备".into());
+            }
+            if device_ids.len() > 64 || (device_ids.is_empty() && cloud.is_none()) {
+                return Err("请选择 1 到 64 台受管设备".into());
+            }
+            for id in device_ids {
+                let d = state.store.managed(Some(*id))?.pop().ok_or("设备不存在")?;
+                inbound_job(&state, d.job)?;
+            }
+        }
         Grant::Local {
             device,
             destination_id,
@@ -170,7 +200,7 @@ pub async fn revoke(
     Ok(Json(json!({"ok":true})))
 }
 
-struct Error(StatusCode, String);
+pub(super) struct Error(StatusCode, String);
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         (self.0, Json(json!({"error":self.1}))).into_response()
@@ -186,19 +216,21 @@ impl From<String> for Error {
         Self(StatusCode::BAD_REQUEST, e)
     }
 }
-fn denied() -> Error {
+pub(super) fn denied() -> Error {
     Error(StatusCode::FORBIDDEN, "此密钥没有相应权限".into())
 }
-fn missing() -> Error {
+pub(super) fn missing() -> Error {
     Error(StatusCode::NOT_FOUND, "记录不存在或未授权".into())
 }
-fn conflict(msg: &str) -> Error {
+pub(super) fn conflict(msg: &str) -> Error {
     Error(StatusCode::CONFLICT, msg.into())
 }
-type Reply = Result<Json<Value>, Error>;
+pub(super) type Reply = Result<Json<Value>, Error>;
 
 async fn status(Extension(key): Extension<AccessKey>) -> Json<Value> {
-    Json(json!({"ok":true,"version":env!("CARGO_PKG_VERSION"),"can_run":key.can_run}))
+    Json(
+        json!({"ok":true,"version":env!("CARGO_PKG_VERSION"),"can_run":key.can_run,"capabilities":"/api/v1/capabilities","openapi":"/api/v1/openapi.json","docs":"/api/v1/docs"}),
+    )
 }
 
 fn visible(
@@ -208,6 +240,19 @@ fn visible(
     if let Grant::Task { job_id } = key.grant {
         return Ok([(job_id, String::new())].into());
     }
+    if let Grant::Managed { device_ids, .. } = &key.grant {
+        // 共享计划的运行与统计必须另行授权，不依据目录推送权限放行。
+        if !key.permits(Permission::Upload) {
+            return Ok(Default::default());
+        }
+        return Ok(state
+            .store
+            .managed(None)?
+            .into_iter()
+            .filter(|d| device_ids.contains(&d.id))
+            .map(|d| (d.job, String::new()))
+            .collect());
+    }
     Ok(state.store.api_bindings(key.id)?)
 }
 
@@ -215,7 +260,11 @@ fn allowed(state: &AppState, key: &AccessKey, id: i64) -> Result<JobRow, Error> 
     if !visible(state, key)?.contains_key(&id) {
         return Err(missing());
     }
-    state.store.get_job(id)?.ok_or_else(missing)
+    let job = state.store.get_job(id)?.ok_or_else(missing)?;
+    if matches!(key.grant, Grant::Managed { .. }) && inbound_options(&job).is_err() {
+        return Err(denied());
+    }
+    Ok(job)
 }
 
 fn run_view_safe(r: &RunRow) -> Value {
@@ -321,7 +370,7 @@ async fn save(
         return Err(denied());
     }
     let (device, destination) = match &key.grant {
-        Grant::Task { .. } => return Err(denied()),
+        Grant::Task { .. } | Grant::Managed { .. } => return Err(denied()),
         Grant::Local {
             device,
             destination_id,
@@ -479,7 +528,7 @@ async fn save(
 }
 
 async fn toggle(s: Arc<AppState>, k: AccessKey, id: i64, on: bool) -> Reply {
-    if matches!(k.grant, Grant::Task { .. }) || !k.can_run {
+    if matches!(k.grant, Grant::Task { .. } | Grant::Managed { .. }) || !k.can_run {
         return Err(denied());
     }
     allowed(&s, &k, id)?;
@@ -506,7 +555,7 @@ async fn run(
     Extension(k): Extension<AccessKey>,
     Path(id): Path<i64>,
 ) -> Reply {
-    if !k.can_run {
+    if !discovery::can_upload(&k) {
         return Err(denied());
     }
     let job = allowed(&s, &k, id)?;
@@ -562,6 +611,9 @@ async fn run_state(
 }
 
 async fn capacity(State(s): State<Arc<AppState>>, Extension(k): Extension<AccessKey>) -> Reply {
+    if matches!(k.grant, Grant::Managed { .. }) {
+        return devices::agent::list(State(s), Extension(k)).await;
+    }
     let mut items = Vec::new();
     let mut managed = devices::ManagedByJob::default();
     for id in visible(&s, &k)?.into_keys() {

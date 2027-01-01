@@ -225,6 +225,36 @@ impl Cd2Destination {
         Ok(done)
     }
 
+    /// 手动上传只等待本批写完。正式发布由调用方逐项核对摘要，绝不走备份的删旧回退。
+    pub async fn wait_manual(&self, staged: &[StagedUpload]) -> Result<(), DestError> {
+        let mut pending = staged.to_vec();
+        let largest = staged.iter().map(|s| s.size).max().unwrap_or(0);
+        let deadline = Instant::now()
+            + Duration::from_secs((600 + largest / MIN_SPEED_BYTES_PER_SEC).min(24 * 3600));
+        let cancel = AtomicBool::new(false);
+        while !pending.is_empty() {
+            let mut done = self.wait_staged(&pending, &cancel, deadline).await?;
+            if done.is_empty() {
+                return Err(DestError::Transient("等待上传完成超时".into()));
+            }
+            done.sort_by_key(|(index, _)| std::cmp::Reverse(*index));
+            for (index, result) in done {
+                result?;
+                pending.swap_remove(index);
+            }
+        }
+        Ok(())
+    }
+
+    /// 仅允许同目录改名，不删除同名目标，也不自动重试。
+    pub async fn rename_manual(&self, from: &str, to: &str) -> Result<(), DestError> {
+        let (parent, name) = split_path(to);
+        if parent != split_path(from).0 || name.is_empty() {
+            return Err(DestError::Other("手动上传只能在同目录内改名".into()));
+        }
+        self.client.rename(from, &name).await.map_err(|e| e.into_dest())
+    }
+
     /// 结算一批：等传完 → 校验大小 → 批量改名（必要时先批量删旧版本）。
     async fn commit_batch(
         &self,

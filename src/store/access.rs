@@ -1,10 +1,45 @@
 // 开放接口的授权和任务归属只保存在本机，不随云端清单迁移。
 use super::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    History,
+    Pair,
+    Backup,
+    Transfer,
+    Schedule,
+    Remove,
+    Upload,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudBrowse {
+    pub destination_id: i64,
+    pub roots: BTreeSet<String>,
+    // 历史密钥只允许浏览，下载必须显式授予。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub download: bool,
+    // 独立于受管设备的 Upload（运行 NAS 计划），不继承浏览范围。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub upload_roots: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overwrite: bool,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Grant {
+    Managed {
+        device_ids: BTreeSet<i64>,
+        #[serde(default)]
+        permissions: BTreeSet<Permission>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cloud: Option<CloudBrowse>,
+    },
     Local {
         root: String,
         device: String,
@@ -30,6 +65,12 @@ pub struct AccessKey {
     pub created_at: i64,
     #[serde(skip)]
     pub secret: String,
+}
+
+impl AccessKey {
+    pub fn permits(&self, permission: Permission) -> bool {
+        matches!(&self.grant, Grant::Managed {permissions, ..} if permissions.contains(&permission))
+    }
 }
 
 fn read_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccessKey> {
@@ -162,7 +203,7 @@ impl Store {
                     return Err("设备任务超出中转范围".into());
                 }
             }
-            Grant::Task { .. } => return Err("授权类型无效".into()),
+            Grant::Task { .. } | Grant::Managed { .. } => return Err("授权类型无效".into()),
         }
         Ok(())
     }

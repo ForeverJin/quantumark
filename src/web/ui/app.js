@@ -67,13 +67,16 @@ function createDefaultRestoreSecrets() {
 
 const app = document.getElementById('app');
 const UI_STATE_KEY = 'quantumark_ui_state_v1';
+// 日志查看器偏好（纯内存）：pretty=结构化按级别着色，raw=原始文本
+const LOG_UI = { mode: 'pretty', level: 'all', follow: true };
+const LOG_MAX_LINES = 2000;
 
 function brandMark() {
   return `<span class="brand__mark" aria-hidden="true">
     <svg viewBox="0 0 36 36" fill="none">
-      <path fill="#c39aff" d="M18 1 35 10 18 19 1 10Z"/>
-      <path fill="#9260ec" d="M1 15 18 24 35 15V22L18 31 1 22Z"/>
-      <path fill="#fff" d="m20 24 7-4 8 13h-9Z"/>
+      <path fill="var(--accent)" d="M18 1 35 10 18 19 1 10Z"/>
+      <path fill="var(--accent-solid)" d="M1 15 18 24 35 15V22L18 31 1 22Z"/>
+      <path fill="var(--text)" d="m20 24 7-4 8 13h-9Z"/>
     </svg>
   </span>`;
 }
@@ -92,8 +95,10 @@ function esc(v) {
 
 function toast(msg, bad) {
   const t = document.getElementById('toast');
+  if (!t) return;
+  const kind = typeof bad === 'string' ? bad : (bad ? 'bad' : 'ok');
   t.textContent = msg;
-  t.className = 'toast show' + (bad ? ' bad' : '');
+  t.className = 'toast show' + (kind === 'bad' ? ' bad' : kind === 'warn' ? ' warn' : '');
   clearTimeout(S._toastTimer);
   S._toastTimer = setTimeout(() => { t.className = 'toast'; }, 3800);
 }
@@ -119,31 +124,40 @@ function truncateText(value, max) {
   return chars.length > max ? chars.slice(0, max).join('') + '…' : text;
 }
 
+function badgeGlyph(kind) {
+  if (kind === 'ok') return '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3.5 8.5 3 3 6-6.5"/></svg>';
+  if (kind === 'warn') return '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 14.5 13.5h-13L8 2.2Z"/><path d="M8 6.6v3"/><path d="M8 11.8h.01"/></svg>';
+  if (kind === 'bad') return '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6.2"/><path d="m5.8 5.8 4.4 4.4m0-4.4-4.4 4.4"/></svg>';
+  return '<span class="badge-dot" aria-hidden="true"></span>';
+}
+
+function badgeHtml(kind, text) {
+  const cls = { ok: 'ok', warn: 'warn', bad: 'bad', run: 'run', info: 'run' }[kind] || '';
+  return `<span class="badge${cls ? ' ' + cls : ''}">${badgeGlyph(kind)}${esc(text)}</span>`;
+}
+
 function serviceBadge() {
-  return S.online
-    ? '<span class="badge ok">服务在线</span>'
-    : '<span class="badge bad">服务离线</span>';
+  return S.online ? badgeHtml('ok', '服务在线') : badgeHtml('bad', '服务离线');
 }
 
 function jobBadge(job) {
-  if (job.drilling) return '<span class="badge run">恢复演练中</span>';
+  if (job.drilling) return badgeHtml('run', '恢复演练中');
   if (job.running && job.last_run?.status !== 'running') return statusBadge('queued', false);
-  if (!job.running && job.enabled && job.waiting_for_push) return '<span class="badge">等待设备推送</span>';
+  if (!job.running && job.enabled && job.waiting_for_push) return badgeHtml('muted', '等待设备推送');
   return statusBadge(job.last_run?.status, job.running);
 }
 
 function statusBadge(status, running) {
-  if (running) return '<span class="badge run">运行中</span>';
+  if (running || status === 'running') return badgeHtml('run', '运行中');
   const map = {
-    queued: ['warn', '排队中'],
+    queued: ['muted', '排队中'],
     success: ['ok', '成功'],
     partial: ['warn', '部分失败'],
     failed: ['bad', '失败'],
-    cancelled: ['', '已停止'],
-    running: ['run', '运行中'],
+    cancelled: ['muted', '已停止'],
   };
-  const [cls, text] = map[status] || ['', '未运行'];
-  return `<span class="badge ${cls}">${text}</span>`;
+  const [kind, text] = map[status] || ['muted', '未运行'];
+  return badgeHtml(kind, text);
 }
 
 async function api(path, method = 'GET', body = null) {
@@ -663,6 +677,7 @@ function render() {
       </aside>
       <div class="main-shell">
         <header class="main-header">
+          <span class="env-chip">QM · CONSOLE</span>
           <div class="breadcrumb">${navIcon('grid')} ${['dests','restore','settings'].includes(S.view) ? '配置与恢复' : '工作台'} <span>/</span> <strong>${current[1]}</strong></div>
           <div class="compact-brand">${brandMark()} QuantumArk</div>
           <span class="spacer"></span>
@@ -679,7 +694,7 @@ function render() {
           <div data-cooldown>${cooldown ? `<div class="warnbox">风控冷却至 ${esc(cooldown)}</div>` : ''}</div>
           ${S.view === 'dashboard' ? '' : `<div class="page-head">
             <div>
-              <h2>${title}</h2>
+              <h1>${title}</h1>
               <p>${description}</p>
             </div>
             <div class="page-head__meta">
@@ -760,6 +775,7 @@ function dmSize(n) { return n == null ? '—' : fmtBytes(n); }
 function dmStatus(d) {
   if (!d.enabled) return '已暂停';
   if (!d.paired) return '待安装';
+  if (d.awaiting_first_poll && d.seen) return d.online ? '等待新脚本报到' : '离线 · 等待新脚本报到';
   if (!d.seen) return '等待连接';
   return d.online ? '在线' : '离线';
 }
@@ -812,6 +828,12 @@ function dmEditor(d, plans) {
     const f = d.folders.find(f => f.id === S.folderId);
     return `<div class="panel dm-form">${dmBar(f?'编辑目录':d.platform==='macos'?'第二步 · 添加备份目录':'添加备份目录',cancel)}
       <div class="grid2">${field('目录名称','dm-label',f?.label,'例如 工作文件')}${deviceTiming(f?.schedule || '','folder')}</div>
+      <label for="dm-transfer">传输类型</label>
+      <select id="dm-transfer">
+        <option value="backup" ${f?.transfer?'':'selected'}>增量备份 · 保留设备原件</option>
+        <option value="transfer" ${f?.transfer?'selected':''}>转存到云端 · 确认后删除设备原件</option>
+      </select>
+      <p class="hint">转存按批次保存。后续推送核对云端回执与文件内容后，永久删除未变动的原件，保留目录。首次启用转存需重新下载并安装设备脚本。</p>
       <label for="dm-source">电脑上的完整路径</label><input id="dm-source" class="mono" value="${esc(f?.source)}" ${f?'readonly':''} placeholder="${d.platform==='windows'?'D:\\Work':'/home/user/docs'}">
       <label for="dm-exclude">排除文件名或目录名 · 可选，每行一个，精确匹配</label>
       <textarea rows="2" id="dm-exclude" placeholder="node_modules">${esc(f?.exclude?.join('\n'))}</textarea>
@@ -838,7 +860,9 @@ function dmEditor(d, plans) {
       ${mac?'<p class="hint">建议填写 smb://主机/共享名/中转子目录，快捷指令可自动连接共享。不要包含账号和密码。若填写 /Volumes/共享名，需先自行挂载。</p>':''}
       <label for="dm-roots">电脑允许备份的范围 · 每行一个目录</label>
       <textarea id="dm-roots" rows="3">${esc(d.folders.map(f=>f.source).join('\n'))}</textarea>
-      <p class="hint">授权包含子目录。例如计划备份 Work 下的多个项目，可只授权 Work。以后添加同级项目无需重装，扩大授权范围需重新安装。</p>
+      <p class="hint">授权包含子目录。例如计划备份 Work 下的多个项目，可只授权 Work。新增增量目录可沿用已有授权，新增转存目录或扩大授权范围需重新安装。</p>
+      ${d.folders.some(f=>f.transfer)?`<p class="hint">以下目录将自动删除已核对的设备原件，保留目录。请在安装时逐一确认。</p>
+        ${d.folders.filter(f=>f.transfer).map(f=>`<div class="mono">${esc(f.source)}</div>`).join('')}` : ''}
       ${mac?`<label for="dm-mode">第四步 · 选择运行方式（安装时确认）</label><select id="dm-mode"><option>仅手动</option><option>仅自动</option><option>自动和手动</option></select><p>自动模式每 5 分钟查询到期任务。仅手动模式不安装定时任务。</p>
         ${d.paired?'<p class="hint">换密钥前请从「查看备份状态」卸载。旧预览版请执行 --uninstall。已安装新版脚本可直接查看命令。</p>'+dmButton('shortcut','查看快捷指令命令'):''}`:`
       <p>请将脚本保存在备份范围之外，停用旧版定时任务。${win?'双击下载的 .cmd':'执行下方安装命令'}，核对授权后输入 YES。脚本包含独立凭据，请勿分享。</p>
@@ -893,19 +917,30 @@ function folderStatus(d, f) {
   if (!d.enabled || !f.enabled) return ['paused', '已暂停', ''];
   if (!d.paired) return ['pending', '待安装', 'warn'];
   if (f.requested) return ['pending', '等待领取', 'warn'];
+  if (f.transfer && f.ok == null) return ['pending', '待安装或首次转存', 'warn'];
   if (f.ok == null) return ['idle', '未推送', ''];
   return f.ok ? ['success', '已推送', 'ok'] : ['failed', '推送失败', 'bad'];
 }
 
+function fileProgressHtml(p) {
+  if (!p) return '';
+  const labels = {checking:'核对断点', copying:'投递到 NAS', waiting_space:'空间不足，已暂停',
+    queued:'已投递，等待上云', confirmed:'已核对云端回执', failed:'投递失败'};
+  const speed = p.speed > 0 ? ' · ' + fmtBytes(p.speed) + '/s' : '';
+  return `<small class="mono">${esc(p.name)} · ${esc(labels[p.phase] || '处理中')}
+    · ${fmtBytes(p.done)} / ${fmtBytes(p.size)}${speed}</small>`;
+}
 function folderList(d, folders) {
   if (!folders.length) return '<p class="hint">先添加备份目录，再下载一次设备脚本。</p>';
   const rows = folders.map(f => {
     const [,status,cls] = folderStatus(d, f);
-    const name = esc(f.label);
+    const name = esc(f.label) + (f.transfer ? ' <span class="badge warn">云端转存</span>' : '');
     const period = deviceTime(f.schedule || d.schedule || S.devices.schedule);
     return `<div class="folder-row">
       <label><input type="checkbox" data-folder value="${esc(f.id)}" ${f.enabled?'':'data-paused'}>
-        <span><strong>${name}</strong><small class="mono">${esc(f.source)}</small></span></label>
+        <span><strong>${name}</strong><small class="mono">${esc(f.source)}</small>
+          ${d.platform==='windows'&&f.transfer?`<small>Agent 目录编号 ${esc(f.id)}</small>`:''}
+          <span data-file-progress="${d.id}-${esc(f.id)}">${fileProgressHtml(f.progress)}</span></span></label>
       <span title="${f.schedule?'单独设置':'跟随设备'}">${esc(period)}<small>本地 ${dmSize(f.bytes)} · 云端 ${dmSize(f.cloud)}</small></span>
       <span><span class="badge ${cls}">${status}</span><small>${esc(f.last_text||'—')}</small></span>
       <div class="row-actions">
@@ -1052,7 +1087,12 @@ async function deviceAction(elm) {
         body={op,ids,action};
       }
       if (op==='save') body={op:'edit',label:val('label'),schedule:val('time')};
-      if (op==='save-folder') body={op:'save_folder',id:id||null,label:val('label'),source:val('source'),schedule:val('time'),exclude:val('exclude').split(/\r?\n/).map(x=>x.trim()).filter(Boolean)};
+      if (op==='save-folder') {
+        const transfer = val('transfer')==='transfer';
+        if (transfer && !d.folders.find(f=>f.id===id)?.transfer &&
+            !confirm(`开启云端转存？\n${val('source')}\n云端确认后，设备将永久删除该目录及子目录中已核对的原文件，保留目录。需重新下载并安装脚本。`)) return;
+        body={op:'save_folder',transfer,id:id||null,label:val('label'),source:val('source'),schedule:val('time'),exclude:val('exclude').split(/\r?\n/).map(x=>x.trim()).filter(Boolean)};
+      }
       await api(url,'POST',body);
       if (op==='remove') S.deviceId=null;
     }
@@ -1107,8 +1147,8 @@ function jobTable(jobs) {
 function viewJobs(local = null) {
   return `
     <div class="panel">
-      <div class="inline" style="justify-content:space-between">
-        <h2 style="margin:0">${local ? '目录与数据库' : '全部任务'}</h2>
+      <div class="panel-head">
+        <h2>${local ? '目录与数据库' : '全部任务'}</h2>
         <button class="primary" data-act="new-job" ${S.dests.length ? '' : 'disabled title="先创建目的地"'}>${local?'添加目录或数据库':'新建任务'}</button>
       </div>
       ${!S.dests.length ? '<div class="warnbox">还没有目的地。<button class="small" data-act="begin-backup" data-view="dests">去配置目的地</button></div>' : ''}
@@ -1493,24 +1533,37 @@ function readJobForm() {
 // ---------- 运行记录 ----------
 
 function runsRowsHtml(rows) {
-  return rows.map((r) => `<tr>
-      <td class="mono">#${r.id}</td>
+  return rows.map((r) => {
+    const selected = S.log && String(S.log.runId || '') === String(r.id);
+    return `<tr${selected ? ' class="row-selected"' : ''}>
+      <td class="mono muted">#${r.id}</td>
       <td data-label="任务">${esc(r.job_name || ('任务 ' + r.job_id))}</td>
       <td data-label="状态">${statusBadge(r.status, r.status === 'running')}</td>
-      <td data-label="开始">${esc(r.started_at_text)}</td>
-      <td data-label="上传">${r.stats ? `${esc(r.stats.uploaded || 0)} 个 / ${fmtBytes(r.stats.uploaded_bytes)}` : '—'}</td>
+      <td data-label="开始" class="mono nowrap">${esc(r.started_at_text)}</td>
+      <td data-label="上传" class="num">${r.stats ? `${esc(r.stats.uploaded || 0)} 个 / ${fmtBytes(r.stats.uploaded_bytes)}` : '—'}</td>
       <td data-label="触发">${esc(r.trigger === 'manual' ? '手动' : r.trigger?.startsWith('api-') ? '开放 API' : '定时')}</td>
       <td data-label="说明" class="error-cell" title="${esc(r.error || '')}">${esc(truncateText(r.error || '', 80))}</td>
-      <td><button class="small" data-act="open-log" data-run="${r.id}">日志</button></td>
-    </tr>`).join('');
+      <td><div class="row-actions"><button class="small" data-act="open-log" data-run="${r.id}">日志</button></div></td>
+    </tr>`;
+  }).join('');
+}
+
+function isEmptySuccessRun(r) {
+  if (r.status !== 'success') return false;
+  const s = r.stats || {};
+  return !(s.uploaded > 0 || s.uploaded_bytes > 0 || s.deleted > 0 || s.local_deleted > 0);
 }
 
 function runsContentHtml(rows) {
-  const runningHint = rows.some((r) => r.status === 'running')
+  const visible = rows.filter((r) => !isEmptySuccessRun(r));
+  const runningHint = visible.some((r) => r.status === 'running')
     ? '<p class="hint">存在运行中的任务，记录会自动刷新。</p>'
     : '';
-  if (!rows.length) return runningHint + '<p class="hint">还没有运行记录。</p>';
-  return runningHint + `<div class="table-wrap records" data-runs-table><table><thead><tr><th>#</th><th>任务</th><th>状态</th><th>开始</th><th>上传</th><th>触发</th><th>说明</th><th></th></tr></thead><tbody>${runsRowsHtml(rows)}</tbody></table></div>`;
+  if (!visible.length) {
+    const emptyText = rows.length ? '当前加载的记录均为成功空跑，暂无符合显示条件的记录。' : '还没有运行记录。';
+    return runningHint + `<p class="hint">${emptyText}</p>`;
+  }
+  return runningHint + `<div class="table-wrap records" data-runs-table><table><thead><tr><th>#</th><th>任务</th><th>状态</th><th>开始</th><th class="num">上传</th><th>触发</th><th>说明</th><th>操作</th></tr></thead><tbody>${runsRowsHtml(visible)}</tbody></table></div>`;
 }
 
 // 一轮 NAS 上传可能包含多个设备。电脑端推送回执单独筛选。
@@ -1521,53 +1574,203 @@ function pushHistory() {
   const folder = device?.folders.find(f=>f.id===S.pushFolder);
   const rows = (device?[device]:devices).flatMap(d=>d.folders.filter(f=>!folder||f===folder)
     .flatMap(f=>f.history.map(r=>({...r,device:d.label,folder:f.label}))))
+    .filter(r=>!r.ok || r.sent!==0 || r.removed>0)
     .sort((a,b)=>b.at.localeCompare(a.at)).slice(0,100);
   return `<div class="panel" id="push-records">
-    <div class="dm-bar"><h2>电脑推送记录</h2><div class="row-actions">
+    <div class="panel-head"><h2>电脑推送记录</h2><div class="row-actions">
       <select aria-label="按设备筛选推送" id="push-device"><option value="">全部设备</option>
       ${devices.map(d=>`<option value="${d.id}" ${d===device?'selected':''}>${esc(d.label)}</option>`).join('')}</select>
       <select aria-label="按目录筛选推送" id="push-folder" ${device?'':'disabled'}><option value="">全部目录</option>
       ${(device?.folders||[]).map(f=>`<option value="${f.id}" ${f===folder?'selected':''}>${esc(f.label)}</option>`).join('')}</select>
     </div></div>
-    <p class="hint">每个目录保留最近 20 次结果。已推送表示电脑已完成本轮检查和中转投递，上传云端请看下方 NAS 运行记录。</p>
-    ${rows.length?`<div class="table-wrap"><table><thead><tr><th>上报时间</th><th>设备</th><th>目录</th><th>状态</th><th>本地容量</th><th>本次推送</th></tr></thead>
-    <tbody>${rows.map(r=>`<tr><td>${esc(r.at)}</td><td>${esc(r.device)}</td><td>${esc(r.folder)}</td><td>${r.ok?'已推送':'推送失败'}</td><td>${r.ok?r.files+' 个 · '+fmtBytes(r.bytes):'—'}</td><td>${r.sent==null?'—':r.sent+' 个 · '+fmtBytes(r.sent_bytes)}</td></tr>`).join('')}</tbody></table></div>`:'<p class="hint">暂无推送记录。</p>'}
+    <p class="hint">每个目录保留最近 20 次结果，本轮无推送且无清理的空跑记录不显示。已推送表示电脑已完成本轮检查和中转投递，上传云端请看上方 NAS 运行记录。</p>
+    ${rows.length?`<div class="table-wrap"><table><thead><tr><th>上报时间</th><th>设备</th><th>目录</th><th>状态</th><th class="num">本地容量</th><th class="num">本次推送</th><th class="num">已删除设备原件</th></tr></thead>
+    <tbody>${rows.map(r=>`<tr><td class="mono nowrap">${esc(r.at)}</td><td>${esc(r.device)}</td><td>${esc(r.folder)}</td><td>${r.ok ? badgeHtml('ok', '已推送') : badgeHtml('bad', '推送失败')}</td><td class="num">${r.ok?r.files+' 个 · '+fmtBytes(r.bytes):'—'}</td><td class="num">${r.sent==null?'—':r.sent+' 个 · '+fmtBytes(r.sent_bytes)}</td><td class="num">${r.removed==null?'—':r.removed+' 个'}</td></tr>`).join('')}</tbody></table></div>`:'<p class="hint">暂无推送记录。</p>'}
     </div>`;
 }
 
 function viewRuns() {
   const rows = S.runsCache || [];
+  const visibleCount = rows.filter((r) => !isEmptySuccessRun(r)).length;
   const jobOptions = ['<option value="">全部任务</option>']
     .concat(S.jobs.map((j) => `<option value="${j.id}" ${String(S.runFilter) === String(j.id) ? 'selected' : ''}>${esc(j.name)}</option>`))
     .join('');
   return `
-    <div data-run-progress>${runProgressHtml()}</div>
-    <div data-run-push>${pushHistory()}</div>
     <div class="panel" data-runs-panel>
-      <div class="inline" style="justify-content:space-between">
-        <h2 style="margin:0">NAS 运行记录</h2>
+      <div class="panel-head">
         <div class="inline">
+          <h2>NAS 运行记录</h2>
+          <span class="panel-sub">显示 ${visibleCount} / 共 ${rows.length} 条加载记录</span>
+        </div>
+        <div class="row-actions">
           <label class="visually-hidden" for="run-filter">按任务筛选运行记录</label>
-          <select id="run-filter" style="width:200px">${jobOptions}</select>
+          <select id="run-filter" class="w-200">${jobOptions}</select>
           <button class="small" data-act="reload-runs" ${S.busy.reloadRuns ? 'disabled' : ''}>${S.busy.reloadRuns ? '刷新中…' : '刷新'}</button>
         </div>
       </div>
+      <p class="hint mt-0 mb-3">无上传、无删除清理的成功空跑记录不显示；运行中、失败、部分失败和取消记录仍会保留。数据库中的历史记录不会删除。</p>
       <div data-runs-content>${runsContentHtml(rows)}</div>
     </div>
-    ${S.log.runId ? viewLogPanel() : ''}`;
+    ${S.log.runId ? viewLogPanel() : ''}
+    <div data-run-progress>${runProgressHtml()}</div>
+    <div data-run-push>${pushHistory()}</div>`;
+}
+
+// ---------- 结构化日志解析与渲染 ----------
+
+// 后端日志行格式为 "YYYY-MM-DD HH:MM:SS [LEVEL] 消息"，兼容无前缀的续行。
+function parseLogEntries(text, levelFilter) {
+  const rawLines = String(text || '').split('\n');
+  if (rawLines.length && rawLines[rawLines.length - 1] === '') rawLines.pop();
+  const out = [];
+  rawLines.forEach((line) => {
+    if (!line) return;
+    const m = line.match(/^(\d{4}-\d{2}-\d{2}[ T])(\d{2}:\d{2}:\d{2})\s+\[([A-Z]+)\]\s?(.*)$/);
+    let tsFull = '', ts = '', level = 'INFO', msg = line, lv = 'info';
+    if (m) {
+      tsFull = m[1] + m[2];
+      ts = m[2];
+      level = m[3].toUpperCase();
+      msg = m[4];
+    }
+    if (level === 'ERROR' || level === 'FATAL') lv = 'error';
+    else if (level === 'WARN' || level === 'WARNING') lv = 'warn';
+    if (levelFilter === 'warn' && lv !== 'warn' && lv !== 'error') return;
+    if (levelFilter === 'err' && lv !== 'error') return;
+    out.push({ raw: line, tsFull, ts, level: lv, levelLabel: lv === 'error' ? 'ERROR' : lv === 'warn' ? 'WARN' : level === 'DEBUG' ? 'DEBUG' : 'INFO', msg });
+  });
+  return out;
+}
+
+function logCounts() {
+  const all = parseLogEntries(S.log.text, 'all');
+  const filtered = parseLogEntries(S.log.text, LOG_UI.level);
+  return { allTotal: all.length, filtered };
+}
+
+function logRowsHtml(entries) {
+  const slice = entries.slice(-LOG_MAX_LINES);
+  const offset = entries.length - slice.length;
+  return slice.map((e, i) =>
+    `<div class="log-line lv-${e.level}">` +
+    `<span class="ln">${offset + i + 1}</span>` +
+    `<span class="ts"${e.tsFull ? ` title="${esc(e.tsFull)}"` : ''}>${esc(e.ts || '—')}</span>` +
+    `<span class="lv">${esc(e.levelLabel)}</span>` +
+    `<span class="msg">${esc(e.msg)}</span></div>`
+  ).join('');
 }
 
 function viewLogPanel() {
-  return `<div class="panel">
-    <div class="inline" style="justify-content:space-between">
-      <h2 style="margin:0">运行 #${S.log.runId} 日志</h2>
+  const { filtered } = logCounts();
+  const shown = Math.min(filtered.length, LOG_MAX_LINES);
+  const rawText = filtered.slice(-LOG_MAX_LINES).map((e) => e.raw).join('\n');
+  const run = (S.runsCache || []).find((r) => String(r.id) === String(S.log.runId));
+  const runBadge = run ? statusBadge(run.status, run.status === 'running') : '';
+  const segBtn = (act, value, current, label) =>
+    `<button type="button" class="${current === value ? 'active' : ''}" data-act="${act}" data-value="${value}" aria-pressed="${current === value ? 'true' : 'false'}">${label}</button>`;
+  const pretty = LOG_UI.mode === 'pretty';
+  return `<div class="panel log-panel" data-log-panel>
+    <div class="panel-head">
+      <div class="inline">
+        <h2>运行 #${S.log.runId} 日志</h2>
+        ${runBadge}
+      </div>
       <div class="row-actions">
         <button class="small" data-act="reload-log" ${S.busy.reloadLog ? 'disabled' : ''}>${S.busy.reloadLog ? '刷新中…' : '刷新'}</button>
         <button class="small" data-act="close-log">关闭</button>
       </div>
     </div>
-    <div class="log" id="log-box">${esc(S.log.text || '')}</div>
+    <div class="log-toolbar">
+      <div class="log-controls">
+        <div class="log-seg" role="group" aria-label="日志显示方式">
+          ${segBtn('log-mode', 'pretty', LOG_UI.mode, '结构化')}
+          ${segBtn('log-mode', 'raw', LOG_UI.mode, '原始')}
+        </div>
+        <div class="log-seg" role="group" aria-label="日志级别过滤">
+          <button type="button" class="${LOG_UI.level === 'all' ? 'active' : ''}" data-act="log-level" data-value="all" aria-pressed="${LOG_UI.level === 'all'}">全部级别</button>
+          <button type="button" class="${LOG_UI.level === 'warn' ? 'active' : ''}" data-act="log-level" data-value="warn" aria-pressed="${LOG_UI.level === 'warn'}">警告与错误</button>
+          <button type="button" class="${LOG_UI.level === 'err' ? 'active' : ''}" data-act="log-level" data-value="err" aria-pressed="${LOG_UI.level === 'err'}">仅错误</button>
+        </div>
+      </div>
+      <div class="log-controls">
+        <div class="switch-wrap">
+          <button type="button" class="switch-btn" id="log-follow-btn" role="switch" aria-checked="${LOG_UI.follow}" aria-label="自动滚动到底部" data-act="log-follow"></button>
+          <span>自动滚动</span>
+        </div>
+        <button class="small" data-act="copy-log">复制日志</button>
+      </div>
+    </div>
+    <div class="log-lines" id="log-lines-wrap"${pretty ? '' : ' hidden'}>
+      <div class="log-grid-head" aria-hidden="true"><span class="ln">行</span><span>时间</span><span>级别</span><span>消息</span></div>
+      <div class="log-body" id="log-lines-body">${logRowsHtml(filtered) || `<div class="log-empty"><span>当前级别筛选下没有匹配的日志行。</span><button type="button" class="small" data-act="log-level" data-value="all">显示全部级别</button></div>`}</div>
+    </div>
+    <div class="log" id="log-box"${pretty ? ' hidden' : ''}>${esc(rawText)}</div>
+    <div class="log-foot">
+      <span id="log-count-info">显示 ${shown} / ${filtered.length} 行（总计 ${logCounts().allTotal} 行）</span>
+      <span>本地运行日志 · 不访问云端目录${filtered.length > LOG_MAX_LINES ? ' · 超大日志仅渲染最近 ' + LOG_MAX_LINES + ' 行' : ''}</span>
+    </div>
   </div>`;
+}
+
+// 局部同步日志 DOM，不重建整页；VM 测试无对应元素时安全返回。
+function syncLogDom() {
+  if (!S.log || !S.log.runId) return;
+  const box = document.getElementById('log-box');
+  const wrap = document.getElementById('log-lines-wrap');
+  const body = document.getElementById('log-lines-body');
+  if (!box && !wrap && !body) return;
+  const { allTotal, filtered } = logCounts();
+  const pretty = LOG_UI.mode === 'pretty';
+  if (body) {
+    body.innerHTML = logRowsHtml(filtered) || `<div class="log-empty"><span>当前级别筛选下没有匹配的日志行。</span><button type="button" class="small" data-act="log-level" data-value="all">显示全部级别</button></div>`;
+  }
+  if (box) box.textContent = filtered.length ? filtered.slice(-LOG_MAX_LINES).map((e) => e.raw).join('\n') : '';
+  if (wrap) wrap.hidden = !pretty;
+  if (box) box.hidden = pretty;
+  if (typeof document.querySelectorAll === 'function') {
+    document.querySelectorAll('[data-act="log-mode"]').forEach((b) => {
+      const on = b.dataset.value === LOG_UI.mode;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    document.querySelectorAll('[data-act="log-level"]').forEach((b) => {
+      const on = b.dataset.value === LOG_UI.level;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+  }
+  const followBtn = document.getElementById('log-follow-btn');
+  if (followBtn) followBtn.setAttribute('aria-checked', LOG_UI.follow ? 'true' : 'false');
+  const countEl = document.getElementById('log-count-info');
+  if (countEl) countEl.textContent = `显示 ${Math.min(filtered.length, LOG_MAX_LINES)} / ${filtered.length} 行（总计 ${allTotal} 行）`;
+  if (LOG_UI.follow) {
+    const scroller = pretty ? body : box;
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  }
+}
+
+async function copyVisibleLog() {
+  const { filtered } = logCounts();
+  const text = filtered.slice(-LOG_MAX_LINES).map((e) => e.raw).join('\n');
+  if (!text) { toast('当前筛选下没有可复制的日志', 'warn'); return; }
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const okCopy = document.execCommand('copy');
+      ta.remove();
+      if (!okCopy) throw new Error('execCommand failed');
+    }
+    toast(`已复制 ${Math.min(filtered.length, LOG_MAX_LINES)} 行日志`);
+  } catch (e) {
+    toast('复制失败，请切换到原始视图后手动选择复制', 'warn');
+  }
 }
 
 // ---------- 目的地 ----------
@@ -1808,7 +2011,7 @@ function viewInboundQueueForm() {
     </div>
     </details>
     <label class="check" style="margin-top:10px"><input type="checkbox" id="iq-enabled" ${f.enabled !== false ? 'checked' : ''}> 启用（定时任务只跑启用的）</label>
-    <div class="warnbox">上传成功后自动清理共享中的副本，电脑原文件保留。云端只保留最新版本。</div>
+    <div class="warnbox">上传成功后自动清理共享副本。增量备份保留电脑原件，云端转存会在设备核对回执后删除原件。</div>
     <div style="margin-top:16px" class="row-actions">
       <button class="primary" data-act="inbound-save-queue" ${!S.dests.length || S.busy.saveInbound ? 'disabled' : ''}>
         ${S.busy.saveInbound ? '保存中…' : !f.id || S.inbound.plan ? '保存并填写设备' : '保存'}</button>
@@ -1866,7 +2069,7 @@ function viewInbound() {
       <label>云端目录</label>
       ${S.dests.length === 1 ? `<div class="mono">${destinations}</div>` : `<select id="ib-first-dest" aria-label="选择目的地">${destinations}</select>`}
       <p>每小时整点上传，云端目录下按设备名分开存放，例如 <span class="mono">pc-test/D/</span>。</p>
-      <p class="hint">请先通过 SMB 共享中转目录。上传后清理共享副本，电脑原文件保留，云端只保留最新版本。</p>
+      <p class="hint">请先通过 SMB 共享中转目录。增量备份默认保留电脑原件，可在设备目录中另选云端转存。</p>
       <div class="row-actions">
         <button class="primary" data-act="inbound-save-queue" data-default="1" ${S.busy.saveInbound ? 'disabled' : ''}>下一步 · 创建计划并添加设备</button>
       </div>
@@ -2109,8 +2312,8 @@ function viewDests() {
 
   return `
     <div class="panel">
-      <div class="inline" style="justify-content:space-between">
-        <h2 style="margin:0">CD2 连接</h2>
+      <div class="panel-head">
+        <h2>CD2 连接</h2>
         <button class="primary" data-act="new-dest">新增目的地</button>
       </div>
       ${S.dests.length ? `<div class="table-wrap records"><table><thead><tr><th>名称</th><th>CD2 地址</th><th>根路径 / 清单</th><th>凭据</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
@@ -2406,9 +2609,18 @@ function viewRestore() {
     </div>
   `;
 
-  const inspectBox = r.inspectError ? `<div class="errbox" style="margin-top:12px">${esc(r.inspectError)}</div>` : (r.inspect ? viewRestoreInspectStatus(r.inspect) : '');
+  const inspectBox = r.inspectError ? `<div class="errbox mt-3">${esc(r.inspectError)}</div>` : (r.inspect ? viewRestoreInspectStatus(r.inspect) : '');
+  const stepNow = (S.restore.log.restoreId || (r.runs || []).some((x) => x.active)) ? 3 : r.inspect ? 2 : 1;
+  const stepDefs = [
+    [1, '连接与扫描', 'CD2 连接与配置清单'],
+    [2, '选择与映射', '恢复内容、落盘与冲突策略'],
+    [3, '执行与复核', '串行恢复、索引回填与启用'],
+  ];
 
   return `
+    <ol class="restore-steps" aria-label="灾难恢复步骤">
+      ${stepDefs.map(([n, t, sub]) => `<li${n === stepNow ? ' aria-current="step"' : ''}${n < stepNow ? ' class="step-done"' : ''}><b>${n < stepNow ? '✓' : n}</b><span>${t}<small>${sub}</small></span></li>`).join('')}
+    </ol>
     <div class="panel">
       <h2>1. 连接云盘</h2>
       <p class="hint">本地数据（含 <span class="mono">/data</span>）全部丢失时，在新部署的实例上只需填 CD2 连接信息即可自动扫描云端配置清单与历史备份，所有凭据仅在内存使用、不落盘。</p>
@@ -2417,7 +2629,7 @@ function viewRestore() {
         <button class="${r.mode === 'direct' ? 'active' : ''}" data-act="restore-mode" data-mode="direct">直接填写 CD2 连接（裸机恢复）</button>
       </div>` : ''}
       ${connBody}
-      <div class="row-actions" style="margin-top:14px">
+      <div class="row-actions mt-3">
         <button class="primary" data-act="restore-inspect" ${S.busy.restoreInspect ? 'disabled' : ''}>${S.busy.restoreInspect ? '正在连接并扫描…' : '连接并扫描云端备份'}</button>
         ${r.inspect ? `<button data-act="restore-browse-remote" ${S.busy.restoreBrowse ? 'disabled' : ''}>${r.remotePick ? '刷新云端目录' : '手动浏览云端目录'}</button>` : ''}
       </div>
@@ -2731,8 +2943,8 @@ function viewRestoreRuns() {
   </div>` : '';
 
   return `<div class="panel">
-    <div class="inline" style="justify-content:space-between;margin-bottom:10px">
-      <h2 style="margin:0">恢复记录</h2>
+    <div class="panel-head">
+      <h2>恢复记录</h2>
       <button class="small" data-act="reload-restore-runs">刷新</button>
     </div>
     ${runs.length
@@ -2868,31 +3080,74 @@ async function refreshAccessKeys() {
   }
 }
 
+const agentRights = {
+  pair: '授权 SMB 与备份范围（Windows 配对，可更换设备密钥）',
+  history: '查询目录推送历史', backup: '添加和编辑增量备份', schedule: '修改目录周期、启用和暂停',
+  transfer: '管理转存目录（核对后永久删除设备原件）', remove: '移除目录管理', upload: '运行整个 NAS 上传计划并查看汇总记录'
+};
+
 function viewAccessKeys() {
   const rows = S.accessKeys.map(k => {
     const g = k.grant;
-    const scope = g.mode === 'local' ? '本机目录 · ' + g.root : g.mode === 'device'
+    const scope = g.cloud && !g.device_ids.length ? '云盘文件 · MCP' : g.mode === 'managed' ? '受管设备 · ' + g.device_ids.map(id=>S.devices.items.find(d=>d.id===id)?.label || ('已移除 #'+id)).join('、')
+      : g.mode === 'local' ? '本机目录 · ' + g.root : g.mode === 'device'
       ? '设备 · ' + g.device : '任务 · ' + (S.jobs.find(j => j.id === g.job_id)?.name || '已删除');
-    const rights = [g.mode === 'task' ? '查询' : '注册、查询', k.can_run ? '执行' : ''].filter(Boolean);
+    const rights = g.mode === 'managed'
+      ? [...(g.device_ids.length ? ['查询设备与目录'] : []), ...g.permissions.map(p=>agentRights[p]), ...(k.can_run?['请求电脑推送']:[])]
+      : [g.mode === 'task' ? '查询' : '注册、查询', k.can_run ? '执行' : ''].filter(Boolean);
     return `<tr><td>${esc(k.name)}<div class="sortcell">•••• ${esc(k.suffix)}</div></td>
-      <td>${esc(scope)}<div class="sortcell">${rights.join('、')}</div></td>
+      <td>${esc(scope)}<div class="sortcell">${rights.join('、')}</div>
+        ${g.cloud ? `<div>${g.cloud.download?'云盘浏览和下载':g.cloud.roots.length?'云盘仅浏览':'云盘仅上传'} · ${esc(S.dests.find(d=>d.id===g.cloud.destination_id)?.name || '目的地已删除')}</div>
+          ${g.cloud.roots.map(path=>`<div class="mono" style="overflow-wrap:anywhere">${esc(path)}</div>`).join('')}
+          ${g.cloud.upload_roots?.length?`<div>允许上传${g.cloud.overwrite?'（可覆盖，保留旧版）':'（冲突另存）'}</div>
+          ${g.cloud.upload_roots.map(path=>`<div class="mono" style="overflow-wrap:anywhere">${esc(path)}</div>`).join('')}`:''}` : ''}</td>
       <td>${esc(fmtTime(k.last_used) || '尚未调用')}</td>
       <td><button class="small danger" data-act="access-revoke" data-id="${k.id}">撤销</button></td></tr>`;
   }).join('');
   return `<div class="panel" id="access-panel">
     <div class="inline" style="justify-content:space-between">
       <h2 style="margin:0">开放 API</h2>
-      <button class="primary" data-act="access-new">新建密钥</button>
+      <div class="row-actions"><a href="/api/agent-skill" download="quantumark.zip">下载 Agent Skill</a>
+        <button class="primary" data-act="access-new">新建密钥</button></div>
     </div>
-    <p class="hint">供本机应用和局域网设备调用。每个应用使用独立密钥，跨设备请使用 HTTPS。</p>
+    <p class="hint">Skill 不含密钥。将解压出的 quantumark 目录放入 Agent 的技能目录，单独提供配置文件路径。跨设备请使用 HTTPS。</p>
     <div class="copybox"><input readonly aria-label="API 地址" id="access-url" value="${esc(devicePreferences().origin)}/api/v1">
       <button class="small" data-act="copy" data-target="access-url">复制地址</button></div>
+    <h3>DeepSeek Harness · MCP</h3>
+    <div class="copybox"><input readonly aria-label="MCP 地址" id="mcp-url" value="${esc(devicePreferences().origin)}/mcp">
+      <button class="small" data-act="copy" data-target="mcp-url">复制 MCP 地址</button></div>
+    <p class="hint">使用 Streamable HTTP。浏览、下载或上传云盘文件请新建「云盘文件 · MCP」密钥并填写允许访问的目录。上传目录独立授权，下载和覆盖默认关闭。管理电脑请创建「受管设备 · Agent」密钥，选中电脑并授权添加增量备份。按需授权修改周期、查询历史和请求电脑推送。在客户端设置 Bearer 认证，使用下载配置中的 token。只在可信内网使用 HTTP。</p>
+    <p class="hint"><a href="/api/windows-skill" download="quantumark-windows.zip">下载 Linux / Windows 联动 Skill</a>　解压至 ~/.dsh/skills/，连接 MeatShell 和本服务，支持 Linux、NAS 和 Windows 上传与下载，自动跳过校验一致的文件。Agent 可在已登录的 Windows 桌面会话中预检共享，获准安装后自动输入 YES。</p>
     <div id="access-form" hidden>
       <div class="access-fields">
         ${field('应用名称', 'access-name', '', '例如 库存管理系统')}
         <div><label for="access-mode">授权用途</label><select id="access-mode">
           <option value="local">本机目录备份</option><option value="device">局域网设备注册</option>
+          <option value="managed">受管设备 · Agent</option>
+          <option value="cloud">云盘文件 · MCP</option>
           <option value="task">指定已有任务</option></select></div>
+        <div class="access-wide" data-grant="managed" hidden>
+          <strong>允许访问的设备</strong>
+          <p class="hint">默认只能查看所选设备、目录路径、推送状态和容量。新增设备不会自动授权。</p>
+          <div class="access-fields">${S.devices.items.map(d=>`<label class="check"><input type="checkbox" data-agent-device value="${d.id}"> ${esc(d.label)} · ${esc(d.name)} #${d.id}</label>`).join('')||'<p class="hint">请先在设备管理中添加电脑。</p>'}</div>
+          <strong>附加权限</strong>
+          <div class="access-fields">${Object.entries(agentRights).map(([id,text])=>`<label class="check"><input type="checkbox" data-agent-right value="${id}"> ${text}</label>`).join('')}</div>
+          <p class="hint">操作转存目录还需转存权限，首次开启须在设备上重新安装脚本。运行整个 NAS 计划会处理同一计划中其他设备的投递文件。</p>
+        </div>
+        <div class="access-wide" data-grant="managed cloud" hidden>
+          <label for="access-cloud-dest">MCP 云盘文件 · 目的地</label>
+          <select id="access-cloud-dest"><option value="">未授权</option>
+            ${S.dests.map(d=>`<option value="${d.id}">${esc(d.name)} · ${esc(d.root)}</option>`).join('')}</select>
+          <label for="access-cloud-roots">允许浏览的云盘目录（含子目录，每行一个完整路径）</label>
+          <textarea class="mono" id="access-cloud-roots" rows="3" style="width:100%" placeholder="/115open/电影&#10;/115open/照片"></textarea>
+          <p class="hint">列目录会消耗配额。目录须位于所选目的地根路径内。只上传时可留空。</p>
+          <label class="check"><input type="checkbox" id="access-cloud-download"> 允许下载以上目录中的单个文件</label>
+          <p class="hint">允许持有密钥的客户端读取文件内容。CD2 需有读取权限。下载助手会核对大小和 SHA-1，同名但内容不同的文件另存。</p>
+          <label for="access-upload-roots">允许上传的云盘目录（含子目录，每行一个完整路径）</label>
+          <textarea class="mono" id="access-upload-roots" rows="3" style="width:100%" placeholder="留空禁止上传"></textarea>
+          <p class="hint">独立于设备备份权限。允许创建子目录和文件，校验一致时跳过，同名内容不同时另存。</p>
+          <label class="check"><input type="checkbox" id="access-cloud-overwrite"> 允许覆盖已有文件（每次需明确请求，旧文件改名保留）</label>
+        </div>
         <div data-grant="local device"><label for="access-dest">目的地</label><select id="access-dest">
           ${S.dests.map(d => `<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select></div>
         <div data-grant="local device"><label for="access-device">设备名</label>
@@ -2904,7 +3159,7 @@ function viewAccessKeys() {
         <div class="access-wide" data-grant="task" hidden><label for="access-job">授权任务</label><select id="access-job">
           ${S.jobs.filter(j => !j.options?.inbound).map(j => `<option value="${j.id}">#${j.id} · ${esc(j.name)}</option>`).join('')}</select></div>
       </div>
-      <label class="check"><input id="access-run" type="checkbox"> 允许触发运行（新注册的任务也可配置定时和启停）</label>
+      <div data-grant="managed local device task"><label class="check"><input id="access-run" type="checkbox"> <span id="access-run-label">允许触发运行（新注册的任务也可配置定时和启停）</span></label></div>
       <p class="hint">密钥配置只下载一次。请放在备份目录和共享目录之外，丢失后请撤销重建。</p>
       <div class="row-actions"><button class="primary" data-act="access-create">创建并下载配置</button>
         <button data-act="access-cancel">取消</button></div>
@@ -2913,6 +3168,7 @@ function viewAccessKeys() {
       : '<p class="hint">暂无有效密钥，外部应用无法调用。</p>'}
     <details class="ib-settings"><summary>接入说明</summary>
       <p>使用下载配置中的 base_url 和 token，请求头填写 <code>Authorization: Bearer &lt;token&gt;</code>。</p>
+      <p>Agent 使用 <code>GET /capabilities</code> 获取授权范围和可用操作，<code>GET /openapi.json</code> 获取参数，<code>GET /docs</code> 查看操作说明。三个入口都需要密钥。</p>
       <p>先调用 <code>GET /status</code>。本机任务用 <code>PUT /tasks/外部标识</code> 注册或更新，设备用 <code>POST /devices</code> 注册。</p>
       <p>通过 <code>GET /tasks</code> 获取任务编号。调用 <code>POST /tasks/编号/run</code> 后，用返回的 run_id 查询 <code>GET /runs/运行标识</code>。</p>
     </details>
@@ -3739,19 +3995,37 @@ const actions = {
   async 'access-create'(elm) {
     const val = id => document.getElementById('access-' + id).value.trim();
     const mode = val('mode');
-    const grant = mode === 'task' ? { mode, job_id: Number(val('job')) }
+    const selected = attr => Array.from(document.querySelectorAll('#access-form [data-agent-'+attr+']:checked'), n=>n.value);
+    const grant = mode === 'cloud' ? { mode: 'managed', device_ids: [], permissions: [] }
+      : mode === 'managed' ? { mode, device_ids: selected('device').map(Number), permissions: selected('right') }
+      : mode === 'task' ? { mode, job_id: Number(val('job')) }
       : { mode, device: val('device'), destination_id: Number(val('dest')) };
+    const download = document.getElementById('access-cloud-download').checked;
+    const overwrite = document.getElementById('access-cloud-overwrite').checked;
+    const paths = id => [...new Set(val(id).split(/\n/).map(p=>p.trim().replace(/\/+$/, '')).filter(Boolean))];
+    if (mode === 'cloud' || (mode === 'managed' && (val('cloud-dest') || val('cloud-roots') || val('upload-roots') || download || overwrite))) {
+      const roots = paths('cloud-roots'), upload_roots = paths('upload-roots');
+      if (!val('cloud-dest') || !(roots.length || upload_roots.length)) return toast('请选择云盘目的地并填写浏览或上传目录', true);
+      if (download && !roots.length) return toast('下载需要填写允许浏览的目录', true);
+      if (overwrite && !upload_roots.length) return toast('覆盖需要填写允许上传的目录', true);
+      grant.cloud = {destination_id: Number(val('cloud-dest')), roots, download, upload_roots, overwrite};
+    }
     if (mode === 'local') grant.root = val('root');
-    if (!val('name') || (mode === 'task' ? !grant.job_id : !grant.device || !grant.destination_id)
+    if (!val('name') || (mode === 'managed' && !grant.device_ids.length)
+      || (mode === 'task' && !grant.job_id)
+      || (['local', 'device'].includes(mode) && (!grant.device || !grant.destination_id))
       || (mode === 'local' && !grant.root)) return toast('请完整填写授权信息', true);
-    const base_url = confirmDeviceAddress('access-origin', '/api/v1');
+    if (grant.permissions?.includes('pair') && !confirm('允许 Agent 为所选 Windows 电脑授权 SMB 与备份范围？领取新脚本会使旧设备密钥失效。仅授权可信 Agent。')) return;
+    if (grant.permissions?.includes('transfer') && !confirm('允许 Agent 管理转存目录？设备按本机授权核对云端回执后，会永久删除已确认的原件。')) return;
+    const base_url = confirmDeviceAddress('access-origin', mode === 'cloud' ? '/mcp' : '/api/v1');
     if (!base_url) return;
     elm.disabled = true;
     try {
       const secret = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('');
-      const can_run = document.getElementById('access-run').checked;
+      const can_run = mode !== 'cloud' && document.getElementById('access-run').checked;
       const { id } = await api('/access-keys', 'POST', { name: val('name'), grant, can_run, secret });
-      const config = { base_url, token: 'qm_' + id + '_' + secret, grant, can_run };
+      const config = { base_url, token: 'qm_' + id + '_' + secret, grant, can_run,
+        ...(mode === 'cloud' ? {} : {discovery: {capabilities:'/capabilities', openapi:'/openapi.json', docs:'/docs'}}) };
       const link = document.createElement('a');
       link.href = URL.createObjectURL(new Blob([JSON.stringify(config, null, 2)], { type: 'application/json' }));
       link.download = 'quantumark-' + id + '.qm-access.json';
@@ -3829,7 +4103,24 @@ const actions = {
     S.busy.reloadLog = true;
     try {
       await pollLog();
+      syncLogDom();
     } finally { S.busy.reloadLog = false; }
+  },
+  'log-mode'(elm) {
+    LOG_UI.mode = elm.dataset.value === 'raw' ? 'raw' : 'pretty';
+    syncLogDom();
+  },
+  'log-level'(elm) {
+    const v = elm.dataset.value;
+    LOG_UI.level = ['all', 'warn', 'err'].includes(v) ? v : 'all';
+    syncLogDom();
+  },
+  'log-follow'() {
+    LOG_UI.follow = !LOG_UI.follow;
+    syncLogDom();
+  },
+  async 'copy-log'() {
+    await copyVisibleLog();
   },
   'inbound-focus'(elm) {
     const id = Number(elm.dataset.id);
@@ -4261,14 +4552,14 @@ function viewLocalPicker() {
   const isRestore = p.target === 'restore-item';
   const isInboundSource = p.target === 'inbound-source';
   const dirs = (p.dirs || []).map((d) =>
-    `<div style="margin:4px 0"><a href="#" data-act="local-enter" data-path="${esc(d.path)}">${navIcon('folder')}${esc(d.name)}</a></div>`
+    `<div class="path-link-row"><a href="#" data-act="local-enter" data-path="${esc(d.path)}">${navIcon('folder')}${esc(d.name)}</a></div>`
   ).join('') || '<p class="hint">没有子目录</p>';
   const shortcutBtns = (p.shortcuts || []).map((sc) =>
     `<button class="small" data-act="local-enter" data-path="${esc(sc.path)}">${esc(sc.label)}${sc.writable ? ' · 可写' : ' · 只读'}</button>`
   ).join('');
   return `<div class="panel">
-    <div class="inline" style="justify-content:space-between">
-      <h2 style="margin:0">${isRestore ? '选择本地恢复目录' : (isInboundSource ? '选择投递目录' : '选择源目录')}</h2>
+    <div class="panel-head">
+      <h2>${isRestore ? '选择本地恢复目录' : (isInboundSource ? '选择投递目录' : '选择源目录')}</h2>
       <button class="small" data-act="local-close">关闭</button>
     </div>
     <p class="hint mono">${esc(p.path)} ${p.writable ? '<span class="badge ok">可写</span>' : '<span class="badge warn">只读</span>'}</p>
@@ -4366,6 +4657,13 @@ document.addEventListener('change', async (ev) => {
     });
     document.getElementById('access-device').value = mode === 'local' ? 'fnos' : '';
     document.getElementById('access-run').checked = false;
+    document.getElementById('access-cloud-dest').value = '';
+    document.getElementById('access-cloud-roots').value = '';
+    document.getElementById('access-cloud-download').checked = false;
+    document.getElementById('access-upload-roots').value = '';
+    document.getElementById('access-cloud-overwrite').checked = false;
+    document.getElementById('access-run-label').textContent = mode==='managed' ? '允许请求电脑推送指定目录' : '允许触发运行（新注册的任务也可配置定时和启停）';
+    document.querySelectorAll('#access-form [data-agent-right], #access-form [data-agent-device]').forEach(n=>n.checked=false);
     return;
   }
   if (ev.target.id === 'ib-first-dest') S.inbound.firstDest = Number(ev.target.value);

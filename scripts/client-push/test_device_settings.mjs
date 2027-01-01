@@ -59,3 +59,46 @@ test('下载预览、取消换密钥和跨设备地址保持一致', () => {
     assert.equal(browser.confirmDeviceAddress('access-origin', path), 'https://nas.local' + path);
   }
 });
+
+test('受管设备密钥只提交选中的设备和权限，开启转存前可取消', async () => {
+  const source = readFileSync(new URL('../../src/web/ui/app.js', import.meta.url), 'utf8');
+  const browser = page('https://nas.local');
+  const values = { name: '测试 Agent', mode: 'managed', 'cloud-dest': '', 'cloud-roots': '' };
+  for (const [id, value] of Object.entries(values)) browser.elements['access-' + id] = { value };
+  browser.elements['access-run'] = { checked: false };
+  const selected = { device: ['2'], right: ['history', 'transfer'] };
+  browser.document.querySelectorAll = selector =>
+    selected[selector.includes('device') ? 'device' : 'right'].map(value => ({ value }));
+  const submitted = [];
+  browser.api = async (route, method, body) => { submitted.push(body); return { id: 9 }; };
+  browser.crypto = { getRandomValues: n => n };
+  browser.toast = (msg, error) => { if (error) assert.fail(msg); };
+  browser.Blob = Blob;
+  browser.setTimeout = () => {};
+  browser.refreshAccessKeys = async () => {};
+  let download;
+  browser.document.createElement = () => ({click() { download = this.download; URL.revokeObjectURL(this.href); }});
+  const create = vm.runInContext('({' + source.slice(source.indexOf("  async 'access-create'"),
+    source.indexOf("  async 'access-revoke'")) + "})['access-create']", browser);
+  browser.confirm = () => false;
+  await create({});
+  assert.equal(submitted.length, 0);
+  browser.confirm = () => true;
+  await create({});
+  assert.equal(submitted.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(submitted[0].grant)),
+    { mode: 'managed', device_ids: [2], permissions: ['history', 'transfer'] });
+  assert.equal(submitted[0].can_run, false);
+  assert.equal(download, 'quantumark-9.qm-access.json');
+  browser.elements['access-cloud-dest'].value = '3';
+  browser.elements['access-cloud-roots'].value = '/盘/电影/\n/盘/照片';
+  await create({});
+  const cloud = {destination_id:3, roots:['/盘/电影','/盘/照片']};
+  assert.deepEqual(JSON.parse(JSON.stringify(submitted[1].grant.cloud)), cloud);
+  browser.elements['access-mode'].value = 'cloud';
+  browser.elements['access-run'].checked = true;
+  await create({});
+  assert.deepEqual(JSON.parse(JSON.stringify(submitted[2].grant)),
+    {mode:'managed', device_ids:[], permissions:[], cloud});
+  assert.equal(submitted[2].can_run, false);
+});

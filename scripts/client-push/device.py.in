@@ -89,6 +89,124 @@ def locked_push(action=None):
         return managed_push(action, guard.fileno())
 
 
+def transfer_stamp(st):
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def remove_confirmed(path, stamp, digest):
+    """只处理本轮重新扫描到的常规文件。逐级打开目录，拒绝跟随链接。"""
+    import hashlib
+    import stat
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    parent = os.open("/", flags)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as source:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or transfer_stamp(st) != stamp:
+                return False
+            h = hashlib.sha1()
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                h.update(block)
+            if h.hexdigest() != digest:
+                return False
+            if transfer_stamp(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) != stamp:
+                return False
+            os.unlink(path.name, dir_fd=parent)
+            return True
+    finally:
+        os.close(parent)
+
+
+def transfer_folder(item, src, dest, check, report):
+    import re
+    import secrets
+    import stat
+
+    fid = item["id"]
+    if (not re.fullmatch("[0-9a-f]{20}", fid)
+            or config.get("transfers", {}).get(fid) != item["subdir"]):
+        raise RuntimeError("转存目录未获本机授权，请重新安装脚本")
+    # 与增量模式共用扫描、排除和原子复制逻辑。独立清单不产生删除标记。
+    push = {"__name__": "qm_push"}
+    exec(client, push)
+    manifest = str(folder / ("transfer-" + fid + ".json"))
+    pending = push["load_manifest"](manifest)
+    batch = secrets.token_hex(16)
+    base = Path(config["queue"]) / config["device"] / ("转存-" + fid)
+    current = []
+    report.update(removed=0, sent=0, sent_bytes=0)
+    failed = False
+    for raw, rel in push["walk_files"](str(src), set(item["exclude"])):
+        path = Path(raw)
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or path.resolve() != path or "\\" in rel:
+            raise RuntimeError("转存文件路径不安全")
+        report["files"] += 1
+        report["bytes"] += st.st_size
+        current.append((rel, transfer_stamp(st)))
+    pending = {rel: pending[rel] for rel, _ in current if rel in pending}
+    if not current:
+        push["save_manifest"](manifest, pending)
+    # 固定共享工作目录，即便中途卸载也不写入本机同名挂载点。
+    expected_device = os.stat(dest).st_dev
+    cwd = os.open(".", os.O_RDONLY)
+    try:
+        os.chdir(dest)
+        if (os.stat(".").st_dev != expected_device or
+                (config["platform"] == "macos" and os.stat(".").st_dev == os.stat("/Volumes").st_dev)):
+            raise RuntimeError("共享已断开")
+        for start in range(0, len(current), 128):
+            group = current[start:start + 128]
+            rows = [dict(rel=rel, size=stamp[2], batch=pending[rel]["batch"])
+                    for rel, stamp in group if pending.get(rel, {}).get("stamp") == stamp]
+            confirmed = {}
+            if rows:
+                hashes = check(rows)
+                if len(hashes) != len(rows):
+                    raise RuntimeError("转存回执数量不符")
+                confirmed = {row["rel"]: h for row, h in zip(rows, hashes)}
+            for rel, stamp in group:
+                path = src / rel
+                if confirmed.get(rel):
+                    if remove_confirmed(path, stamp, confirmed[rel]):
+                        pending.pop(rel)
+                        report["removed"] += 1
+                        report["files"] -= 1
+                        report["bytes"] -= stamp[2]
+                    else:
+                        failed = True
+                        pending.pop(rel)
+                    continue
+                if rel in confirmed:
+                    previous = pending[rel]["batch"]
+                    if not re.fullmatch("[0-9a-f]{32}", previous):
+                        raise RuntimeError("转存批次无效")
+                    if (base / previous / item["subdir"] / rel).exists():
+                        continue
+                target = base / batch / item["subdir"] / rel
+                if target.resolve() != Path.cwd() / target or path.resolve() != path:
+                    raise RuntimeError("转存路径包含符号链接")
+                st = path.lstat()
+                if transfer_stamp(st) != stamp:
+                    failed = True
+                    continue
+                push["copy_atomic"](str(path), str(target), st, False)
+                pending[rel] = dict(batch=batch, stamp=stamp)
+                report["sent"] += 1
+                report["sent_bytes"] += stamp[2]
+            push["save_manifest"](manifest, pending)
+    finally:
+        os.fchdir(cwd)
+        os.close(cwd)
+    report["ok"] = not failed
+
+
 def managed_push(action, lock_fd):
     import urllib.request
 
@@ -104,6 +222,7 @@ def managed_push(action, lock_fd):
     opener = urllib.request.build_opener(*handlers)
 
     def sync(payload):
+        payload["transfers"] = config.get("transfers", {})
         req = urllib.request.Request(url, json.dumps(payload).encode(), {
             "Authorization": "Bearer " + token, "Content-Type": "application/json"})
         try:
@@ -157,6 +276,17 @@ def managed_push(action, lock_fd):
                 or src in Path(dest).resolve().parents):
             print("目录不可访问或超出本机授权范围", file=sys.stderr)
             continue
+        if item.get("transfer"):
+            def check(rows):
+                return sync(dict(manual=manual, revision=plan["revision"],
+                                 check=dict(id=item["id"], files=rows)))["hashes"]
+            try:
+                if mac:
+                    verify_mount(dest)
+                transfer_folder(item, src, dest, check, report)
+            except (OSError, RuntimeError, ValueError, SystemExit):
+                print("转存未完成，请核对共享和云端回执", file=sys.stderr)
+            continue
         with tempfile.TemporaryDirectory() as batch:
             sizes = Path(batch) / "sizes"
             stats = Path(batch) / "stats"
@@ -207,6 +337,8 @@ def main():
         if "roots" in config:
             print("允许推送到", config["mount"], config["queue"], config["device"])
             print("授权目录及其全部子目录", *("/" + r for r in config["roots"]), sep="\n")
+            for sub in config.get("transfers", {}).values():
+                print("转存后永久删除已确认的设备原文件，保留目录：/" + sub)
             if input("确认授权并安装定时任务？输入 YES 继续 ").strip() != "YES":
                 return 1
             os.umask(0o077)

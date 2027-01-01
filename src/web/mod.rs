@@ -28,6 +28,10 @@ pub struct AppState {
     pub sealer: Arc<Sealer>,
     pub runner: Runner,
     pub transfers: api::transfers::Cache,
+    pub windows_pairings: api::devices::pairing::Pending,
+    pub cloud_downloads: api::open::mcp::Pending,
+    pub cloud_uploads: api::open::mcp::Uploads,
+    pub device_progress: api::devices::ProgressCache,
     pub config: Config,
     /// 首次启动的设置码（没配置管理员密码时才有）
     pub setup_code: Option<String>,
@@ -76,6 +80,24 @@ async fn security_headers(req: Request<Body>, next: Next) -> Response {
 
 pub fn router(state: Arc<AppState>) -> Router {
     let protected = Router::new()
+        .route("/api/windows-skill", get(|| async {
+            (
+                [
+                    (header::CONTENT_TYPE, "application/zip"),
+                    (header::CONTENT_DISPOSITION, "attachment; filename=\"quantumark-windows.zip\""),
+                ],
+                include_bytes!("../../skills/quantumark-windows.zip").as_slice(),
+            )
+        }))
+        .route("/api/agent-skill", get(|| async {
+            (
+                [
+                    (header::CONTENT_TYPE, "application/zip"),
+                    (header::CONTENT_DISPOSITION, "attachment; filename=\"quantumark.zip\""),
+                ],
+                include_bytes!("../../skills/quantumark.zip").as_slice(),
+            )
+        }))
         .route("/api/mac-shortcut", get(|| async {
             // 直接访问下载地址时没有网页链接的 download 属性，需保留 macOS 识别的扩展名。
             (
@@ -87,6 +109,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             include_str!("../../scripts/client-push/mac-shortcut.zsh")
         }))
         .route("/api/devices", get(api::devices::list).post(api::devices::create))
+        .route("/api/devices/progress", get(api::devices::progress))
         .route("/api/devices/default", put(api::devices::set_default))
         .route("/api/devices/{id}", post(api::devices::change))
         .route("/api/devices/{id}/install", post(api::devices::install))
@@ -235,7 +258,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/setup", post(api::setup))
         // 设备只读接口使用单独的设备凭据，不接受管理员 Cookie。
         .route("/api/inbound/{id}/receipts", post(api::device_receipts))
+        .route("/api/windows-pair/{id}", post(api::devices::pairing::redeem))
         .route("/api/device-sync/{id}", post(api::devices::sync))
+        .merge(api::open::mcp::routes(state.clone()))
         .nest("/api/v1", api::open::routes(state.clone()))
         .merge(protected)
         .layer(middleware::from_fn(security_headers))

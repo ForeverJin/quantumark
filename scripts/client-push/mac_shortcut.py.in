@@ -190,6 +190,8 @@ def mac_setup():
     modes = ["仅手动", "仅自动", "自动和手动"]
     prompt = ("设备 " + config["device"] + "\n服务 " + url + "\n目标 " + smb_identity()
               + "\n允许以下目录及子目录\n" + "\n".join("/" + root for root in config["roots"]))
+    for sub in config.get("transfers", {}).values():
+        prompt += "\n转存后永久删除已确认的设备原文件，保留目录：/" + sub
     if preferred and preferred[0] in modes:
         modes.remove(preferred[0])
         modes.insert(0, preferred[0])
@@ -257,6 +259,8 @@ def mac_summary(results, manual):
 
     summary = (f"已检查 {passed} 个目录，扫描 {total('files')} 个文件（{byte_size(total('bytes'))}）\n"
                f"实际推送 {total('sent')} 个文件，{byte_size(total('sent_bytes'))}")
+    if any("removed" in r for r in results):
+        summary += "\n已核对云端并删除设备原件 %d 个" % sum(r.get("removed", 0) for r in results)
     record(summary)
     if manual:
         notify("推送完成", summary + ("\n已投递至 NAS，等待上传云端" if total("sent") else "\n没有新增或修改的文件"))

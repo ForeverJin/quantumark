@@ -130,6 +130,7 @@ impl Store {
                 config TEXT NOT NULL,
                 secret TEXT,
                 seen INTEGER,
+                awaiting_first_poll INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(job_id,name)
             );
 
@@ -325,7 +326,21 @@ impl Store {
             )
             .map_err(|e| format!("升级会话表失败: {e}"))?;
         }
-        conn.pragma_update(None, "user_version", 8)
+        if !conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('managed_devices') WHERE name='awaiting_first_poll')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| format!("读取受管设备结构失败: {e}"))?
+        {
+            conn.execute_batch(
+                "ALTER TABLE managed_devices ADD COLUMN awaiting_first_poll INTEGER NOT NULL DEFAULT 0;
+                 UPDATE managed_devices SET awaiting_first_poll=1 WHERE secret IS NOT NULL AND seen IS NULL;",
+            )
+            .map_err(|e| format!("升级受管设备表失败: {e}"))?;
+        }
+        conn.pragma_update(None, "user_version", 9)
             .map_err(|e| format!("写入 schema 版本失败: {e}"))?;
         Ok(())
     }
@@ -1865,7 +1880,47 @@ mod tests {
     }
 
     #[test]
-    fn 旧库从_v2_和_v3_升级到_v8_保留数据() {
+    fn 升级受管设备保留心跳并区分新旧密钥() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v8.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE managed_devices (
+                    id INTEGER PRIMARY KEY, job_id INTEGER, name TEXT, config TEXT, secret TEXT, seen INTEGER);
+                 INSERT INTO managed_devices VALUES
+                    (1,1,'pc','a','old',10),(2,1,'mac','a','old',NULL),(3,1,'nas','a',NULL,NULL);
+                 PRAGMA user_version=8;",
+            ).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let rows = store.managed(None).unwrap();
+        assert!(!rows[0].awaiting_first_poll);
+        assert!(rows[1].awaiting_first_poll);
+        assert!(!rows[2].awaiting_first_poll);
+        // 在换钥读、写之间到达的心跳也要保留。
+        store.heartbeat(&rows[0]).unwrap();
+        let seen = store.managed(Some(1)).unwrap()[0].seen;
+        assert!(seen.unwrap() > 10);
+        store.update_managed(&rows[0], "b", Some("new")).unwrap();
+        assert!(store.heartbeat(&rows[0]).is_err());
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let pending = store.managed(Some(1)).unwrap().pop().unwrap();
+        assert_eq!(pending.seen, seen);
+        assert!(pending.awaiting_first_poll);
+        store.update_managed(&pending, "c", Some("new")).unwrap();
+        let edited = store.managed(Some(1)).unwrap().pop().unwrap();
+        assert!(edited.awaiting_first_poll);
+        store.heartbeat(&edited).unwrap();
+        assert!(!store.managed(Some(1)).unwrap()[0].awaiting_first_poll);
+        store.update_managed(&edited, "d", None).unwrap();
+        let revoked = store.managed(Some(1)).unwrap().pop().unwrap();
+        assert!(revoked.seen.is_none() && !revoked.awaiting_first_poll);
+    }
+
+    #[test]
+    fn 旧库从_v2_和_v3_升级到_v9_保留数据() {
         // 两个旧版本的表结构：v2 没有 marker_consumed / secret / last_success_at，
         // v3 有 marker_consumed 但设备表还没有回执密钥与最近成功时间。
         // 升级必须幂等、不丢数据，终态账本要补成「已消费」，旧设备信任保持原样。
@@ -1930,7 +1985,7 @@ mod tests {
                 conn.pragma_query_value(None, "user_version", |r| r.get(0))
                     .unwrap()
             };
-            assert_eq!(version, 8);
+            assert_eq!(version, 9);
 
             // 原有数据都在
             assert_eq!(store.load_files(1).unwrap().len(), 1);
@@ -1955,7 +2010,7 @@ mod tests {
                 Some("sealed")
             );
 
-            // 再打开一次仍是 v8（幂等）
+            // 再打开一次仍是 v9（幂等）
             drop(store);
             let store = Store::open(&path).unwrap();
             let version: i32 = {
@@ -1963,7 +2018,7 @@ mod tests {
                 conn.pragma_query_value(None, "user_version", |r| r.get(0))
                     .unwrap()
             };
-            assert_eq!(version, 8);
+            assert_eq!(version, 9);
             assert_eq!(store.receipt_secret(1, "pc").unwrap().as_deref(), Some("sealed"));
         }
     }

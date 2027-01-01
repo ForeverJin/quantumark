@@ -3,6 +3,7 @@ setlocal DisableDelayedExpansion
 set "QM_SCRIPT=%~f0"
 set "QM_MODE=push"
 if /i "%~1"=="-Install" set "QM_MODE=install"
+if /i "%~1"=="-Reinstall" set "QM_MODE=reinstall"
 if /i "%~1"=="-Uninstall" set "QM_MODE=uninstall"
 if not "%~1"=="" if "%QM_MODE%"=="push" exit /b 2
 echo QuantumArk - %QM_MODE%

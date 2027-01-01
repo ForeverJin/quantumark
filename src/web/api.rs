@@ -3159,6 +3159,10 @@ mod tests {
             runner,
             config,
             transfers: Default::default(),
+            windows_pairings: Default::default(),
+            cloud_downloads: Default::default(),
+            cloud_uploads: Default::default(),
+            device_progress: Default::default(),
             setup_code: None,
         };
         let dest_id = store

@@ -1,4 +1,6 @@
 // 独立的设备控制面。只保存加密的相对投递层级，电脑上的授权根和挂载点只写入下载脚本。
+pub(super) mod agent;
+pub mod pairing;
 use super::*;
 use crate::{jobs::inbound as plan, store::devices::Managed};
 use axum::extract::ConnectInfo;
@@ -20,6 +22,8 @@ struct Folder {
     id: String,
     label: String,
     subdir: String,
+    #[serde(default)]
+    transfer: bool,
     #[serde(default)]
     exclude: Vec<String>,
     schedule: String,
@@ -179,6 +183,29 @@ pub async fn set_default(
     s.store.set_setting("device_push_schedule", &v)?;
     Ok(Json(json!({"ok":true})))
 }
+// 每台设备只保留最近一次进度，不写入数据库或云端清单。
+pub type ProgressCache = std::sync::Mutex<BTreeMap<i64, (i64, FileProgress)>>;
+
+#[derive(Deserialize, Serialize)]
+pub struct FileProgress {
+    id: String,
+    name: String,
+    phase: String,
+    size: u64,
+    done: u64,
+    speed: u64,
+}
+
+pub async fn progress(State(s): State<Arc<AppState>>) -> Json<Value> {
+    let mut cache = s.device_progress.lock().unwrap();
+    cache.retain(|_, (at, _)| now() - *at < 120);
+    let mut rows = json!({});
+    for (device, (_, item)) in cache.iter() {
+        rows[format!("{device}-{}", item.id)] = json!(item);
+    }
+    Json(rows)
+}
+
 pub async fn list(State(s): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
     let mut items = vec![];
     for d in s.store.managed(None)? {
@@ -190,17 +217,29 @@ pub async fn list(State(s): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
             .iter_mut()
             .zip(&p.folders)
         {
+            if let Some((at, progress)) = s.device_progress.lock().unwrap().get(&d.id)
+                && progress.id == f.id
+                && now() - at < 120
+            {
+                row["progress"] = json!(progress);
+            }
             row["source"] = json!(p.source(&f.subdir));
             row["last_text"] = json!(fmt_ts_opt(f.last));
+            let prefix = if f.transfer {
+                format!("转存-{}", f.id)
+            } else {
+                f.subdir.clone()
+            };
             row["cloud"] = json!(
                 s.store
-                    .folder_usage(d.job, &format!("{}/{}", d.name, f.subdir))?
+                    .folder_usage(d.job, &format!("{}/{}", d.name, prefix))?
             );
         }
         v["id"] = json!(d.id);
         v["job"] = json!(d.job);
         v["name"] = json!(d.name);
         v["paired"] = json!(d.secret.is_some());
+        v["awaiting_first_poll"] = json!(d.awaiting_first_poll);
         v["seen"] = json!(fmt_ts_opt(d.seen));
         v["online"] = json!(d.seen.is_some_and(|t| now() - t < 900));
         items.push(v);
@@ -271,6 +310,8 @@ pub enum Change {
         label: String,
         source: String,
         #[serde(default)]
+        transfer: bool,
+        #[serde(default)]
         exclude: Vec<String>,
         schedule: String,
     },
@@ -298,7 +339,14 @@ pub async fn change(
     Path(id): Path<i64>,
     Json(op): Json<Change>,
 ) -> ApiResult<Json<Value>> {
-    let (d, mut p) = get(&s, id)?;
+    let (d, p) = get(&s, id)?;
+    apply(&s, d, p, op)
+}
+
+// 两个入口共用校验和写入，授权检查与落库使用同一份设备快照。
+fn apply(s: &AppState, d: Managed, mut p: Profile, op: Change) -> ApiResult<Json<Value>> {
+    let id = d.id;
+    let mut created_id = None;
     let mut secret = d.secret.as_deref();
     match op {
         Change::Batch { ids, action } => {
@@ -348,6 +396,7 @@ pub async fn change(
             id,
             label,
             source,
+            transfer,
             exclude,
             schedule: v,
         } => {
@@ -389,14 +438,24 @@ pub async fn change(
                 if f.subdir != subdir {
                     return Err("更换路径请新增目录，再移除原条目".into());
                 }
+                if f.transfer != transfer {
+                    f.transfer = transfer;
+                    f.requested = false;
+                    f.ok = None;
+                    f.last = None;
+                    f.created = now();
+                }
                 f.exclude = exclude;
                 f.label = label;
                 f.schedule = v;
             } else {
+                let id = random_token(10);
+                created_id = Some(id.clone());
                 p.folders.push(Folder {
-                    id: random_token(10),
+                    id,
                     label,
                     subdir,
+                    transfer,
                     exclude,
                     schedule: v,
                     enabled: true,
@@ -433,8 +492,12 @@ pub async fn change(
         }
     }
     p.revision = random_token(12);
-    s.store.update_managed(&d, &p.seal(&s)?, secret)?;
-    Ok(Json(json!({"ok":true})))
+    s.store.update_managed(&d, &p.seal(s)?, secret)?;
+    let mut result = json!({"ok":true});
+    if let Some(id) = created_id {
+        result["id"] = json!(id);
+    }
+    Ok(Json(result))
 }
 #[derive(Deserialize)]
 pub struct Install {
@@ -447,11 +510,20 @@ pub async fn install(
     Path(id): Path<i64>,
     Json(b): Json<Install>,
 ) -> ApiResult<Json<Value>> {
-    let (d, mut p) = get(&s, id)?;
-    if !open::valid_secret(&b.secret) {
-        return Err("设备密钥无效".into());
-    }
-    let (_, opts) = inbound_job(&s, d.job)?;
+    let (d, p) = get(&s, id)?;
+    let cfg = install_config(&s, &d, &p, b.mount, b.roots)?;
+    finish_install(&s, d, p, &cfg, &b.secret)
+}
+
+fn install_config(
+    s: &AppState,
+    d: &Managed,
+    p: &Profile,
+    mount_input: String,
+    roots_input: Vec<String>,
+) -> ApiResult<Value> {
+    let id = d.id;
+    let (_, opts) = inbound_job(s, d.job)?;
     let queue = plan::queue_subdir_of(
         &opts.source,
         &s.store.inbound_source().ok_or("请先配置中转目录")?.path,
@@ -463,9 +535,9 @@ pub async fn install(
     // Mac 可以提供 SMB 地址，由本机系统连接。账号和密码由 macOS 管理。
     let mut smb = None;
     let mount = if win {
-        plan::windows_share(&b.mount)?
-    } else if p.platform == "macos" && b.mount.starts_with("smb://") {
-        let (host, path) = b.mount[6..]
+        plan::windows_share(&mount_input)?
+    } else if p.platform == "macos" && mount_input.starts_with("smb://") {
+        let (host, path) = mount_input[6..]
             .split_once('/')
             .ok_or("请填写 smb://主机/共享名")?;
         if host.is_empty()
@@ -483,13 +555,13 @@ pub async fn install(
         smb = Some(json!({"host":host,"share":path.split('/').nth(1)}));
         format!("/Volumes{path}")
     } else {
-        plan::normalize_mount_input(&b.mount)?
+        plan::normalize_mount_input(&mount_input)?
     };
     if p.platform == "macos" && !mount.starts_with("/Volumes/") {
         return Err("请填写 smb://主机/共享名 或 /Volumes/已挂载共享名".into());
     }
     let mut roots = vec![];
-    for raw in b.roots {
+    for raw in roots_input {
         let root = if win {
             plan::windows_source(&raw)?
         } else {
@@ -508,23 +580,63 @@ pub async fn install(
             return Err("授权范围没有覆盖已有目录".into());
         }
     }
-    let cfg = json!({"id":id,"platform":p.platform,"smb":smb,"device":d.name,"queue":queue,"mount":mount,"roots":roots,"minutes":5,"key":format!("managed-{id}"),"sources":[]});
-    // 浏览器在下载时填入独立的设备凭据，响应不含凭据。
-    let script = plan::device_script(win, &cfg);
+    // 授权精确到下载时的目录，已有脚本的普通读取权限不能升级成删除权限。
+    let transfers: BTreeMap<_, _> = p
+        .folders
+        .iter()
+        .filter(|f| f.transfer)
+        .map(|f| (&f.id, &f.subdir))
+        .collect();
+    let cfg = json!({"transfers":transfers,"id":id,"platform":p.platform,"smb":smb,"device":d.name,"queue":queue,"mount":mount,"roots":roots,"minutes":5,"key":format!("managed-{id}"),"sources":[]});
+    Ok(cfg)
+}
+
+fn finish_install(
+    s: &AppState,
+    d: Managed,
+    mut p: Profile,
+    cfg: &Value,
+    secret: &str,
+) -> ApiResult<Json<Value>> {
+    if !open::valid_secret(secret) {
+        return Err("设备密钥无效".into());
+    }
+    // 由浏览器或 Windows 本机补入独立凭据，响应不含凭据。
+    let script = plan::device_script(p.platform == "windows", cfg);
     p.revision = random_token(12);
     s.store
-        .update_managed(&d, &p.seal(&s)?, Some(&s.sealer.seal(&b.secret)?))?;
+        .update_managed(&d, &p.seal(s)?, Some(&s.sealer.seal(secret)?))?;
     Ok(Json(json!({"script":script})))
 }
 #[derive(Deserialize)]
 pub struct Poll {
+    #[serde(default)]
+    transfers: BTreeMap<String, String>,
+    check: Option<TransferCheck>,
+    progress: Option<FileProgress>,
+    #[serde(default)]
+    urgent: Vec<String>,
     #[serde(default)]
     manual: bool,
     revision: Option<String>,
     results: Option<Vec<Report>>,
 }
 #[derive(Deserialize)]
+struct TransferCheck {
+    #[serde(default)]
+    status: bool,
+    id: String,
+    files: Vec<TransferItem>,
+}
+#[derive(Deserialize)]
+struct TransferItem {
+    batch: String,
+    rel: String,
+    size: i64,
+}
+#[derive(Deserialize)]
 struct Report {
+    removed: Option<u64>,
     id: String,
     ok: bool,
     bytes: i64,
@@ -574,6 +686,94 @@ pub async fn sync(
     } else {
         p.schedule.clone()
     };
+    let allowed = |f: &Folder| !f.transfer || body.transfers.get(&f.id) == Some(&f.subdir);
+    // Windows 本机提交只提前处理已授权的转存目录，不授予 NAS 计划执行权限。
+    let ready = |f: &Folder| {
+        body.manual
+            || due(f, &timing)
+            || (p.platform == "windows" && f.transfer && body.urgent.contains(&f.id))
+    };
+    if let Some(progress) = body.progress {
+        if body.revision.as_ref() != Some(&p.revision)
+            || !p.enabled
+            || !p
+                .folders
+                .iter()
+                .any(|f| f.id == progress.id && f.enabled && allowed(f) && ready(f))
+        {
+            return Err(conflict);
+        }
+        if progress.name.is_empty()
+            || progress.name.len() > 1024
+            || progress.name.contains(['/', '\\'])
+            || progress.name.contains(char::is_control)
+            || progress.done > progress.size
+            || !matches!(
+                progress.phase.as_str(),
+                "checking" | "copying" | "waiting_space" | "queued" | "confirmed" | "failed"
+            )
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let mut cache = s.device_progress.lock().unwrap();
+        cache.retain(|_, (at, _)| now() - *at < 120);
+        cache.insert(id, (now(), progress));
+        return Ok(Json(json!({"ok":true})));
+    }
+    if let Some(check) = body.check {
+        let f = p
+            .folders
+            .iter()
+            .find(|f| {
+                f.id == check.id && f.transfer && allowed(f) && p.enabled && f.enabled && ready(f)
+            })
+            .ok_or(conflict)?;
+        if body.revision.as_ref() != Some(&p.revision) || !(1..=256).contains(&check.files.len()) {
+            return Err(conflict);
+        }
+        let mut paths = Vec::new();
+        for file in check.files {
+            if file.batch.len() != 32
+                || !file.batch.bytes().all(|b| b.is_ascii_hexdigit())
+                || !mirror::is_safe_rel(&file.rel)
+                || file.rel.len() > 4096
+                || file.rel.contains(char::is_control)
+                || file.size < 0
+                || file
+                    .rel
+                    .split('/')
+                    .any(|v| f.exclude.iter().any(|x| x == v))
+            {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            paths.push((
+                format!(
+                    "{}/转存-{}/{}/{}/{}",
+                    d.name, f.id, file.batch, f.subdir, file.rel
+                ),
+                file.size,
+            ));
+        }
+        let (job, _) = inbound_job(&s, d.job).map_err(|_| conflict)?;
+        let hashes = s
+            .store
+            .transfer_hashes(d.job, &job.remote_dir, &paths)
+            .map_err(|_| conflict)?;
+        let mut response = json!({"hashes": hashes});
+        if check.status && paths.len() == 1 && hashes[0].is_none() {
+            let (rel, size) = &paths[0];
+            if let Some(stream) = s.runner.file_progress(d.job, rel, *size as u64).await {
+                response["stream"] = stream;
+            } else if let Some(isolated) = s
+                .store
+                .transfer_failure(d.job, rel, *size)
+                .map_err(|_| conflict)?
+            {
+                response["failure"] = json!(if isolated { "quarantined" } else { "retrying" });
+            }
+        }
+        return Ok(Json(response));
+    }
     if let Some(results) = body.results {
         if body.revision.as_ref() != Some(&p.revision) || !p.enabled {
             return Err(conflict);
@@ -587,7 +787,7 @@ pub async fn sync(
             let f = p
                 .folders
                 .iter_mut()
-                .find(|f| f.id == r.id && f.enabled && (body.manual || due(f, &timing)))
+                .find(|f| f.id == r.id && allowed(f) && f.enabled && ready(f))
                 .ok_or(conflict)?;
             if !(0..=1 << 55).contains(&r.bytes) || !(0..=1 << 45).contains(&r.files) {
                 return Err(StatusCode::BAD_REQUEST);
@@ -603,7 +803,7 @@ pub async fn sync(
             f.history.insert(
                 0,
                 json!({"at":fmt_ts(reported_at),"ok":r.ok,"bytes":r.bytes,"files":r.files,
-                       "sent":r.sent,"sent_bytes":r.sent_bytes}),
+                       "sent":r.sent,"sent_bytes":r.sent_bytes,"removed":r.removed}),
             );
             f.history.truncate(20);
             f.requested = false;
@@ -621,10 +821,13 @@ pub async fn sync(
     let folders: Vec<_> = p
         .folders
         .iter()
-        .filter(|f| p.enabled && f.enabled && (body.manual || due(f, &timing)))
-        .map(|f| json!({"id":f.id,"subdir":f.subdir,"exclude":f.exclude}))
+        .filter(|f| allowed(f) && p.enabled && f.enabled && ready(f))
+        .map(|f| json!({"id":f.id,"subdir":f.subdir,"exclude":f.exclude,"transfer":f.transfer}))
         .collect();
-    Ok(Json(json!({"revision":p.revision,"folders":folders})))
+    let (job, opts) = inbound_job(&s, d.job).map_err(|_| conflict)?;
+    Ok(Json(json!({"revision":p.revision,"folders":folders,
+        "reserve_bytes":opts.inbound.unwrap().reserve_bytes,
+        "job":job.id,"remote_dir":job.remote_dir})))
 }
 
 #[cfg(test)]
@@ -662,12 +865,154 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn 转存回执限定本机授权和当前目录版本() {
+        let (_dir, state, dest) = crate::web::api::tests::test_state();
+        let state = Arc::new(state);
+        let store = &state.store;
+        let job = store
+            .insert_job(
+                "测试",
+                true,
+                "mirror",
+                dest,
+                "/backup",
+                None,
+                None,
+                r#"{"source":"/upload","inbound":{}}"#,
+                None,
+            )
+            .unwrap();
+        let fid = "0123456789abcdef0123";
+        let batch = "0123456789abcdef0123456789abcdef";
+        let profile: Profile = serde_json::from_value(json!({
+            "label":"电脑","platform":"macos","enabled":true,"schedule":"manual",
+            "revision":"current","folders":[
+                {"id":fid,"label":"转存","subdir":"Users/test","transfer":true,"schedule":"",
+                 "enabled":true,"requested":false,"created":1,"history":[]},
+                {"id":"old","label":"旧目录","subdir":"Users/old","schedule":"",
+                 "enabled":true,"requested":false,"created":1,"history":[]}
+            ]
+        }))
+        .unwrap();
+        let id = store
+            .manage(job, "mac", &profile.seal(&state).unwrap())
+            .unwrap();
+        let d = store.managed(Some(id)).unwrap().pop().unwrap();
+        let key = random_token(32);
+        store
+            .update_managed(&d, &d.config, Some(&state.sealer.seal(&key).unwrap()))
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {key}").parse().unwrap(),
+        );
+        let poll = |v| {
+            sync(
+                State(state.clone()),
+                Path(id),
+                ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+                headers.clone(),
+                Json(serde_json::from_value(v).unwrap()),
+            )
+        };
+        let old = poll(json!({"manual":true})).await.unwrap().0;
+        assert_eq!(old["reserve_bytes"], 5_u64 << 30);
+        let mut progress = json!({"manual":true,"revision":"current",
+            "transfers":{(fid):"Users/test"},
+            "progress":{"id":fid,"name":"成片.mp4","phase":"copying",
+                "size":10_u64 << 30,"done":6_u64 << 30,"speed":123}});
+        let _ = poll(progress.clone()).await.unwrap();
+        assert_eq!(
+            list(State(state.clone())).await.unwrap().0["items"][0]["folders"][0]["progress"]["done"],
+            6_u64 << 30
+        );
+        progress["progress"]["done"] = json!(11_u64 << 30);
+        assert_eq!(poll(progress).await.unwrap_err(), StatusCode::BAD_REQUEST);
+        assert_eq!(old["folders"].as_array().unwrap().len(), 1);
+        assert_eq!(old["folders"][0]["transfer"], false);
+        let mut body = json!({"manual":true,"transfers":{(fid):"Users/test"}});
+        let plan = poll(body.clone()).await.unwrap().0;
+        assert_eq!(plan["folders"][0]["transfer"], true);
+        body["revision"] = plan["revision"].clone();
+        body["check"] = json!({"id":fid,"files":[{"batch":batch,"rel":"a","size":3}]});
+        assert_eq!(poll(body.clone()).await.unwrap().0["hashes"], json!([null]));
+        let rel = format!("mac/转存-{fid}/{batch}/Users/test/a");
+        body["check"]["status"] = json!(true);
+        store
+            .record_inbound_failure(job, &rel, 1, 3, 1, "失败", 2)
+            .unwrap();
+        assert_eq!(poll(body.clone()).await.unwrap().0["failure"], "retrying");
+        store
+            .record_inbound_failure(job, &rel, 2, 3, 1, "失败", 2)
+            .unwrap();
+        assert_eq!(
+            poll(body.clone()).await.unwrap().0["failure"],
+            "quarantined"
+        );
+        let mut row = crate::jobs::index_row(job, &rel, 3, 1, &format!("/backup/{rel}"));
+        row.sha1 = Some("a".repeat(40));
+        store.upsert_file(&row).unwrap();
+        assert_eq!(
+            poll(body.clone()).await.unwrap().0["hashes"],
+            json!([row.sha1])
+        );
+        body["check"]["files"][0]["rel"] = json!("../a");
+        assert_eq!(
+            poll(body.clone()).await.unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        body["revision"] = json!("old");
+        assert_eq!(poll(body).await.unwrap_err(), StatusCode::CONFLICT);
+
+        // Windows 提前投递限已授权的转存目录，普通手动目录和暂停目录不受影响。
+        let (d, mut windows) = get(&state, id).unwrap();
+        windows.platform = "windows".into();
+        windows.folders[0].subdir = "D/Ready".into();
+        store
+            .update_managed(&d, &windows.seal(&state).unwrap(), d.secret.as_deref())
+            .unwrap();
+        let urgent = json!({"urgent":[fid, "old"], "transfers":{(fid):"D/Ready"}});
+        assert_eq!(
+            poll(urgent.clone()).await.unwrap().0["folders"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            poll(json!({"urgent":[fid]})).await.unwrap().0["folders"],
+            json!([])
+        );
+        let (d, mut windows) = get(&state, id).unwrap();
+        windows.folders[0].enabled = false;
+        store
+            .update_managed(&d, &windows.seal(&state).unwrap(), d.secret.as_deref())
+            .unwrap();
+        assert_eq!(poll(urgent).await.unwrap().0["folders"], json!([]));
+    }
+
+    #[test]
+    fn 转存清空后仍按每日计划触发() {
+        let yesterday = now() - 86400;
+        let folder: Folder = serde_json::from_value(json!({
+            "id":"folder", "label":"照片", "subdir":"Users/photos", "transfer":true,
+            "schedule":"0 4 * * *", "enabled":true, "requested":false,
+            "created":yesterday - 86400, "last":yesterday, "ok":true,
+            "files":0, "bytes":0, "history":[{"removed":3,"files":0}]
+        }))
+        .unwrap();
+        assert!(due(&folder, "manual"));
+    }
+
     #[test]
     fn 目录继承设备周期并支持单次请求() {
         let mut f = Folder {
             id: "folder".into(),
             label: "照片".into(),
             subdir: "D/Photos".into(),
+            transfer: false,
             schedule: String::new(),
             enabled: true,
             requested: false,
